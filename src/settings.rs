@@ -104,22 +104,35 @@ impl Settings {
     }
 }
 
+const MACROS_HEADER: &str = "# Macros de l'écran CNC : une par ligne, « Nom | commande ; commande ; ... »\n\
+                             # Les lignes commençant par # sont ignorées.\n";
+
+/// Nombre maximum de macros affichées.
+pub const MACROS_MAX: usize = 6;
+
+fn macros_path() -> PathBuf {
+    config_dir().join("macros.txt")
+}
+
 /// Macros : une par ligne, `Nom | ligne1 ; ligne2 ; ...` (maximum 6 affichées).
 pub fn load_macros() -> Vec<(String, Vec<String>)> {
-    let path = config_dir().join("macros.txt");
+    let path = macros_path();
     if !path.exists() {
         let _ = std::fs::create_dir_all(config_dir());
         let _ = std::fs::write(
             &path,
-            "# Macros de l'écran CNC : une par ligne, « Nom | commande ; commande ; ... »\n\
-             # Les lignes commençant par # sont ignorées.\n\
-             Parking | G53 G0 Z0 ; G53 G0 X0 Y0\n\
-             Au-dessus du zéro | G53 G0 Z0 ; G90 G0 X0 Y0 ; G0 Z5\n",
+            format!(
+                "{MACROS_HEADER}Parking | G53 G0 Z0 ; G53 G0 X0 Y0\n\
+                 Au-dessus du zéro | G53 G0 Z0 ; G90 G0 X0 Y0 ; G0 Z5\n"
+            ),
         );
     }
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+    std::fs::read_to_string(path)
+        .map(|text| parse_macros(&text))
+        .unwrap_or_default()
+}
+
+fn parse_macros(text: &str) -> Vec<(String, Vec<String>)> {
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| {
@@ -131,8 +144,22 @@ pub fn load_macros() -> Vec<(String, Vec<String>)> {
                 .collect();
             (!name.trim().is_empty() && !cmds.is_empty()).then(|| (name.trim().to_string(), cmds))
         })
-        .take(6)
+        .take(MACROS_MAX)
         .collect()
+}
+
+fn macros_text(macros: &[(String, Vec<String>)]) -> String {
+    let mut text = MACROS_HEADER.to_string();
+    for (name, cmds) in macros {
+        text += &format!("{name} | {}\n", cmds.join(" ; "));
+    }
+    text
+}
+
+/// Réécrit `macros.txt` (les commentaires ajoutés à la main sont perdus).
+pub fn save_macros(macros: &[(String, Vec<String>)]) -> std::io::Result<()> {
+    std::fs::create_dir_all(config_dir())?;
+    std::fs::write(macros_path(), macros_text(macros))
 }
 
 #[cfg(test)]
@@ -160,6 +187,19 @@ mod tests {
                 "G90"
             ]
         );
+    }
+
+    #[test]
+    fn macros_text_round_trips() {
+        let m = vec![
+            (
+                "Parking".to_string(),
+                vec!["G53 G0 Z0".to_string(), "G53 G0 X0 Y0".to_string()],
+            ),
+            ("Au-dessus du zéro".to_string(), vec!["G0 Z5".to_string()]),
+        ];
+        assert_eq!(parse_macros(&macros_text(&m)), m);
+        assert!(parse_macros(&macros_text(&[])).is_empty());
     }
 
     #[test]

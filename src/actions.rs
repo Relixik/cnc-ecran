@@ -83,8 +83,14 @@ pub enum Action {
     Mdi {
         line: String,
     },
+    /// `name`: the macro the web page showed, so an edit meanwhile is refused instead of running another one.
     Macro {
         index: usize,
+        #[serde(default)]
+        name: Option<String>,
+    },
+    SetMacros {
+        macros: Vec<MacroDef>,
     },
     Override {
         byte: u8,
@@ -114,6 +120,43 @@ pub enum Action {
         field: SettingField,
         value: f64,
     },
+}
+
+#[derive(Clone, PartialEq, Debug, Deserialize)]
+pub struct MacroDef {
+    pub name: String,
+    pub commands: Vec<String>,
+}
+
+pub const FORBIDDEN_CHAR: &str = "Caractère interdit dans la commande : pas d'accent, ni ! ~ ?";
+
+/// GRBL runs `!`, `~`, `?`, 0x18 and every byte >= 0x80 as real-time commands wherever they appear,
+/// and a line break would desync the link's character counting.
+fn forbidden_char(line: &str) -> bool {
+    line.bytes().any(|b| !(0x20..0x7f).contains(&b) || b"!~?".contains(&b))
+}
+
+/// Why a macro list cannot be saved to `macros.txt` (`Nom | cmd ; cmd`).
+fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
+    if macros.len() > crate::settings::MACROS_MAX {
+        return Some(format!("{} macros au maximum", crate::settings::MACROS_MAX));
+    }
+    for m in macros {
+        let name = m.name.trim();
+        if name.is_empty() || name.starts_with('#') || name.contains('|') || name.chars().any(char::is_control) {
+            return Some("Nom de macro invalide : non vide, sans | ni # au début".into());
+        }
+        if name.chars().count() > 30 {
+            return Some(format!("Nom trop long : {name}"));
+        }
+        if m.commands.iter().all(|c| c.trim().is_empty()) {
+            return Some(format!("La macro {name} n'a aucune commande"));
+        }
+        if m.commands.iter().any(|c| c.contains(';') || forbidden_char(c)) {
+            return Some(format!("{name} : {FORBIDDEN_CHAR}, ni ;"));
+        }
+    }
+    None
 }
 
 /// Machine and job state the guards look at.
@@ -197,11 +240,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
         Probe => ok(manual && idle),
-        // GRBL runs `!`, `~`, `?`, 0x18 and every byte >= 0x80 as real-time commands wherever they appear,
-        // and a line break would desync the link's character counting.
-        Mdi { line } if line.bytes().any(|b| !(0x20..0x7f).contains(&b) || b"!~?".contains(&b)) => {
-            Err("Caractère interdit dans la commande : pas d'accent, ni ! ~ ?".into())
-        }
+        Mdi { line } if forbidden_char(line) => Err(FORBIDDEN_CHAR.into()),
         SpindleOff | Mdi { .. } => ok(manual),
         Pause | Resume => ok(g.connected),
         CheckMode => ok(g.connected && !g.job_running && (idle || g.check_mode)),
@@ -216,6 +255,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         ResumeAt { .. } => ok(g.connected && idle && !g.job_running && !g.check_mode),
         ResumeToolChange => ok(g.job_suspended && idle),
         SetSetting { .. } => Ok(()),
+        SetMacros { macros } => macros_refusal(macros).map_or(Ok(()), Err),
     }
 }
 
@@ -259,7 +299,9 @@ pub fn label(action: &Action) -> String {
         SpindleOff => "broche arrêtée".into(),
         Probe => "palpage Z".into(),
         Mdi { line } => line.clone(),
-        Macro { index } => format!("macro n° {}", index + 1),
+        Macro { name: Some(name), .. } => format!("macro {name}"),
+        Macro { index, .. } => format!("macro n° {}", index + 1),
+        SetMacros { .. } => "macros modifiées".into(),
         Override { .. } => "correction de vitesse".into(),
         Pause => "PAUSE".into(),
         Resume => "REPRISE".into(),
@@ -314,6 +356,29 @@ mod tests {
     }
 
     #[test]
+    fn check_set_macros_refuses_what_macros_txt_cannot_hold() {
+        let m = |name: &str, cmds: &[&str]| MacroDef {
+            name: name.into(),
+            commands: cmds.iter().map(|c| c.to_string()).collect(),
+        };
+        let set = |macros: Vec<MacroDef>| check(&Action::SetMacros { macros }, &idle());
+        assert!(set(vec![m("Au-dessus du zéro", &["G53 G0 Z0", "G0 Z5"])]).is_ok());
+        assert!(set(vec![]).is_ok());
+        for bad in [
+            m("", &["G0 Z5"]),
+            m("A | B", &["G0 Z5"]),
+            m("# note", &["G0 Z5"]),
+            m("Vide", &[" "]),
+            m("Deux", &["G0 Z5 ; G0 X0"]),
+            m("Accent", &["G0 Z5 (dégagement)"]),
+            m("Temps réel", &["G0 Z5!"]),
+        ] {
+            assert!(set(vec![bad.clone()]).is_err(), "{bad:?}");
+        }
+        assert!(set((0..7).map(|i| m(&format!("M{i}"), &["G0 Z5"])).collect()).is_err());
+    }
+
+    #[test]
     fn check_stop_pause_always_allowed_while_running() {
         for a in [Action::Stop, Action::Pause, Action::Override { byte: 0x91 }] {
             assert!(check(&a, &running()).is_ok(), "{a:?}");
@@ -341,7 +406,7 @@ mod tests {
             Action::Mdi { line: "G0 X0".into() },
             Action::Probe,
             Action::StartJob { load: 0 },
-            Action::Macro { index: 0 },
+            Action::Macro { index: 0, name: None },
             Action::Home,
         ] {
             assert!(check(&a, &running()).is_err(), "{a:?}");

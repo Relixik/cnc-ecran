@@ -5,6 +5,10 @@ const VIEW_PRESETS = [[0, 0], [-30, 55], [0, 90]]; // top, 3D, front (yaw, pitch
 const CUT_LOW = [0x1e, 0x6f, 0xd0];
 const CUT_HIGH = [0x9c, 0xe0, 0xff];
 const Z_BINS = 8;
+// Done moves in orange: red is the accent colour of the page.
+const DONE = "#ffa726";
+const AXES = ["#ef5350", "#66bb6a", "#42a5f5"];
+const GRID_MM = 10;
 
 class View3D {
   constructor(canvas) {
@@ -23,6 +27,7 @@ class View3D {
     this.pan = [0, 0];
     this.done = null;
     this.tool = null;
+    this.envelope = null;
     this.setupInput();
     new ResizeObserver(() => this.fit()).observe(canvas);
   }
@@ -65,6 +70,15 @@ class View3D {
     const same = p && this.tool && p.every((v, k) => Math.abs(v - this.tool[k]) < 1e-3);
     if (!same && (p || this.tool)) {
       this.tool = p;
+      this.draw();
+    }
+  }
+  /** Machine travel in work coordinates ([min, max]), drawn as a dashed box; null: unknown. */
+  setEnvelope(env) {
+    const key = JSON.stringify(env);
+    if (key !== this.envKey) {
+      this.envKey = key;
+      this.envelope = env;
       this.draw();
     }
   }
@@ -130,6 +144,8 @@ class View3D {
     // One path per colour: rapids, done, and 8 height bands for cutting moves.
     const zlo = this.min[2];
     const span = Math.max(this.max[2] - zlo, 1e-3);
+    const dpr = window.devicePixelRatio || 1;
+    this.drawGrid(P, dpr);
     const paths = { rapid: new Path2D(), done: new Path2D(), bins: Array.from({ length: Z_BINS }, () => new Path2D()) };
     const seg = this.segs;
     const done = this.done ?? -1;
@@ -147,7 +163,6 @@ class View3D {
       p.moveTo(a[0], a[1]);
       p.lineTo(b[0], b[1]);
     }
-    const dpr = window.devicePixelRatio || 1;
     ctx.lineWidth = dpr;
     ctx.setLineDash([4 * dpr, 4 * dpr]);
     ctx.strokeStyle = "rgba(128,128,128,0.6)";
@@ -159,8 +174,9 @@ class View3D {
       ctx.stroke(p);
     });
     ctx.lineWidth = 1.5 * dpr;
-    ctx.strokeStyle = "#ff5252";
+    ctx.strokeStyle = DONE;
     ctx.stroke(paths.done);
+    this.drawAxes(P, dpr);
     if (this.tool) {
       const [x, y, z] = this.tool;
       const tip = P(x, y, z);
@@ -176,6 +192,59 @@ class View3D {
       ctx.arc(tip[0], tip[1], 4 * dpr, 0, 2 * Math.PI);
       ctx.fill();
     }
+  }
+
+  /** 10 mm grid on the Z0 plane around the toolpath, and the machine travel as a dashed box. */
+  drawGrid(P, dpr) {
+    const { ctx } = this;
+    const lo = [0, 1].map((k) => Math.floor(Math.min(0, this.min[k]) / GRID_MM) * GRID_MM - GRID_MM);
+    const hi = [0, 1].map((k) => Math.ceil(Math.max(0, this.max[k]) / GRID_MM) * GRID_MM + GRID_MM);
+    const grid = new Path2D();
+    for (let x = lo[0]; x <= hi[0]; x += GRID_MM) {
+      grid.moveTo(...P(x, lo[1], 0));
+      grid.lineTo(...P(x, hi[1], 0));
+    }
+    for (let y = lo[1]; y <= hi[1]; y += GRID_MM) {
+      grid.moveTo(...P(lo[0], y, 0));
+      grid.lineTo(...P(hi[0], y, 0));
+    }
+    ctx.lineWidth = dpr;
+    ctx.strokeStyle = "rgba(255,255,255,0.06)";
+    ctx.stroke(grid);
+    if (!this.envelope) return;
+    const [a, b] = this.envelope;
+    const box = new Path2D();
+    const c = [[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]];
+    for (const z of [a[2], b[2]]) {
+      box.moveTo(...P(c[3][0], c[3][1], z));
+      for (const [x, y] of c) box.lineTo(...P(x, y, z));
+    }
+    for (const [x, y] of c) {
+      box.moveTo(...P(x, y, a[2]));
+      box.lineTo(...P(x, y, b[2]));
+    }
+    ctx.setLineDash([6 * dpr, 6 * dpr]);
+    ctx.strokeStyle = "rgba(160,160,160,0.45)";
+    ctx.stroke(box);
+    ctx.setLineDash([]);
+  }
+
+  /** X / Y / Z at the work origin, with a fixed length on screen like the screen's view. */
+  drawAxes(P, dpr) {
+    const { ctx } = this;
+    const o = P(0, 0, 0);
+    ctx.lineWidth = 2 * dpr;
+    AXES.forEach((color, k) => {
+      const t = P(k === 0 ? 1 : 0, k === 1 ? 1 : 0, k === 2 ? 1 : 0);
+      const len = Math.hypot(t[0] - o[0], t[1] - o[1]);
+      if (len < 1e-6) return;
+      const f = (34 * dpr) / len;
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      ctx.moveTo(o[0], o[1]);
+      ctx.lineTo(o[0] + (t[0] - o[0]) * f, o[1] + (t[1] - o[1]) * f);
+      ctx.stroke();
+    });
   }
 
   setupInput() {

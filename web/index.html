@@ -10,6 +10,7 @@
 <header>
   <span class="brand">CNC</span>
   <span id="state" class="pill">Déconnecté</span>
+  <span id="pins" class="pins" hidden><span data-pin="X" title="Fin de course X">X</span><span data-pin="Y" title="Fin de course Y">Y</span><span data-pin="Z" title="Fin de course Z">Z</span><span data-pin="P" title="Sonde (plaque touchée)">P</span><span data-pin="D" title="Porte ouverte">D</span></span>
   <button id="unlock" class="alarm" data-icon="unlock" hidden>Déverrouiller ($X)</button>
   <select id="ports" title="Port série"></select>
   <button id="link">Connecter</button>
@@ -37,12 +38,12 @@
 
   <section class="col center">
     <section class="panel job">
-      <h2>Usinage <small id="job-name">aucun programme</small></h2>
+      <h2>Usinage <span id="job-name" class="job-name">aucun programme</span></h2>
       <div id="job-info" class="dim"></div>
       <div id="job-warning" class="warning" hidden></div>
       <div id="tool-change" class="info" hidden><span id="tool-change-text"></span></div>
       <div class="row view-bar"><span id="view-title" class="dim">Parcours</span><span class="spacer"></span><span id="view-presets"></span></div>
-      <div id="view" class="view"><canvas></canvas><div id="view-empty" class="view-empty" hidden>Aucun programme : charge un fichier dans la liste à droite.</div></div>
+      <div id="view" class="view"><canvas></canvas><div id="view-empty" class="view-empty" hidden><div>Aucun programme chargé.<br><button id="view-empty-open" class="primary" data-icon="files">Choisir un fichier</button></div></div></div>
       <div class="progress"><div id="bar"></div></div>
       <div class="row dim stats">
         <span id="pct">0 %</span><span id="lines"></span>
@@ -59,11 +60,11 @@
       <div id="tab-body"></div>
     </section>
     <section class="panel console">
-      <h2>Console</h2>
+      <div class="console-bar"><h2>Console</h2><span class="spacer"></span><span id="console-tools"></span></div>
       <div id="console"></div>
       <div id="mdi"></div>
     </section>
-    <details id="camera-box" class="panel camera-box" open>
+    <details id="camera-box" class="panel fold" open>
       <summary><h2>Caméra <small id="camera-off" hidden>indisponible</small></h2></summary>
       <div class="camera"><img id="camera" alt="Caméra"></div>
     </details>

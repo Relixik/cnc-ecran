@@ -47,6 +47,21 @@ const can = {
   resumeAt: (s) => s.job_loaded && s.connected && can.idle(s) && !s.job_running && !s.check_mode && !s.job_warning,
   toolChange: (s) => s.job_suspended && can.idle(s),
 };
+/** Why a guarded control is greyed out, shown as its tooltip. */
+function whyDisabled(s) {
+  if (!s.connected) return "Machine non connectée";
+  if (s.job_running && !s.job_suspended) return "Usinage en cours";
+  if (s.state_kind === KIND.alarm) return "Alarme : déverrouille ($X) d'abord";
+  if (s.state_kind !== KIND.idle) return `Machine occupée (${s.state_label})`;
+  if (!s.job_loaded) return "Aucun programme chargé";
+  if (s.job_warning) return "Le programme sort de la course de la machine";
+  return "Indisponible pour le moment";
+}
+function applyRule(el, ok, s) {
+  el.disabled = !ok;
+  if (el.dataset.tip === undefined) el.dataset.tip = el.title || "";
+  el.title = ok ? el.dataset.tip : whyDisabled(s);
+}
 // Buttons whose state depends on the machine: [element, rule].
 const guarded = [];
 function guard(el, rule) {
@@ -112,6 +127,8 @@ function render(s) {
   st.style.background = (s.connected && STATE_COLORS[s.state.split(":")[0]]) || "var(--faint)";
   st.title = s.connected ? `État GRBL : ${s.state}` : "";
   $("unlock").hidden = !(s.connected && s.state_kind === KIND.alarm);
+  $("pins").hidden = !s.connected;
+  for (const el of $("pins").children) el.classList.toggle("on", s.pins.includes(el.dataset.pin));
 
   const ports = $("ports");
   const list = s.ports.join("\n");
@@ -135,6 +152,7 @@ function render(s) {
 
   $("job-name").textContent = s.job_name || "aucun programme";
   $("job-info").textContent = s.job_info;
+  $("job-info").title = s.job_bounds;
   $("job-warning").hidden = !s.job_warning;
   $("job-warning").textContent = s.job_warning;
   $("tool-change").hidden = !s.job_suspended;
@@ -148,7 +166,7 @@ function render(s) {
   $("left-box").hidden = !known(s.left);
   $("left").textContent = s.left;
 
-  for (const [el, rule] of guarded) el.disabled = !rule(s);
+  for (const [el, rule] of guarded) applyRule(el, rule(s), s);
   for (const f of renderHooks) f(s);
 }
 // The other parts of the page (files, controls, 3D view…) subscribe here.
@@ -179,20 +197,48 @@ function drawNotice(s) {
     $("notice").className = "notice" + (s.message_error ? " error" : "");
   }
   $("notice").hidden = notice.dismissed === key || !(s.message || notice.actions.length);
-  for (const [b, rule] of notice.actions) b.disabled = !rule(s);
+  for (const [b, rule] of notice.actions) applyRule(b, rule(s), s);
 }
 
+/** Console options, remembered in the browser. */
+const consoleOpts = { hideOk: localStorage.getItem("cnc-console-hide-ok") === "1", follow: localStorage.getItem("cnc-console-follow") !== "0" };
 function appendConsole(lines) {
   const c = $("console");
-  const atBottom = c.scrollTop + c.clientHeight >= c.scrollHeight - 4;
   for (const l of lines) {
     const div = document.createElement("div");
-    div.className = `k${l.kind}`;
+    div.className = `k${l.kind}${l.kind === 0 && l.text === "ok" ? " ok" : ""}`;
     div.textContent = l.text;
     c.appendChild(div);
   }
   while (c.childElementCount > 500) c.firstChild.remove();
-  if (atBottom) c.scrollTop = c.scrollHeight;
+  if (consoleOpts.follow) c.scrollTop = c.scrollHeight;
+}
+function setupConsoleTools() {
+  const c = $("console");
+  const toggle = (label, key, tip) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.title = tip;
+    const draw = () => {
+      b.classList.toggle("on", consoleOpts[key]);
+      c.classList.toggle("hide-ok", consoleOpts.hideOk);
+      if (consoleOpts.follow) c.scrollTop = c.scrollHeight;
+    };
+    b.onclick = () => {
+      consoleOpts[key] = !consoleOpts[key];
+      localStorage.setItem(key === "hideOk" ? "cnc-console-hide-ok" : "cnc-console-follow", consoleOpts[key] ? "1" : "0");
+      draw();
+    };
+    draw();
+    return b;
+  };
+  const clear = button("Effacer", () => (c.replaceChildren(), null), null, "", "cancel");
+  clear.title = "Vider la console de cette page (la machine n'est pas touchée)";
+  $("console-tools").append(
+    toggle("Masquer ok", "hideOk", "Cacher les réponses « ok » de GRBL"),
+    toggle("Défilement auto", "follow", "Suivre les nouvelles lignes"),
+    clear,
+  );
 }
 
 function connectEvents() {
@@ -218,6 +264,7 @@ function setupHeader() {
   guard($("reset"), (s) => s.connected && !s.job_running).onclick = () =>
     confirm("Réinitialiser le contrôleur GRBL ?\nUn mouvement en cours s'arrête net.") && act({ action: "reset" });
   guard($("stop"), (s) => s.connected).onclick = () => act({ action: "stop" });
+  $("stop").title = "Arrêt immédiat (touche Échap pendant un usinage ou un déplacement)";
   for (const b of document.querySelectorAll("button[data-icon]")) setLabel(b, b.textContent);
   $("notice-close").onclick = () => {
     notice.dismissed = notice.key;
@@ -225,10 +272,12 @@ function setupHeader() {
   };
 
   const cam = $("camera");
+  const camBox = remember($("camera-box"), "Caméra", true);
   cam.onerror = () => {
     cam.hidden = true;
     $("camera-off").hidden = false;
-    $("camera-box").open = false;
+    camBox.dataset.quiet = "1";
+    camBox.open = false;
   };
   cam.src = `http://${location.hostname}:8080/stream`;
 }
@@ -275,10 +324,12 @@ function metaCached(root, rel, e) {
 }
 
 function fileBrowser(root) {
-  const st = { path: "", sort: "date", entries: [], rev: -1, live: "" };
+  const st = { path: "", sort: "date", desc: false, search: "", entries: [], rev: -1, live: "" };
   const join = (name) => (st.path ? `${st.path}/${name}` : name);
   const q = (p) => `root=${root}&path=${encodeURIComponent(p)}`;
-  const isBusy = (rel) => !!(snap && snap.busy_path && snap.busy_path.replaceAll("\\", "/").endsWith("/" + rel));
+  const endsWith = (path, rel) => !!path && path.replaceAll("\\", "/").endsWith("/" + rel);
+  const isBusy = (rel) => !!snap && endsWith(snap.busy_path, rel);
+  const isResume = (rel) => !!snap && endsWith(snap.resume_path, rel);
   let body = null;
 
   async function post(url, data) {
@@ -360,37 +411,30 @@ function fileBrowser(root) {
     }
     popupMenu(anchor, items);
   }
-  function draw() {
-    if (!body || currentTab !== root) return;
-    const crumbs = [`<a data-path="">${root === "usb" ? "Clé USB" : "gcodes"}</a>`]
-      .concat(st.path.split("/").filter(Boolean).map((p, i, a) => `<a data-path="${esc(a.slice(0, i + 1).join("/"))}">${esc(p)}</a>`))
-      .join(" / ");
-    const sorted = [...st.entries].sort((a, b) => b.dir - a.dir || SORTS[st.sort](a, b));
-    const rows = sorted
-      .map((e, i) => {
-        const rel = join(e.name);
-        const meta = e.dir
-          ? "dossier"
-          : [fmtDims(e.dims), fmtDur(e.duration), fmtSize(e.size), fmtDate(e.modified)].filter(Boolean).map(esc).join(" · ");
-        const main = e.dir ? `<button data-do="open">Ouvrir</button>` : `<button data-do="load" class="primary">Charger</button>`;
-        const menu = e.dir && root !== "gcodes" ? "" : `<button data-do="menu" title="Plus d'actions">⋯</button>`;
-        return `<div class="file" data-i="${i}" title="${e.dir ? "Ouvrir le dossier" : "Clic : aperçu du parcours"}">
-          <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")} ${esc(e.name)}${isBusy(rel) ? `<span class="badge">chargé</span>` : ""}</span>
-          <span class="fmeta">${meta}</span></div>${main}${menu}</div>`;
-      })
-      .join("");
-    body.innerHTML = `<div class="row files-bar"><span class="crumbs">${crumbs}</span>
-        <label>Tri <select class="sort">${Object.entries({ date: "date", name: "nom", size: "taille", dims: "dimensions", duration: "durée" })
+  function bar() {
+    body.innerHTML = `<div class="row files-bar"><span class="crumbs"></span>
+        <input class="search" type="search" placeholder="Rechercher…" title="Filtrer par nom">
+        <select class="sort" title="Trier par">${Object.entries({ date: "date", name: "nom", size: "taille", dims: "dimensions", duration: "durée" })
           .map(([k, v]) => `<option value="${k}" ${k === st.sort ? "selected" : ""}>${v}</option>`)
-          .join("")}</select></label><span class="spacer"></span>
+          .join("")}</select><button class="dir"></button>
         ${root === "gcodes" ? `<button class="mkdir">Nouveau dossier</button><label class="pick"><input type="file" multiple hidden>Envoyer…</label>` : ""}</div>
       <div class="upload dim"></div>
-      <div class="list">${rows || `<p class="dim">${root === "gcodes" ? "Dossier vide : glisse des fichiers G-code ici." : "Aucun fichier G-code."}</p>`}</div>`;
-    body.querySelector(".sort").onchange = (ev) => {
-      st.sort = ev.target.value;
+      <div class="list"></div>`;
+    const search = body.querySelector(".search");
+    search.value = st.search;
+    search.oninput = () => {
+      st.search = search.value;
       draw();
     };
-    for (const a of body.querySelectorAll(".crumbs a")) a.onclick = () => go(a.dataset.path);
+    body.querySelector(".sort").onchange = (ev) => {
+      st.sort = ev.target.value;
+      st.desc = false;
+      draw();
+    };
+    body.querySelector(".dir").onclick = () => {
+      st.desc = !st.desc;
+      draw();
+    };
     const input = body.querySelector("input[type=file]");
     if (input)
       input.onchange = async () => {
@@ -403,7 +447,41 @@ function fileBrowser(root) {
         const name = prompt("Nom du nouveau dossier :");
         if (name) post("/api/files/mkdir", { path: join(name.trim()) });
       };
-    for (const row of body.querySelectorAll(".file")) {
+  }
+  function draw() {
+    if (!body || currentTab !== root) return;
+    if (!body.querySelector(".list")) bar();
+    body.querySelector(".crumbs").innerHTML = [`<a data-path="">${root === "usb" ? "Clé USB" : "gcodes"}</a>`]
+      .concat(st.path.split("/").filter(Boolean).map((p, i, a) => `<a data-path="${esc(a.slice(0, i + 1).join("/"))}">${esc(p)}</a>`))
+      .join(" / ");
+    for (const a of body.querySelectorAll(".crumbs a")) a.onclick = () => go(a.dataset.path);
+    // Each sort starts in its natural order (newest, A→Z, biggest, longest); the arrow reverses it.
+    const dir = body.querySelector(".dir");
+    dir.textContent = st.desc ? "↑" : "↓";
+    dir.title = st.desc ? "Ordre inversé : cliquer pour l'ordre normal" : "Cliquer pour inverser l'ordre";
+    const needle = st.search.trim().toLocaleLowerCase("fr");
+    const sorted = st.entries
+      .filter((e) => !needle || e.name.toLocaleLowerCase("fr").includes(needle))
+      .sort((a, b) => b.dir - a.dir || (st.desc ? -1 : 1) * SORTS[st.sort](a, b));
+    const rows = sorted
+      .map((e, i) => {
+        const rel = join(e.name);
+        const meta = e.dir
+          ? "dossier"
+          : [fmtDims(e.dims), fmtDur(e.duration), fmtSize(e.size), fmtDate(e.modified)].filter(Boolean).map(esc).join(" · ");
+        const main = e.dir ? `<button data-do="open">Ouvrir</button>` : `<button data-do="load" class="primary">Charger</button>`;
+        const menu = e.dir && root !== "gcodes" ? "" : `<button data-do="menu" title="Plus d'actions">⋯</button>`;
+        return `<div class="file" data-i="${i}" title="${e.dir ? "Ouvrir le dossier" : "Clic : aperçu du parcours"}">
+          <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")} ${esc(e.name)}${isBusy(rel) ? `<span class="badge">chargé</span>` : ""}${
+            isResume(rel) ? `<span class="badge warn">interrompu L${snap.resume_line + 1}</span>` : ""
+          }</span>
+          <span class="fmeta">${meta}</span></div>${main}${menu}</div>`;
+      })
+      .join("");
+    const empty = needle ? `Aucun fichier ne contient « ${esc(st.search.trim())} ».` : root === "gcodes" ? "Dossier vide : glisse des fichiers G-code ici." : "Aucun fichier G-code.";
+    const list = body.querySelector(".list");
+    list.innerHTML = rows || `<p class="dim">${empty}</p>`;
+    for (const row of list.querySelectorAll(".file")) {
       const e = sorted[+row.dataset.i];
       const rel = join(e.name);
       row.onclick = () => (e.dir ? go(rel) : showPreview(`/api/files/download?${q(rel)}`, e.name));
@@ -438,6 +516,7 @@ function fileBrowser(root) {
         for (const f of e.dataTransfer.files) await upload(f);
         reload();
       };
+      bar();
       draw();
       // No state received yet, so no machine settings: `onState` will load the list.
       if (snap) reload();
@@ -450,7 +529,7 @@ function fileBrowser(root) {
         if (currentTab === root) reload();
       }
       // The "chargé" badge and the Charger buttons follow the loaded program and the job.
-      const live = `${s.busy_path}|${s.job_running}`;
+      const live = `${s.busy_path}|${s.job_running}|${s.resume_path}|${s.resume_line}`;
       if (live !== st.live) {
         st.live = live;
         draw();
@@ -480,6 +559,25 @@ function panel(title, ...children) {
   p.innerHTML = `<h2>${title}</h2>`;
   for (const c of children) p.appendChild(c);
   return p;
+}
+/** Keeps a <details> panel open or folded as the user left it. */
+function remember(details, title, openByDefault) {
+  const key = `cnc-open:${title}`;
+  const saved = localStorage.getItem(key);
+  details.open = saved === null ? openByDefault : saved === "1";
+  details.addEventListener("toggle", () => {
+    if (details.dataset.quiet) delete details.dataset.quiet;
+    else localStorage.setItem(key, details.open ? "1" : "0");
+  });
+  return details;
+}
+/** Secondary panel, folded by default. */
+function foldPanel(title, ...children) {
+  const p = document.createElement("details");
+  p.className = "panel fold";
+  p.innerHTML = `<summary><h2>${title}</h2></summary>`;
+  for (const c of children) p.appendChild(c);
+  return remember(p, title, false);
 }
 function rowOf(...els) {
   const r = document.createElement("div");
@@ -573,8 +671,25 @@ function jogButton(label, dx, dy, dz, cls, col, row) {
 // Arrows and Page Up/Down also scroll the page and the console: they move the machine only while the
 // pointer is over the jog pad, so a scroll never becomes a plunge.
 const KEYS = { ArrowLeft: [-1, 0, 0], ArrowRight: [1, 0, 0], ArrowUp: [0, 1, 0], ArrowDown: [0, -1, 0], PageUp: [0, 0, 1], PageDown: [0, 0, -1] };
+// Space pauses or resumes a job or a move; Escape stops them (with a menu open, it only closes the menu).
+const moving = (s) => s.connected && (s.job_running || [KIND.run, KIND.moving, KIND.hold].includes(s.state_kind));
+let spaceTaken = false;
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeMenu();
+  if (e.key === "Escape") {
+    if (openMenu) return closeMenu();
+    if (snap && moving(snap)) {
+      e.preventDefault();
+      jogStop();
+      act({ action: "stop" });
+    }
+    return;
+  }
+  if (e.key === " " && !editable(document.activeElement) && snap && moving(snap)) {
+    e.preventDefault();
+    spaceTaken = true;
+    if (!e.repeat) act({ action: snap.state_kind === KIND.hold ? "resume" : "pause" });
+    return;
+  }
   const k = KEYS[e.key];
   if (!k || !document.querySelector(".pad")?.matches(":hover")) return;
   if (editable(document.activeElement) || !snap || !can.move(snap)) return;
@@ -583,7 +698,14 @@ document.addEventListener("keydown", (e) => {
   if (jogState.continuous) jogStart(...k);
   else jogStep(...k);
 });
-document.addEventListener("keyup", (e) => KEYS[e.key] && jogState.continuous && jogStop());
+document.addEventListener("keyup", (e) => {
+  // A focused button would otherwise be clicked by the Space release.
+  if (e.key === " " && spaceTaken) {
+    e.preventDefault();
+    spaceTaken = false;
+  }
+  if (KEYS[e.key] && jogState.continuous) jogStop();
+});
 
 // --- Positions: work position per axis with its zero and « = », the work offset in use ---
 function setPos(axis) {
@@ -619,6 +741,67 @@ for (const w of ["G54", "G55", "G56", "G57", "G58", "G59"]) {
     setLabel(xyz, `Zéro XYZ (${s.wcs})`);
   });
   $("zeros").append(xy, xyz);
+}
+
+function keysHint() {
+  const d = textOf("hint keys");
+  d.innerHTML = "Clavier, souris sur la croix : <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> X Y, <kbd>Page↑</kbd><kbd>Page↓</kbd> Z. Partout : <kbd>Espace</kbd> pause / reprise, <kbd>Échap</kbd> STOP.";
+  return d;
+}
+
+/** Macro buttons, and their editor (name + commands separated by « ; »), saved in macros.txt by the screen. */
+function macrosPanel() {
+  const box = document.createElement("div");
+  const st = { key: null, editing: false, buttons: [] };
+  function view(s) {
+    st.buttons = s.macros.map((name, index) => button(name, { action: "macro", index, name }, null, "", "macro"));
+    st.buttons.forEach((b, i) => (b.title = s.macro_commands[i] || ""));
+    const edit = button(s.macros.length ? "Modifier les macros…" : "Ajouter une macro", () => ((st.editing = true), editor(s), null), null, "flat", "edit");
+    box.replaceChildren(rowOf(...st.buttons), rowOf(edit));
+    for (const b of st.buttons) applyRule(b, can.cmd(s), s);
+  }
+  function editor(s) {
+    const list = document.createElement("div");
+    const addRow = (name = "", cmds = "") => {
+      const row = document.createElement("div");
+      row.className = "macro-edit";
+      const n = Object.assign(document.createElement("input"), { value: name, maxLength: 30, placeholder: "Nom (ex. Parking)", className: "name" });
+      const c = Object.assign(document.createElement("input"), { value: cmds, placeholder: "Commandes : G53 G0 Z0 ; G53 G0 X0 Y0", className: "cmds" });
+      const del = button("✕", () => (row.remove(), drawAdd(), null), null, "flat");
+      del.title = "Retirer cette macro";
+      row.append(n, c, del);
+      list.appendChild(row);
+      drawAdd();
+    };
+    const add = button("Ajouter", () => (addRow(), null), null);
+    const drawAdd = () => (add.disabled = list.childElementCount >= 6);
+    s.macros.forEach((name, i) => addRow(name, s.macro_commands[i] || ""));
+    if (!s.macros.length) addRow();
+    const save = button("Enregistrer", async () => {
+      const macros = [];
+      for (const row of list.children) {
+        const name = row.querySelector(".name").value.trim();
+        const commands = row.querySelector(".cmds").value.split(";").map((x) => x.trim()).filter(Boolean);
+        if (name || commands.length) macros.push({ name, commands });
+      }
+      if (await act({ action: "set_macros", macros })) {
+        st.editing = false;
+        st.key = null;
+      }
+      return null;
+    }, null, "primary");
+    const cancel = button("Annuler", () => ((st.editing = false), (st.key = null), view(snap), null));
+    box.replaceChildren(list, rowOf(add, save, cancel), textOf("hint", "6 macros au plus. Commandes séparées par « ; », sans accent ni ! ~ ?."));
+  }
+  renderHooks.push((s) => {
+    const key = `${s.macros.join("\n")}|${s.macro_commands.join("\n")}`;
+    if (!st.editing && key !== st.key) {
+      st.key = key;
+      view(s);
+    }
+    if (!st.editing) for (const b of st.buttons) applyRule(b, can.cmd(s), s);
+  });
+  return box;
 }
 
 function setupControls() {
@@ -672,6 +855,7 @@ function setupControls() {
       textOf("label", "Vitesse Z (mm/min)"),
       stepper(FEEDS_Z, () => jogState.z.feed, (v) => (jogState.z.feed = v), () => feedCap("z")),
       zHint,
+      keysHint(),
       textOf("label", "Aller à"),
       rowOf(
         button("X0 Y0", { action: "goto", to: "xy0" }, can.cmd),
@@ -690,16 +874,17 @@ function setupControls() {
   const fields = [["plate", "Épaisseur de la plaque", "mm"], ["depth", "Descente maximale", "mm"], ["feed", "Vitesse de palpage", "mm/min"], ["retract", "Dégagement", "mm"]];
   const form = document.createElement("div");
   form.className = "probe";
-  form.innerHTML = fields.map(([k, l, u]) => `<span>${l}</span><input data-k="${k}" type="number" step="0.01"><span>${u}</span>`).join("");
+  form.innerHTML = fields.map(([k, l, u]) => `<span>${l}</span><input data-k="${k}" inputmode="decimal"><span>${u}</span>`).join("");
   form.querySelectorAll("input").forEach((input, i) => {
     input.onchange = () => {
       // Empty or unreadable field: +"" would be 0, an accepted plate thickness. The screen refuses it too.
-      if (input.value.trim() === "" || Number.isNaN(input.valueAsNumber)) {
+      const v = num(input.value);
+      if (input.value.trim() === "" || Number.isNaN(v)) {
         toast("Valeur invalide");
         input.value = snap.settings[i];
         return;
       }
-      act({ action: "set_setting", field: input.dataset.k, value: input.valueAsNumber });
+      act({ action: "set_setting", field: input.dataset.k, value: v });
     };
   });
   renderHooks.push((s) => form.querySelectorAll("input").forEach((input, i) => document.activeElement !== input && (input.value = s.settings[i])));
@@ -709,7 +894,7 @@ function setupControls() {
     contact.classList.toggle("on", s.probe_contact);
   });
   c.appendChild(
-    panel(
+    foldPanel(
       "Palpage Z",
       form,
       contact,
@@ -719,28 +904,19 @@ function setupControls() {
   );
 
   c.appendChild(
-    panel(
+    foldPanel(
       "Broche",
       rowOf(button("Marche", { action: "spindle_on", cw: true }, can.cmd, "ok", "play"), button("Arrêt", { action: "spindle_off" }, can.manual, "", "cancel")),
       textOf("hint", "Vitesse réglée par la molette du moteur."),
     ),
   );
-  const macros = rowOf();
-  let macroList = "";
-  renderHooks.push((s) => {
-    if (s.macros.join("\n") === macroList) return;
-    macroList = s.macros.join("\n");
-    macros.innerHTML = "";
-    s.macros.forEach((name, index) => macros.appendChild(button(name, { action: "macro", index }, can.cmd)));
-    for (const [el, rule] of guarded) el.disabled = !rule(s);
-  });
-  c.appendChild(panel("Macros", macros));
+  c.appendChild(foldPanel("Macros", macrosPanel()));
   const check = button("Mode test ($C)", { action: "check_mode" }, (s) => s.connected && !s.job_running && (can.idle(s) || s.check_mode), "", "test");
   renderHooks.push((s) => {
     check.classList.toggle("on", s.check_mode);
     setLabel(check, s.check_mode ? "Mode test ($C) : actif" : "Mode test ($C)");
   });
-  c.appendChild(panel("Machine", rowOf(check)));
+  c.appendChild(foldPanel("Machine", rowOf(check)));
 
   // Run bar: every job command in one place, under the view.
   const resumeMenu = button("Reprendre…", null, (s) => can.resumeAt(s) || can.toolChange(s));
@@ -760,8 +936,8 @@ function setupControls() {
     ]);
   $("exec").append(
     button("Lancer", () => ({ action: "start_job", load: snap.load_id }), can.start, "ok big", "play"),
-    button("Pause", { action: "pause" }, can.pause, "", "pause"),
-    button("Reprise", { action: "resume" }, can.pause, "", "play"),
+    Object.assign(button("Pause", { action: "pause" }, can.pause, "", "pause"), { title: "Pause (touche Espace)" }),
+    Object.assign(button("Reprise", { action: "resume" }, can.pause, "", "play"), { title: "Reprise (touche Espace)" }),
     button("STOP", { action: "stop" }, (s) => s.connected, "stop", "stop"),
     resumeMenu,
   );
@@ -783,12 +959,28 @@ function setupControls() {
 
   // G-code input
   const input = document.createElement("input");
-  input.placeholder = "G-code… (Entrée)";
+  input.placeholder = "G-code…";
+  input.title = "Entrée : envoyer. ↑ / ↓ : commandes précédentes.";
+  const hist = { lines: JSON.parse(localStorage.getItem("cnc-mdi-history") || "[]"), at: 0 };
+  hist.at = hist.lines.length;
   input.onkeydown = async (e) => {
-    if (e.key === "Enter" && input.value.trim() && (await act({ action: "mdi", line: input.value }))) input.value = "";
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+      e.preventDefault();
+      hist.at = Math.max(0, Math.min(hist.lines.length, hist.at + (e.key === "ArrowUp" ? -1 : 1)));
+      input.value = hist.lines[hist.at] ?? "";
+      return;
+    }
+    const line = input.value.trim();
+    if (e.key !== "Enter" || !line || !(await act({ action: "mdi", line }))) return;
+    if (hist.lines.at(-1) !== line) hist.lines = [...hist.lines, line].slice(-50);
+    localStorage.setItem("cnc-mdi-history", JSON.stringify(hist.lines));
+    hist.at = hist.lines.length;
+    input.value = "";
   };
   guard(input, can.manual);
-  $("mdi").append(rowOf(input, ...["$$", "$#", "$G", "$I"].map((q) => button(q, { action: "mdi", line: q }, can.manual))));
+  const queries = rowOf(...["$$", "$#", "$G", "$I"].map((q) => button(q, { action: "mdi", line: q }, can.manual)));
+  queries.classList.add("queries");
+  $("mdi").append(rowOf(input), queries);
 }
 
 setupControls();
@@ -831,6 +1023,7 @@ function onViewState(s) {
     if (!s.job_loaded) view.load(null);
     else loadInto("/api/job/file", s.wpos).then(() => onViewState(snap));
   }
+  view.setEnvelope(s.envelope);
   view.setDoneLine(s.job_running || s.progress > 0 ? s.exec_line : null);
   view.setTool(s.connected ? s.wpos : null);
 }
@@ -841,6 +1034,15 @@ renderHooks.push(onViewState);
   b.onclick = () => view.preset(i);
   $("view-presets").appendChild(b);
 });
+{
+  const fit = button("Ajuster", () => (view.fit(), null), null, "", "target");
+  fit.title = "Recadrer sur le parcours";
+  $("view-presets").appendChild(fit);
+}
+$("view-empty-open").onclick = () => {
+  openTab("gcodes");
+  $("tabs").scrollIntoView({ behavior: "smooth", block: "nearest" });
+};
 drawViewTitle();
 
 const gcodes = fileBrowser("gcodes");
@@ -893,4 +1095,5 @@ const historyTab = (() => {
 addTab("history", "Historique", (el) => historyTab.show(el));
 
 setupHeader();
+setupConsoleTools();
 connectEvents();

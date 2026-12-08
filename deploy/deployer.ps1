@@ -33,6 +33,11 @@ printf 'SUBSYSTEM==\042tty\042, KERNEL==\042tty[01]\042, GROUP=\042tty\042, MODE
 S install -m 644 /tmp/60-cnc-ecran-tty0.rules /etc/udev/rules.d/60-cnc-ecran-tty0.rules
 S udevadm control --reload
 S udevadm trigger --subsystem-match=tty
+# Bouton « Éteindre le CB1 » : cette seule commande, sans mot de passe, vérifiée par visudo avant installation.
+printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n' $User > /tmp/cnc-ecran-poweroff
+if echo $Password | sudo -S visudo -cf /tmp/cnc-ecran-poweroff >/dev/null 2>&1; then
+  S install -m 440 -o root -g root /tmp/cnc-ecran-poweroff /etc/sudoers.d/cnc-ecran-poweroff
+fi
 S systemctl daemon-reload
 # L'interface web de l'écran remplace CNCjs (qui bloquerait aussi le port série).
 S systemctl disable --now cncjs.service

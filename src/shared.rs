@@ -30,12 +30,20 @@ pub struct Snapshot {
     /// Probe plate, max depth, probe feed, retract (mm, mm/min), spindle speed (rpm).
     pub settings: [f64; 5],
     pub macros: Vec<String>,
+    /// Commands of each macro, joined with ` ; ` as in `macros.txt` (the web page edits them).
+    pub macro_commands: Vec<String>,
     /// Max rates ($110-$112, mm/min) and accelerations ($120-$122, mm/s²) read from GRBL: the browser's file
     /// durations use them, like the screen's estimate.
     pub rates: [f32; 3],
     pub accel: [f32; 3],
+    /// Active pins of the last status report (`Pn:`): X Y Z limit switches, P probe, D door, H hold, R reset, S start.
+    pub pins: String,
+    /// Machine travel in work coordinates (min, max), once `$130-$132` and the work offset are known.
+    pub envelope: Option<([f32; 3], [f32; 3])>,
     pub job_name: String,
     pub job_info: String,
+    /// X / Y / Z ranges of the loaded program (`job_info` keeps the short summary).
+    pub job_bounds: String,
     pub job_loaded: bool,
     pub job_running: bool,
     pub job_suspended: bool,
@@ -52,6 +60,9 @@ pub struct Snapshot {
     pub resume_hint: Option<usize>,
     /// Name of the last interrupted program (`reload_resume` loads it again), until a job ends normally.
     pub resume_file: Option<String>,
+    /// Full path and 0-based line of that interrupted program, for the « interrompu » badge of the file list.
+    pub resume_path: Option<PathBuf>,
+    pub resume_line: Option<usize>,
     /// Loaded program (what LANCER machines): the web refuses to delete, rename or overwrite it.
     pub busy_path: Option<PathBuf>,
     pub message: String,

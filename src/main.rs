@@ -7,6 +7,8 @@ mod resume;
 mod settings;
 mod shared;
 mod sim;
+#[cfg(test)]
+mod snapshots;
 mod toolpath;
 mod web;
 
@@ -68,8 +70,9 @@ struct App {
     accel: [f32; 3],
     /// Temps restant estimé depuis chaque segment du programme chargé.
     est: Vec<f32>,
-    /// Résumé du fichier chargé (sans la durée).
+    /// Résumé du fichier chargé (sans la durée) et ses bornes détaillées.
     job_summary: String,
+    job_bounds: String,
     job_path: Option<PathBuf>,
     /// Usinage en cours : (première ligne du programme exécutée, lignes ajoutées avant).
     job_map: (usize, usize),
@@ -110,9 +113,47 @@ struct App {
     stop_requested: bool,
     /// Lignes envoyées à la liaison, `JobStarted` pas encore reçu : compte comme un usinage pour les garde-fous.
     job_starting: bool,
+    /// Broches actives du dernier rapport (`Pn:` : X Y Z fins de course, P sonde, D porte…).
+    pins: String,
+    /// Historique affiché sur l'écran, le plus récent d'abord.
+    history: Vec<history::Record>,
+    /// Dernier palpage : quand, et Z machine du contact ou la raison de l'échec.
+    probe: Option<(Instant, Result<f64, String>)>,
+    /// Réglages GRBL lus avec `$$` (numéro → valeur), affichés en lecture sur la page Machine.
+    grbl_settings: std::collections::BTreeMap<u32, String>,
 }
 
-fn edit_title(target: i32) -> &'static str {
+/// Bornes acceptées pour un réglage (affichées sur le pavé, vérifiées à l'enregistrement).
+fn setting_range(field: SettingField) -> (f64, f64) {
+    match field {
+        SettingField::Plate => (0.0, 100.0),
+        SettingField::Depth => (0.5, 100.0),
+        SettingField::Feed => (1.0, 1000.0),
+        SettingField::Retract => (0.0, 50.0),
+        SettingField::Spindle => (0.0, 30000.0),
+    }
+}
+
+fn setting_field(target: i32) -> Option<SettingField> {
+    Some(match target {
+        1 => SettingField::Plate,
+        2 => SettingField::Depth,
+        3 => SettingField::Feed,
+        4 => SettingField::Retract,
+        5 => SettingField::Spindle,
+        _ => return None,
+    })
+}
+
+fn edit_title(target: i32) -> String {
+    let base = edit_base_title(target);
+    match setting_field(target).map(setting_range) {
+        Some((lo, hi)) => format!("{base} — de {} à {}", fmt_num(lo), fmt_num(hi)),
+        None => base.to_string(),
+    }
+}
+
+fn edit_base_title(target: i32) -> &'static str {
     match target {
         1 => "Épaisseur de la plaque de palpage (mm), mesurée au pied à coulisse",
         2 => "Descente maximale du palpage (mm)",
@@ -126,6 +167,8 @@ fn edit_title(target: i32) -> &'static str {
             "Reprendre à la ligne n° (la fraise remonte, va au point de départ de cette ligne, redescend puis continue)"
         }
         20 => "Commande G-code à envoyer",
+        40 => "Pas de déplacement X / Y (mm, de 0.001 à 400)",
+        41 => "Pas de déplacement Z (mm, de 0.001 à 400)",
         _ => "",
     }
 }
@@ -151,39 +194,143 @@ fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Liste de l'écran : tous les G-code des dossiers (3 niveaux), les plus récents d'abord.
+/// Liste de l'écran pour l'onglet choisi : 0 dossier gcodes, 1 clé USB (`/media`), 2 historique.
+/// Fichiers sur 3 niveaux, les plus récents d'abord, avec les badges « chargé » et « interrompu ».
 fn refresh_files(ui: &AppWindow, a: &mut App) {
     let dirs = files::gcode_dirs();
-    let mut files = Vec::new();
-    for d in &dirs {
-        if !d.starts_with("/media") {
-            let _ = std::fs::create_dir_all(d);
+    ui.set_usb_available(dirs.len() > 1);
+    let root = ui.get_files_root();
+    let now = unix_now();
+    let entries: Vec<FileEntry> = if root == 2 {
+        a.history = history::read(&settings::config_dir());
+        a.history.reverse();
+        a.files.clear();
+        ui.set_files_dir("Usinages passés, le plus récent en haut".into());
+        a.history.iter().map(|r| history_entry(r, now)).collect()
+    } else {
+        let dir = dirs.get(root as usize).or(dirs.first());
+        let mut found = Vec::new();
+        if let Some(d) = dir {
+            if !d.starts_with("/media") {
+                let _ = std::fs::create_dir_all(d);
+            }
+            scan_files(d, 3, &mut found);
         }
-        scan_files(d, 3, &mut files);
-    }
-    files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    files.reverse();
-    let entries: Vec<FileEntry> = files
-        .iter()
-        .map(|p| FileEntry {
-            name: p.file_name().unwrap_or_default().to_string_lossy().to_string().into(),
-            info: std::fs::metadata(p)
-                .map(|m| human_size(m.len()))
-                .unwrap_or_default()
-                .into(),
-        })
-        .collect();
+        if ui.get_files_sort() == 1 {
+            found.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        } else {
+            let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            found.sort_by_key(|p| std::cmp::Reverse(modified(p)));
+        }
+        ui.set_files_dir(dir.map(|d| d.display().to_string()).unwrap_or_default().into());
+        a.files = found;
+        a.files.iter().map(|p| file_entry(a, p, now)).collect()
+    };
     ui.set_files(ModelRc::new(VecModel::from(entries)));
-    ui.set_files_dir(
-        dirs.iter()
-            .map(|d| d.display().to_string())
-            .collect::<Vec<_>>()
-            .join("  +  ")
-            .into(),
-    );
     ui.set_selected_file(-1);
-    a.files = files;
+    ui.set_selected_detail("".into());
+    ui.set_preview_image(slint::Image::default());
     a.files_rev += 1;
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+fn file_entry(a: &App, p: &Path, now: u64) -> FileEntry {
+    let meta = std::fs::metadata(p).ok();
+    let size = meta.as_ref().map(|m| human_size(m.len())).unwrap_or_default();
+    let age = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| format!("  ·  modifié {}", fmt_ago(now.saturating_sub(d.as_secs()))))
+        .unwrap_or_default();
+    let badge = match &a.pending_resume {
+        Some((r, line)) if same_file(r, p) => format!("interrompu L{}", line + 1),
+        _ if a.job_path.as_deref().is_some_and(|j| same_file(j, p)) => "chargé".into(),
+        _ => String::new(),
+    };
+    FileEntry {
+        name: p.file_name().unwrap_or_default().to_string_lossy().to_string().into(),
+        info: format!("{size}{age}").into(),
+        badge: badge.into(),
+    }
+}
+
+fn history_entry(r: &history::Record, now: u64) -> FileEntry {
+    let dur = fmt_duration(Duration::from_secs(r.seconds));
+    FileEntry {
+        name: r.file.clone().into(),
+        info: format!("{}  ·  {dur}  ·  {}", r.result, fmt_ago(now.saturating_sub(r.start))).into(),
+        badge: match r.line {
+            Some(l) if r.result != "terminé" => format!("ligne {l}").into(),
+            _ => "".into(),
+        },
+    }
+}
+
+/// « il y a 5 min » : l'écran n'a pas le fuseau horaire, une durée relative ne dépend pas de lui.
+fn fmt_ago(secs: u64) -> String {
+    match secs {
+        s if s < 60 => "à l'instant".into(),
+        s if s < 3600 => format!("il y a {} min", s / 60),
+        s if s < 86_400 => format!("il y a {} h", s / 3600),
+        s => format!("il y a {} j", s / 86_400),
+    }
+}
+
+/// Petit aperçu 3D du parcours d'un fichier de la liste, cadré sur le programme.
+fn file_preview(p: &Path, w: u32, h: u32) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+    let text = files::read_for_load(p).ok()?;
+    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    if tp.is_empty() {
+        return None;
+    }
+    let mut view = View::default();
+    view.fit(tp.min, tp.max, w as f32, h as f32);
+    let scene = Scene {
+        path: &tp,
+        done: None,
+        tool: None,
+        envelope: None,
+    };
+    Some(Renderer::default().render(&scene, &view, w, h))
+}
+
+/// Fichier de la liste relatif au dossier gcodes (la clé USB est en lecture seule).
+fn gcodes_relative(p: &Path) -> Option<String> {
+    let root = files::Roots::from_env().gcodes.canonicalize().ok()?;
+    let rel = p
+        .canonicalize()
+        .ok()?
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Some(rel)
+}
+
+/// Dimensions et durée estimée d'un fichier de la liste (lu à la sélection seulement).
+fn file_detail(p: &Path, rates: [f32; 3], accel: [f32; 3]) -> String {
+    let Ok(text) = files::read_for_load(p) else {
+        return "Fichier illisible".into();
+    };
+    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    if tp.is_empty() {
+        return format!("{} lignes, aucun déplacement", lines.len());
+    }
+    let d = [0, 1, 2].map(|k| tp.max[k] - tp.min[k]);
+    let t = tp.remaining_times(rates, accel).first().copied().unwrap_or(0.0);
+    format!(
+        "{:.0} × {:.0} × {:.0} mm  ·  {} lignes  ·  durée ≈ {}",
+        d[0],
+        d[1],
+        d[2],
+        lines.len(),
+        fmt_duration(Duration::from_secs_f32(t))
+    )
 }
 
 fn human_size(n: u64) -> String {
@@ -195,7 +342,8 @@ fn human_size(n: u64) -> String {
 }
 
 /// Résumé d'un programme : nombre de lignes et étendue des cotes en coordonnées pièce.
-fn analyze(lines: &[String]) -> String {
+/// Résumé court du programme (dimensions, profondeur, lignes) et bornes détaillées (affichées à l'appui).
+fn analyze(lines: &[String]) -> (String, String) {
     let mut abs = true;
     let mut cur = [0.0f64; 3];
     let mut min = [f64::MAX; 3];
@@ -249,18 +397,22 @@ fn analyze(lines: &[String]) -> String {
         }
     }
     if min[0] > max[0] {
-        return format!("{} lignes", lines.len());
+        let n = format!("{} lignes", lines.len());
+        return (n.clone(), n);
     }
-    format!(
-        "{} lignes  ·  X {:.1} → {:.1}  ·  Y {:.1} → {:.1}  ·  Z {:.1} → {:.1} mm",
-        lines.len(),
-        min[0],
-        max[0],
-        min[1],
-        max[1],
+    let short = format!(
+        "{:.0} × {:.0} × {:.0} mm  ·  Z mini {:.1}  ·  {} lignes",
+        max[0] - min[0],
+        max[1] - min[1],
+        max[2] - min[2],
         min[2],
-        max[2]
-    )
+        lines.len()
+    );
+    let bounds = format!(
+        "X {:.1} → {:.1}  ·  Y {:.1} → {:.1}  ·  Z {:.1} → {:.1} mm",
+        min[0], max[0], min[1], max[1], min[2], max[2]
+    );
+    (short, bounds)
 }
 
 /// Redessine la vue du parcours si quelque chose a changé (vue, avancement, position).
@@ -482,6 +634,23 @@ fn gate(ui: &AppWindow, a: &App) -> Gate {
     }
 }
 
+/// Plafonne la vitesse d'un jog à celle de l'axe le plus lent qui bouge ($110 à $112, 0 = inconnue).
+fn capped_feed(dx: i8, dy: i8, dz: i8, feed: f64, rates: [f32; 3]) -> f64 {
+    [dx, dy, dz]
+        .into_iter()
+        .zip(rates)
+        .filter(|&(d, r)| d != 0 && r > 0.0)
+        .fold(feed, |f, (_, r)| f.min(f64::from(r)))
+}
+
+/// Pas saisi au pavé : 0.001 mm (résolution de la ligne de jog) à 400 mm (course de la machine).
+fn free_step(text: &str) -> Result<f64, String> {
+    match text.replace(',', ".").parse::<f64>() {
+        Ok(v) if (0.001..=400.0).contains(&v) => Ok(v),
+        _ => Err(format!("Pas invalide : « {text} » (0.001 à 400 mm)")),
+    }
+}
+
 fn jog_line(dx: i8, dy: i8, dz: i8, dist: f64, feed: f64) -> String {
     let mut s = String::from("$J=G91 G21");
     for (name, d) in [("X", dx), ("Y", dy), ("Z", dz)] {
@@ -490,6 +659,34 @@ fn jog_line(dx: i8, dy: i8, dz: i8, dist: f64, feed: f64) -> String {
         }
     }
     s + &format!(" F{feed:.0}")
+}
+
+/// Pas et vitesse de jog de l'écran pour XY ou Z ; un index de pas négatif désigne le pas saisi au pavé.
+fn jog_params(ui: &AppWindow, z: bool) -> (f64, f64) {
+    let (index, custom, feeds, feed_index) = if z {
+        (
+            ui.get_z_step_index(),
+            ui.get_z_custom_step(),
+            ui.get_z_feeds(),
+            ui.get_z_feed_index(),
+        )
+    } else {
+        (
+            ui.get_step_index(),
+            ui.get_custom_step(),
+            ui.get_feeds(),
+            ui.get_feed_index(),
+        )
+    };
+    let step = match usize::try_from(index) {
+        Ok(i) => ui.get_steps().row_data(i).and_then(|s| s.parse().ok()),
+        Err(_) => custom.parse().ok(),
+    };
+    let feed = usize::try_from(feed_index)
+        .ok()
+        .and_then(|i| feeds.row_data(i))
+        .and_then(|s| s.parse().ok());
+    (step.unwrap_or(1.0), feed.unwrap_or(if z { 300.0 } else { 1000.0 }))
 }
 
 /// Les boutons de l'écran envoient du G-code brut ; ceux qu'on reconnaît deviennent des actions avec leur garde-fou.
@@ -541,8 +738,11 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             a.auto_connect = false;
             let _ = tx.send(Cmd::Disconnect);
         }
-        Action::Jog { dx, dy, dz, step, feed } => send(&jog_line(dx, dy, dz, step, feed)),
+        Action::Jog { dx, dy, dz, step, feed } => {
+            send(&jog_line(dx, dy, dz, step, capped_feed(dx, dy, dz, feed, a.rates)));
+        }
         Action::JogStart { dx, dy, dz, feed } => {
+            let feed = capped_feed(dx, dy, dz, feed, a.rates);
             let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
             send(&jog_line(dx, dy, dz, dist, feed));
             if origin == Origin::Web {
@@ -621,10 +821,13 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
                 send("$G");
             }
         }
-        Action::Macro { index } => {
-            let Some((_, cmds)) = a.macros.get(index) else {
+        Action::Macro { index, name } => {
+            let Some((known, cmds)) = a.macros.get(index) else {
                 return Err("Macro inconnue".into());
             };
+            if name.is_some_and(|n| n != *known) {
+                return Err("La liste des macros a changé : vérifie avant de relancer".into());
+            }
             for c in cmds {
                 send(c);
             }
@@ -678,13 +881,7 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             let _ = tx.send(Cmd::ResumeJob);
         }
         Action::SetSetting { field, value } => {
-            let (lo, hi) = match field {
-                SettingField::Plate => (0.0, 100.0),
-                SettingField::Depth => (0.5, 100.0),
-                SettingField::Feed => (1.0, 1000.0),
-                SettingField::Retract => (0.0, 50.0),
-                SettingField::Spindle => (0.0, 30000.0),
-            };
+            let (lo, hi) = setting_range(field);
             if !(lo..=hi).contains(&value) {
                 return Err(format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)));
             }
@@ -702,11 +899,132 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
                 Err(e) => set_msg(ui, &format!("Réglage non enregistré : {e}"), true),
             }
         }
+        Action::SetMacros { macros } => {
+            let macros: Vec<(String, Vec<String>)> = macros
+                .into_iter()
+                .map(|m| {
+                    let cmds = m
+                        .commands
+                        .iter()
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty());
+                    (m.name.trim().to_string(), cmds.collect())
+                })
+                .collect();
+            settings::save_macros(&macros).map_err(|e| format!("Macros non enregistrées : {e}"))?;
+            a.macros = macros;
+            show_macros(ui, &a.macros);
+        }
     }
     if origin == Origin::Web {
         set_msg(ui, &format!("Depuis le PC : {label}"), false);
     }
     Ok(())
+}
+
+fn show_macros(ui: &AppWindow, macros: &[(String, Vec<String>)]) {
+    let names: Vec<SharedString> = macros.iter().map(|(n, _)| n.into()).collect();
+    ui.set_macros(ModelRc::new(VecModel::from(names)));
+}
+
+/// `$110=3000.000` → (110, "3000.000").
+fn grbl_setting(text: &str) -> Option<(u32, String)> {
+    let (n, v) = text.strip_prefix('$')?.split_once('=')?;
+    Some((n.parse().ok()?, v.trim().to_string()))
+}
+
+/// Libellé des réglages GRBL courants (les autres restent affichés avec leur seul numéro).
+fn grbl_setting_label(n: u32) -> &'static str {
+    match n {
+        0 => "durée d'impulsion pas (µs)",
+        1 => "délai avant repos des moteurs (ms)",
+        2 => "inversion des impulsions",
+        3 => "inversion des sens",
+        4 => "inversion de l'activation moteurs",
+        5 => "inversion des fins de course",
+        6 => "inversion de la sonde",
+        10 => "contenu du rapport d'état",
+        11 => "déviation de jonction (mm)",
+        12 => "tolérance des arcs (mm)",
+        13 => "rapport en pouces",
+        20 => "limites logicielles",
+        21 => "limites matérielles",
+        22 => "prise d'origine active",
+        23 => "sens de la prise d'origine",
+        24 => "vitesse de recherche origine, lente (mm/min)",
+        25 => "vitesse de recherche origine (mm/min)",
+        26 => "anti-rebond fins de course (ms)",
+        27 => "dégagement après origine (mm)",
+        30 => "vitesse broche max (tr/min)",
+        31 => "vitesse broche min (tr/min)",
+        32 => "mode laser",
+        100 => "pas par mm X",
+        101 => "pas par mm Y",
+        102 => "pas par mm Z",
+        110 => "vitesse max X (mm/min)",
+        111 => "vitesse max Y (mm/min)",
+        112 => "vitesse max Z (mm/min)",
+        120 => "accélération X (mm/s²)",
+        121 => "accélération Y (mm/s²)",
+        122 => "accélération Z (mm/s²)",
+        130 => "course X (mm)",
+        131 => "course Y (mm)",
+        132 => "course Z (mm)",
+        _ => "",
+    }
+}
+
+fn settings_rows(map: &std::collections::BTreeMap<u32, String>) -> ModelRc<FileEntry> {
+    let rows: Vec<FileEntry> = map
+        .iter()
+        .map(|(n, v)| FileEntry {
+            name: format!("${n} = {v}").into(),
+            info: grbl_setting_label(*n).into(),
+            badge: "".into(),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+/// Arrêt du système. `deploy/deployer.ps1` autorise cette seule commande sans mot de passe (sudoers).
+fn power_off() -> Result<(), String> {
+    if cfg!(not(target_os = "linux")) {
+        return Err("Extinction possible seulement sur le CB1".into());
+    }
+    let status = std::process::Command::new("sudo")
+        .args(["-n", "/usr/bin/systemctl", "poweroff"])
+        .status()
+        .map_err(|e| format!("Extinction impossible : {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Extinction refusée : droit absent sur le CB1 (refaire le déploiement)".into())
+    }
+}
+
+/// Ligne `[PRB:x,y,z:ok]` de GRBL : `Some(Some(z machine))` au contact, `Some(None)` sans contact.
+fn probe_contact_z(text: &str) -> Option<Option<f64>> {
+    let body = text.strip_prefix("[PRB:")?.strip_suffix(']')?;
+    let (pos, ok) = body.rsplit_once(':')?;
+    let z = pos.split(',').nth(2)?.trim().parse::<f64>().ok()?;
+    Some((ok == "1").then_some(z))
+}
+
+/// Encadré « Dernier palpage » : texte, et 0 aucun, 1 réussi, 2 échec.
+fn probe_summary(probe: Option<&(Instant, Result<f64, String>)>) -> (String, i32) {
+    match probe {
+        None => ("Aucun palpage depuis le démarrage".into(), 0),
+        Some((at, r)) => {
+            let ago = fmt_ago(at.elapsed().as_secs());
+            match r {
+                Ok(z) => (
+                    format!("Réussi {ago} : contact à Z machine {z:.3}, Z0 réglé sur le dessus de la pièce"),
+                    1,
+                ),
+                Err(why) => (format!("Échec {ago} : {why}. Le zéro Z n'a pas changé."), 2),
+            }
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -754,7 +1072,7 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
     set_msg(ui, &format!("{name} chargé"), false);
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(a.rates, a.accel);
-    a.job_summary = analyze(&lines);
+    (a.job_summary, a.job_bounds) = analyze(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
     a.resume_hint = match &a.pending_resume {
@@ -801,10 +1119,16 @@ fn publish(ui: &AppWindow, a: &App) {
             a.settings.spindle,
         ],
         macros: a.macros.iter().map(|(n, _)| n.clone()).collect(),
+        macro_commands: a.macros.iter().map(|(_, c)| c.join(" ; ")).collect(),
         rates: a.rates,
         accel: a.accel,
+        pins: a.pins.clone(),
+        envelope: envelope(a),
+        resume_path: a.pending_resume.as_ref().map(|(p, _)| p.clone()),
+        resume_line: a.pending_resume.as_ref().map(|(_, l)| *l),
         job_name: ui.get_loaded_name().into(),
         job_info: ui.get_loaded_info().into(),
+        job_bounds: a.job_bounds.clone(),
         job_loaded: ui.get_job_loaded(),
         job_running: a.job_running,
         job_suspended: ui.get_job_suspended(),
@@ -886,7 +1210,20 @@ fn main() -> Result<(), slint::PlatformError> {
     let (web_tx, web_rx) = std::sync::mpsc::channel::<web::WebReq>();
 
     let console = Rc::new(VecModel::<ConsoleLine>::default());
-    ui.set_console(ModelRc::from(console.clone()));
+    let hide_ok = Rc::new(std::cell::Cell::new(false));
+    let shown = Rc::new(slint::FilterModel::new(console.clone(), {
+        let hide_ok = hide_ok.clone();
+        move |l: &ConsoleLine| !(hide_ok.get() && l.kind == 0 && l.text == "ok")
+    }));
+    ui.set_console(ModelRc::from(shown.clone()));
+    ui.on_toggle_hide_ok({
+        let (weak, hide_ok) = (ui.as_weak(), hide_ok.clone());
+        move || {
+            hide_ok.set(!hide_ok.get());
+            weak.unwrap().set_hide_ok(hide_ok.get());
+            shown.reset();
+        }
+    });
     let app = Rc::new(RefCell::new(App {
         tx,
         connected: false,
@@ -921,6 +1258,7 @@ fn main() -> Result<(), slint::PlatformError> {
         accel: [300.0, 300.0, 300.0],
         est: Vec::new(),
         job_summary: String::new(),
+        job_bounds: String::new(),
         job_path: None,
         job_map: (0, 0),
         resume_hint: None,
@@ -942,6 +1280,10 @@ fn main() -> Result<(), slint::PlatformError> {
         job_started_at: 0,
         stop_requested: false,
         job_starting: false,
+        pins: String::new(),
+        history: Vec::new(),
+        probe: None,
+        grbl_settings: std::collections::BTreeMap::new(),
     }));
     {
         let mut a = app.borrow_mut();
@@ -963,8 +1305,7 @@ fn main() -> Result<(), slint::PlatformError> {
             );
         }
         apply_settings(&ui, &a.settings);
-        let names: Vec<SharedString> = a.macros.iter().map(|(n, _)| n.into()).collect();
-        ui.set_macros(ModelRc::new(VecModel::from(names)));
+        show_macros(&ui, &a.macros);
     }
 
     // --- Ports ---
@@ -1028,7 +1369,10 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_run_macro({
         let act = act.clone();
         move |i| {
-            act(Action::Macro { index: i as usize });
+            act(Action::Macro {
+                index: i as usize,
+                name: None,
+            });
         }
     });
 
@@ -1046,6 +1390,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 4 => fmt_num(s.retract),
                 5 => fmt_num(s.spindle),
                 30 => (a.resume_hint.unwrap_or(0) + 1).to_string(),
+                40 => ui.get_custom_step().to_string(),
+                41 => ui.get_z_custom_step().to_string(),
                 _ => String::new(),
             };
             a.keypad_target = target;
@@ -1094,6 +1440,20 @@ fn main() -> Result<(), slint::PlatformError> {
                 let a = app.borrow();
                 (a.keypad_target, a.keypad_value.trim().to_string(), a.keypad_load)
             };
+            if let 40 | 41 = target {
+                match free_step(&text) {
+                    Ok(v) if target == 40 => {
+                        ui.set_custom_step(fmt_num(v).into());
+                        ui.set_step_index(-1);
+                    }
+                    Ok(v) => {
+                        ui.set_z_custom_step(fmt_num(v).into());
+                        ui.set_z_step_index(-1);
+                    }
+                    Err(e) => return set_msg(&ui, &e, true),
+                }
+                return ui.set_keypad_open(false);
+            }
             let action = match target {
                 20 => Action::Mdi { line: text },
                 30 => Action::ResumeAt {
@@ -1105,28 +1465,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         set_msg(&ui, &format!("Valeur invalide : « {text} »"), true);
                         return;
                     };
-                    match target {
-                        1 => Action::SetSetting {
-                            field: SettingField::Plate,
-                            value,
-                        },
-                        2 => Action::SetSetting {
-                            field: SettingField::Depth,
-                            value,
-                        },
-                        3 => Action::SetSetting {
-                            field: SettingField::Feed,
-                            value,
-                        },
-                        4 => Action::SetSetting {
-                            field: SettingField::Retract,
-                            value,
-                        },
-                        5 => Action::SetSetting {
-                            field: SettingField::Spindle,
-                            value,
-                        },
-                        10..=12 => Action::SetWork {
+                    match (target, setting_field(target)) {
+                        (_, Some(field)) => Action::SetSetting { field, value },
+                        (10..=12, _) => Action::SetWork {
                             axis: ['X', 'Y', 'Z'][(target - 10) as usize],
                             value,
                         },
@@ -1191,23 +1532,10 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // --- Jog ---
-    let jog_params = |ui: &AppWindow| -> (f64, f64) {
-        let step = ui
-            .get_steps()
-            .row_data(ui.get_step_index() as usize)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1.0);
-        let feed = ui
-            .get_feeds()
-            .row_data(ui.get_feed_index() as usize)
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1000.0);
-        (step, feed)
-    };
     ui.on_jog({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (step, feed) = jog_params(&weak.unwrap());
+            let (step, feed) = jog_params(&weak.unwrap(), dz != 0);
             act(Action::Jog {
                 dx: dx as i8,
                 dy: dy as i8,
@@ -1220,11 +1548,24 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_jog_start({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (_, feed) = jog_params(&weak.unwrap());
+            let (_, feed) = jog_params(&weak.unwrap(), dz != 0);
             act(Action::JogStart {
                 dx: dx as i8,
                 dy: dy as i8,
                 dz: dz as i8,
+                feed,
+            });
+        }
+    });
+    ui.on_jog_z({
+        let (weak, act) = (ui.as_weak(), act.clone());
+        move |dz, step| {
+            let (_, feed) = jog_params(&weak.unwrap(), true);
+            act(Action::Jog {
+                dx: 0,
+                dy: 0,
+                dz: dz as i8,
+                step: f64::from(step),
                 feed,
             });
         }
@@ -1251,12 +1592,116 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.on_load_file({
-        let (app, act) = (app.clone(), act.clone());
+        let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move |i| {
-            let path = app.borrow().files.get(i as usize).cloned();
-            if let Some(path) = path {
-                act(Action::LoadFile { path });
+            let ui = weak.unwrap();
+            if ui.get_files_root() != 2 {
+                let path = app.borrow().files.get(i as usize).cloned();
+                if let Some(path) = path {
+                    act(Action::LoadFile { path });
+                }
+                return;
             }
+            let Some(record) = app.borrow().history.get(i as usize).cloned() else {
+                return;
+            };
+            // Le chemin vient d'un fichier texte : il doit rester dans les dossiers G-code.
+            let Some(path) = files::inside_roots(&files::Roots::from_env(), Path::new(&record.path)) else {
+                set_msg(&ui, "Fichier introuvable dans les dossiers G-code", true);
+                return;
+            };
+            if act(Action::LoadFile { path }) && record.result != "terminé" {
+                app.borrow_mut().resume_hint = record.line.map(|l| l.saturating_sub(1));
+            }
+        }
+    });
+    ui.on_select_file({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let ui = weak.unwrap();
+            let a = app.borrow();
+            let detail = match (ui.get_files_root(), a.files.get(i as usize), a.history.get(i as usize)) {
+                (2, _, Some(r)) => {
+                    let why = if r.reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" : {}", r.reason)
+                    };
+                    format!("{}{why}", r.path)
+                }
+                (_, Some(p), _) => file_detail(p, a.rates, a.accel),
+                _ => String::new(),
+            };
+            ui.set_selected_detail(detail.into());
+            let path = match ui.get_files_root() {
+                2 => a.history.get(i as usize).map(|r| PathBuf::from(&r.path)),
+                _ => a.files.get(i as usize).cloned(),
+            };
+            let img = path.and_then(|p| file_preview(&p, 300, 220));
+            ui.set_preview_image(img.map(slint::Image::from_rgb8).unwrap_or_default());
+        }
+    });
+    ui.on_power_off({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            let ui = weak.unwrap();
+            if app.borrow().job_running {
+                set_msg(&ui, "Impossible pendant un usinage", true);
+                return;
+            }
+            match power_off() {
+                Ok(()) => set_msg(&ui, "Extinction du CB1… attendez que l'écran s'éteigne", false),
+                Err(e) => set_msg(&ui, &e, true),
+            }
+        }
+    });
+    ui.on_delete_file({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let ui = weak.unwrap();
+            let mut a = app.borrow_mut();
+            let Some(path) = a.files.get(i as usize).cloned().filter(|_| ui.get_files_root() == 0) else {
+                return;
+            };
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let r = gcodes_relative(&path)
+                .ok_or_else(|| "Fichier hors du dossier gcodes".to_string())
+                .and_then(|rel| {
+                    // Le chargé est protégé : LANCER l'usinerait encore.
+                    let busy = a.shared.lock().ok().and_then(|s| s.job_file.clone());
+                    files::delete(&files::Roots::from_env(), files::Root::Gcodes, &rel, busy.as_deref())
+                });
+            match r {
+                Ok(()) => {
+                    set_msg(&ui, &format!("{name} supprimé"), false);
+                    refresh_files(&ui, &mut a);
+                }
+                Err(e) => set_msg(&ui, &e, true),
+            }
+        }
+    });
+    ui.on_show_bounds({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            let a = app.borrow();
+            if !a.job_bounds.is_empty() {
+                set_msg(
+                    &weak.unwrap(),
+                    &format!("Bornes du programme : {}", a.job_bounds),
+                    false,
+                );
+            }
+        }
+    });
+    // Sur le CB1, systemd relance l'appli (Restart=always) ; sur le PC, elle se ferme.
+    ui.on_restart_app({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            if app.borrow().job_running {
+                set_msg(&weak.unwrap(), "Impossible pendant un usinage", true);
+                return;
+            }
+            std::process::exit(0);
         }
     });
     ui.on_start_job({
@@ -1397,6 +1842,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_feed_text(format!("{:.0}", st.feed.unwrap_or(0.0)).into());
                         ui.set_spindle_text(format!("{:.0}", st.spindle.unwrap_or(0.0)).into());
                         ui.set_probe_contact(st.pins.as_deref().is_some_and(|p| p.contains('P')));
+                        a.pins = st.pins.unwrap_or_default();
+                        ui.set_pins(a.pins.clone().into());
                         ui.set_check_mode(st.state == "Check");
                         if let Some((f, r, s)) = st.ov {
                             ui.set_ov_rapid(format!("{r}%").into());
@@ -1429,6 +1876,10 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                         }
+                        if let Some((n, v)) = grbl_setting(&text) {
+                            a.grbl_settings.insert(n, v);
+                            ui.set_grbl_settings(settings_rows(&a.grbl_settings));
+                        }
                         for (k, key) in ["$130=", "$131=", "$132="].iter().enumerate() {
                             if let Some(v) = text.strip_prefix(key).and_then(|v| v.parse::<f32>().ok()) {
                                 a.travel[k] = Some(v);
@@ -1436,8 +1887,10 @@ fn main() -> Result<(), slint::PlatformError> {
                                 a.path_dirty = true;
                             }
                         }
-                        if text.starts_with("[PRB:") {
-                            if text.ends_with(":1]") {
+                        if let Some(z) = probe_contact_z(&text) {
+                            let ok = z.is_some();
+                            a.probe = Some((Instant::now(), z.ok_or_else(|| "aucun contact".to_string())));
+                            if ok {
                                 set_msg(&ui, "Palpage réussi : zéro Z réglé sur le dessus de la plaque", false);
                             } else {
                                 set_msg(&ui, "Palpage : aucun contact", true);
@@ -1452,7 +1905,18 @@ fn main() -> Result<(), slint::PlatformError> {
                             a.console.remove(0);
                         }
                     }
-                    Ev::Alarm(n) => set_msg(&ui, &grbl::alarm_text(n), true),
+                    Ev::Alarm(n) => {
+                        // 4 et 5 : échecs de palpage (sonde déjà en contact, ou rien touché sur la descente).
+                        if n == 4 || n == 5 {
+                            let why = if n == 4 {
+                                "la sonde touchait déjà au départ".to_string()
+                            } else {
+                                format!("aucun contact sur {} mm de descente", fmt_num(a.settings.depth))
+                            };
+                            a.probe = Some((Instant::now(), Err(why)));
+                        }
+                        set_msg(&ui, &grbl::alarm_text(n), true);
+                    }
                     Ev::Error(n) => {
                         if !a.job_running {
                             set_msg(&ui, &grbl::error_text(n), true);
@@ -1565,6 +2029,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_progress_elapsed(fmt_duration(elapsed).into());
                 let left = if a.job_running && done >= total && frac >= 0.99 {
                     "fin des mouvements…".to_string()
+                } else if !a.job_running && a.job_end.is_some() && !a.tp.is_empty() && a.exec_seg >= a.tp.segs.len() {
+                    "terminé".to_string()
                 } else if a.job_running && !a.est.is_empty() {
                     // Estimation corrigée par la vitesse réellement observée depuis le début.
                     let start_seg = a.tp.segs.iter().position(|s| s.line as usize >= a.job_map.0).unwrap_or(0);
@@ -1585,6 +2051,11 @@ fn main() -> Result<(), slint::PlatformError> {
             }
             if ui.get_page() == 2 {
                 render_path(&ui, &mut a);
+            }
+            if ui.get_page() == 5 {
+                let (text, kind) = probe_summary(a.probe.as_ref());
+                ui.set_probe_result(text.into());
+                ui.set_probe_result_kind(kind);
             }
             publish(&ui, &a);
 
@@ -1621,6 +2092,57 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jog_feed_is_capped_by_the_slowest_moving_axis() {
+        let rates = [3000.0, 2500.0, 1000.0];
+        assert_eq!(capped_feed(1, 0, 0, 3000.0, rates), 3000.0);
+        assert_eq!(capped_feed(0, 1, 0, 3000.0, rates), 2500.0);
+        assert_eq!(capped_feed(0, 0, -1, 3000.0, rates), 1000.0);
+        assert_eq!(capped_feed(1, 1, 1, 500.0, rates), 500.0);
+        assert_eq!(
+            capped_feed(0, 0, 1, 3000.0, [3000.0, 3000.0, 0.0]),
+            3000.0,
+            "rate unknown"
+        );
+    }
+
+    #[test]
+    fn probe_report_gives_the_contact_z() {
+        assert_eq!(probe_contact_z("[PRB:-12.000,-3.500,-42.135:1]"), Some(Some(-42.135)));
+        assert_eq!(probe_contact_z("[PRB:0.000,0.000,-10.000:0]"), Some(None));
+        assert_eq!(probe_contact_z("[GC:G0 G54]"), None);
+        assert_eq!(probe_contact_z("[PRB:abc:1]"), None);
+        let at = Instant::now();
+        assert_eq!(probe_summary(None).1, 0);
+        assert_eq!(probe_summary(Some(&(at, Ok(-42.135)))).1, 1);
+        let (text, kind) = probe_summary(Some(&(at, Err("aucun contact sur 10 mm de descente".into()))));
+        assert_eq!(kind, 2);
+        assert!(
+            text.contains("aucun contact") && text.contains("n'a pas changé"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn ages_are_relative_and_keypad_titles_show_the_range() {
+        assert_eq!(fmt_ago(30), "à l'instant");
+        assert_eq!(fmt_ago(5 * 60), "il y a 5 min");
+        assert_eq!(fmt_ago(3 * 3600 + 59), "il y a 3 h");
+        assert_eq!(fmt_ago(2 * 86_400), "il y a 2 j");
+        assert!(edit_title(2).ends_with("de 0.5 à 100"), "{}", edit_title(2));
+        assert_eq!(edit_title(20), "Commande G-code à envoyer");
+    }
+
+    #[test]
+    fn free_step_accepts_a_comma_and_rejects_out_of_range() {
+        assert_eq!(free_step("2.5"), Ok(2.5));
+        assert_eq!(free_step("0,05"), Ok(0.05));
+        assert_eq!(free_step("400"), Ok(400.0));
+        for bad in ["0", "-1", "0.0001", "401", "", "abc"] {
+            assert!(free_step(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn connection_keeps_the_web_server_error_visible() {

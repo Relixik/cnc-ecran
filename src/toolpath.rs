@@ -459,7 +459,8 @@ pub struct Scene<'a> {
 const BG: [u8; 3] = [0x16, 0x16, 0x16];
 const GRID: [u8; 3] = [0x55, 0x55, 0x55];
 const RAPID: [u8; 3] = [0x80, 0x80, 0x80];
-const DONE: [u8; 3] = [0xff, 0x52, 0x52];
+/// Orange : le rouge est la couleur d'accent de l'interface.
+const DONE: [u8; 3] = [0xff, 0xa7, 0x26];
 const CUT_LOW: [u8; 3] = [0x1e, 0x6f, 0xd0];
 const CUT_HIGH: [u8; 3] = [0x9c, 0xe0, 0xff];
 const AX: [[u8; 3]; 3] = [[0xef, 0x53, 0x50], [0x66, 0xbb, 0x6a], [0x42, 0xa5, 0xf5]];
@@ -600,16 +601,16 @@ impl Renderer {
             && done >= self.painted_done;
         if !reuse {
             let mut cv = Canvas::new(w, h);
-            // Course machine : cadre au sol et montants.
+            // Course machine : cadre au sol et montants, en pointillés discrets (pas une ligne d'horizon).
             if let Some((lo, hi)) = scene.envelope {
                 let z0 = lo[2];
                 let c = |x: f32, y: f32, z: f32| proj([x, y, z]);
                 let corners = [(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])];
                 for i in 0..4 {
                     let (a, b) = (corners[i], corners[(i + 1) % 4]);
-                    cv.line(c(a.0, a.1, z0), c(b.0, b.1, z0), GRID, 0.9, 0);
-                    cv.line(c(a.0, a.1, hi[2]), c(b.0, b.1, hi[2]), GRID, 0.35, 0);
-                    cv.line(c(a.0, a.1, z0), c(a.0, a.1, hi[2]), GRID, 0.35, 0);
+                    cv.line(c(a.0, a.1, z0), c(b.0, b.1, z0), GRID, 0.7, 6);
+                    cv.line(c(a.0, a.1, hi[2]), c(b.0, b.1, hi[2]), GRID, 0.35, 6);
+                    cv.line(c(a.0, a.1, z0), c(a.0, a.1, hi[2]), GRID, 0.35, 6);
                 }
             }
             let segs = &scene.path.segs;

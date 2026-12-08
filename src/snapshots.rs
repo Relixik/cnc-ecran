@@ -1,0 +1,185 @@
+//! Offscreen renders of the 7" screen, to review the layout without opening a window.
+//! `cargo test screen_snapshots -- --ignored` writes one PPM per scene to `target/snapshots/`.
+
+use std::rc::Rc;
+
+use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+use slint::platform::{Platform, WindowAdapter};
+use slint::{ComponentHandle, ModelRc, PhysicalSize, PlatformError, Rgb8Pixel, SharedString, VecModel};
+
+use crate::{AppWindow, AxisInfo, FileEntry};
+
+const W: u32 = 1024;
+const H: u32 = 600;
+
+struct Offscreen(Rc<MinimalSoftwareWindow>);
+
+impl Platform for Offscreen {
+    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+        Ok(self.0.clone())
+    }
+}
+
+fn axes(x: &str, y: &str, z: &str) -> ModelRc<AxisInfo> {
+    let row = |n: &str, v: &str| AxisInfo {
+        name: n.into(),
+        work: v.into(),
+        machine: format!("-{v}").into(),
+    };
+    ModelRc::new(VecModel::from(vec![row("X", x), row("Y", y), row("Z", z)]))
+}
+
+fn base(ui: &AppWindow) {
+    ui.set_connected(true);
+    ui.set_port_name("/dev/ttyUSB0".into());
+    ui.set_state_kind(1);
+    ui.set_state_text("Prêt".into());
+    ui.set_axes(axes("12.500", "-3.250", "5.000"));
+    let files = [
+        ("exemple_poche.nc", "chargé"),
+        ("plaque_gravure_logo_v2.gcode", "interrompu L120"),
+        ("test.nc", ""),
+    ]
+    .map(|(n, b)| FileEntry {
+        name: n.into(),
+        info: "12 ko  ·  modifié il y a 3 h".into(),
+        badge: b.into(),
+    });
+    ui.set_files(ModelRc::new(VecModel::from(files.to_vec())));
+    let ports: Vec<SharedString> = vec!["/dev/ttyUSB0".into(), "Simulateur".into()];
+    ui.set_ports(ModelRc::new(VecModel::from(ports)));
+    ui.set_files_dir("/home/cnc/gcodes".into());
+}
+
+fn loaded(ui: &AppWindow) {
+    ui.set_job_loaded(true);
+    ui.set_loaded_name("exemple_poche.nc".into());
+    ui.set_loaded_info("2 450 lignes · 12 min estimées".into());
+}
+
+fn running(ui: &AppWindow) {
+    loaded(ui);
+    ui.set_job_running(true);
+    ui.set_state_kind(2);
+    ui.set_state_text("Usinage".into());
+    ui.set_progress(0.42);
+    ui.set_progress_lines("1 029 / 2 450".into());
+}
+
+#[test]
+#[ignore = "writes images for manual review"]
+fn screen_snapshots() {
+    let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+    window.set_size(PhysicalSize::new(W, H));
+    slint::platform::set_platform(Box::new(Offscreen(window.clone()))).unwrap();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/snapshots");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    type Setup = fn(&AppWindow);
+    let scenes: &[(&str, i32, Setup)] = &[
+        ("tableau", 0, |_| {}),
+        ("tableau-alarme", 0, |ui| {
+            ui.set_state_kind(4);
+            ui.set_state_text("Alarme".into());
+        }),
+        ("tableau-z", 0, |ui| ui.set_jog_group(1)),
+        ("tableau-usinage", 0, |ui| {
+            running(ui);
+            ui.set_progress_left("≈ 06m40s".into());
+        }),
+        ("repere", 0, |ui| ui.set_wcs_open(true)),
+        ("tableau-pas-libre", 0, |ui| {
+            ui.set_custom_step("2.5".into());
+            ui.set_step_index(-1);
+        }),
+        ("palpage", 5, |_| {}),
+        ("palpage-reussi", 5, |ui| {
+            ui.set_probe_result(
+                "Réussi il y a 2 min : contact à Z machine -42.135, Z0 réglé sur le dessus de la pièce".into(),
+            );
+            ui.set_probe_result_kind(1);
+        }),
+        ("fichiers", 1, |ui| {
+            ui.set_usb_available(true);
+            ui.set_selected_file(1);
+            ui.set_selected_detail("40 × 40 × 13 mm  ·  2 450 lignes  ·  durée ≈ 12m30s".into());
+        }),
+        ("fichiers-supprimer", 1, |ui| {
+            ui.set_selected_file(2);
+            ui.set_delete_armed(true);
+        }),
+        ("macros", 0, |ui| {
+            let m: Vec<SharedString> = vec!["Parking".into(), "Au-dessus du zéro".into()];
+            ui.set_macros(ModelRc::new(VecModel::from(m)));
+            ui.set_macros_open(true);
+        }),
+        ("reglages-grbl", 4, |ui| {
+            let rows = [
+                ("$22 = 1", "prise d'origine active"),
+                ("$110 = 3000.000", "vitesse max X (mm/min)"),
+                ("$112 = 1000.000", "vitesse max Z (mm/min)"),
+            ]
+            .map(|(n, i)| FileEntry {
+                name: n.into(),
+                info: i.into(),
+                badge: "".into(),
+            });
+            ui.set_grbl_settings(ModelRc::new(VecModel::from(rows.to_vec())));
+            ui.set_settings_open(true);
+        }),
+        ("fichiers-historique", 1, |ui| {
+            ui.set_files_root(2);
+            let rows = [
+                ("boite.nc", "interrompu  ·  10m12s  ·  il y a 2 h", "ligne 120"),
+                ("plaque.nc", "terminé  ·  03m05s  ·  il y a 1 j", ""),
+            ]
+            .map(|(n, i, b)| FileEntry {
+                name: n.into(),
+                info: i.into(),
+                badge: b.into(),
+            });
+            ui.set_files(ModelRc::new(VecModel::from(rows.to_vec())));
+        }),
+        ("console", 3, |ui| {
+            let lines: Vec<crate::ConsoleLine> = (0..40)
+                .map(|i| crate::ConsoleLine {
+                    text: format!("ok {i}").into(),
+                    kind: i % 3,
+                })
+                .collect();
+            ui.set_console(ModelRc::new(VecModel::from(lines)));
+        }),
+        ("usinage-repos", 2, loaded),
+        ("usinage-en-cours", 2, running),
+        ("usinage-pause", 2, |ui| {
+            running(ui);
+            ui.set_state_kind(3);
+            ui.set_state_text("Pause".into());
+        }),
+        ("machine", 4, |_| {}),
+        ("machine-deconnecte", 4, |ui| {
+            ui.set_connected(false);
+            ui.set_state_kind(0);
+            ui.set_state_text("Déconnecté".into());
+        }),
+        ("machine-reset-arme", 4, |ui| ui.set_reset_armed(true)),
+        ("machine-extinction-armee", 4, |ui| ui.set_power_armed(true)),
+    ];
+    for (name, page, setup) in scenes {
+        let ui = AppWindow::new().unwrap();
+        ui.show().unwrap();
+        base(&ui);
+        ui.set_page(*page);
+        setup(&ui);
+        slint::platform::update_timers_and_animations();
+        let mut buf = vec![Rgb8Pixel::default(); (W * H) as usize];
+        window.request_redraw();
+        window.draw_if_needed(|r| {
+            r.render(&mut buf, W as usize);
+        });
+        let mut ppm = format!("P6\n{W} {H}\n255\n").into_bytes();
+        ppm.extend(buf.iter().flat_map(|p| [p.r, p.g, p.b]));
+        std::fs::write(dir.join(format!("{name}.ppm")), ppm).unwrap();
+        ui.hide().unwrap();
+    }
+}
