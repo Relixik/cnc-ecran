@@ -53,13 +53,13 @@ P.append(fig("01-tableau", "La page <b>Tableau</b>, celle que tu utilises le plu
 P.append(legend(
     "<b>Menu</b> : Tableau, Palpage, Fichiers, Usinage, Console, Machine.",
     "<b>Pastille d'état</b> : vert <i>Prêt</i>, bleu <i>Usinage</i>, orange <i>Pause</i>, rouge <i>Alarme</i>.",
-    "<b>ORIGINE</b> : prise d'origine (la machine va toucher ses fins de course). Devient <b>DÉBLOQUER</b> en cas d'alarme.",
+    "<b>PRISE D'ORIGINE</b> : la machine va toucher ses fins de course. Devient <b>DÉBLOQUER</b> en cas d'alarme. Un appui sur « repère G54 › » ouvre le choix du repère.",
     "<b>STOP</b> : arrêt de l'usinage, toujours visible. La position est conservée.",
     "<b>Position pièce</b> (gros chiffres) et, en petit, la position <b>machine</b>. Un appui sur un chiffre permet de saisir une valeur ; le bouton <b>0</b> fait le zéro de cet axe.",
     "<b>ZÉRO XY / ZÉRO XYZ</b> : la position actuelle devient l'origine de ta pièce.",
-    "<b>Pas</b> (distance par appui), <b>vitesse</b> et <b>mode</b> : pas à pas, ou continu tant que le doigt reste appuyé.",
+    "<b>Réglages XY / Z</b> : chacun son <b>pas</b> (distance par appui ; <b>…</b> pour en saisir un autre) et sa <b>vitesse</b> ; <b>mode</b> pas à pas, ou continu tant que le doigt reste appuyé.",
     "<b>Flèches de déplacement</b> X / Y (et diagonales), Z+ / Z− à droite.",
-    "<b>Raccourcis</b> : aller à X0 Y0, aller à Z0, Z tout en haut, origine Z seule.",
+    "<b>Aller à</b> : X0 Y0, Z0, Z tout en haut. La prise d'origine de Z seul est sur la page Machine.",
     "<b>Broche</b> : MARCHE / ARRÊT (si la carte la commande ; sinon interrupteur et molette).",
 ))
 P.append(note("<b>Deux sortes de coordonnées.</b> La position <b>machine</b> est fixée par la prise d'origine et ne change jamais d'elle-même. "
@@ -80,13 +80,13 @@ P.append(step("B", "Vérifier la connexion — page Machine",
     "Si l'écran affiche « Plusieurs ports USB » : choisis le port puis <b>CONNECTER</b>.",
     "<b>Repère de travail</b> : laisse <b>G54</b> (sert seulement si tu veux mémoriser plusieurs zéros).",
     "<b>MODE TEST</b> : vérifie un fichier sans bouger (voir étape 6).",
-    "<b>RESET</b> : redémarre le contrôleur (sort aussi du mode test).")))
+    "<b>RESET</b> : redémarre le contrôleur (sort aussi du mode test). Un second appui sur <b>CONFIRMER LE RESET</b> est demandé.")))
 P.append(step("C", "Lire les réglages de la machine — page Console",
     fig("03-console-reglages", "Page Console après un appui sur $$ (valeurs du simulateur).", [(360, 480), (104, 480), (104, 536), (104, 112)]) + legend(
     "<b>$$</b> affiche tous les réglages GRBL, <b>$I</b> la version du firmware.",
     "<b>SAISIR G-CODE</b> : taper n'importe quelle commande au clavier tactile.",
-    "<b>Macros</b> : suites de commandes prêtes à l'emploi.",
-    "Les réponses de la machine s'affichent ici.") + note(
+    "<b>MASQUER OK</b> : cache les réponses « ok » pour mieux lire le reste.",
+    "Les réponses de la machine s'affichent ici. Les réglages se lisent aussi, commentés, dans <b>Machine → RÉGLAGES GRBL ($$)</b>.") + note(
     "<b>La première fois sur la vraie machine</b>, appuie sur <b>$I</b> puis <b>$$</b> et envoie-moi le résultat. Points à vérifier : "
     "<code>$22=1</code> (prise d'origine active), <code>$23</code> (sens de l'origine), <code>$130 $131 $132</code> (course ≈ 400 / 400 / 75 mm). "
     "Ne modifie pas les réglages <code>$</code> sans savoir ce qu'ils font.", "warn")))
@@ -105,19 +105,19 @@ P.append(step("1", "Dans ton logiciel de FAO (sur le PC)", """
 <ul>
 <li>Post-processeur <b>GRBL</b>, unités en <b>mm</b>.</li>
 <li>Repère où est <b>l'origine du programme</b> : en général le <b>coin avant gauche, dessus de la pièce</b>. C'est là que tu feras le zéro sur la machine.</li>
-<li>Exporte le fichier : <code>.nc</code>, <code>.gcode</code>, <code>.ngc</code> ou <code>.tap</code>.</li>
+<li>Exporte le fichier : <code>.nc</code>, <code>.gcode</code>, <code>.ngc</code>, <code>.tap</code>, <code>.gc</code> ou <code>.cnc</code>.</li>
 </ul>"""))
-P.append(step("2", "Déposer le fichier sur le CB1 avec CNCjs", """
+P.append(step("2", "Envoyer le fichier sur le CB1 depuis la page web", """
 <ul>
-<li>Sur le PC, ouvre <b>http://adresse-du-cb1:8000</b>.</li>
-<li>Dans le widget <b>Watch Directory</b>, glisse le fichier (pas « Upload G-code », qui ne l'enregistre pas).</li>
-<li>Sur l'écran : <b>Fichiers → ACTUALISER</b>, le fichier apparaît.</li>
-</ul>""" + note("CNCjs sert seulement à <b>déposer</b> les fichiers. Ne connecte pas CNCjs à la machine (bouton <i>Open</i>) : un seul des deux peut utiliser le port USB.")))
+<li>Sur le PC, ouvre <b>http://adresse-du-cb1/</b> dans le navigateur (même réseau, rien à installer).</li>
+<li>Onglet <b>Fichiers</b> : glisse le fichier sur la liste, ou bouton <b>Envoyer…</b>.</li>
+<li>Il apparaît tout seul dans la page <b>Fichiers</b> de l'écran.</li>
+</ul>""" + note("Un fichier du même nom existe déjà ? La page propose de le remplacer. Le programme chargé sur l'écran ne peut être ni remplacé, ni renommé, ni supprimé.")))
 
 # --- 4. Routine
 P.append('<h2 class="chap">4. Usiner : la routine en 8 étapes</h2>')
 P.append(step("1", "Prise d'origine", """
-<ul><li>Vérifie que rien ne gêne, puis appuie sur <b>ORIGINE</b> (en haut). La machine va en haut puis dans son coin, la pastille repasse à <b>Prêt</b>.</li>
+<ul><li>Vérifie que rien ne gêne, puis appuie sur <b>PRISE D'ORIGINE</b> (en haut). La machine va en haut puis dans son coin, la pastille repasse à <b>Prêt</b>.</li>
 <li>À faire <b>à chaque allumage</b>.</li></ul>""" + note(
 "Sur ta 4040-PRO MAX l'origine est <b>à l'avant gauche, en haut</b> (à confirmer). Depuis ce coin, on va vers la pièce avec <b>X+</b> (droite), <b>Y+</b> (fond) et <b>Z−</b> (descendre).")))
 P.append(step("2", "Brider la pièce et monter la fraise", "<p>Pièce bien à plat et bien serrée, fraise serrée dans la pince.</p>"))
@@ -137,15 +137,15 @@ P.append(step("4", "Faire le zéro Z avec la plaque",
 <li>Pose la <b>plaque sur la pièce</b>, sous la fraise, et la <b>pince sur la fraise</b>.</li>
 <li>Page <b>Palpage</b> : vérifie le voyant (touche la plaque avec la pince).</li>
 <li><b>LANCER LE PALPAGE Z</b> : la fraise descend lentement, touche, remonte.</li>
-<li>Message <b>« Palpage réussi »</b> : le dessus de la pièce est maintenant <b>Z0</b>.</li>
+<li>Message <b>« Palpage réussi »</b> : le dessus de la pièce est maintenant <b>Z0</b>. L'encadré <b>Dernier palpage</b> garde le résultat.</li>
 <li><b>Retire la plaque et la pince.</b></li></ol>""" +
     fig("08-palpage-reussi", "Le message en haut confirme le palpage.", [(372, 14), (108, 516)]) +
     note("Sans plaque : descends au pas de 0.1 jusqu'à pincer une feuille de papier entre fraise et pièce, puis bouton <b>0</b> de l'axe Z.")))
 P.append(step("5", "Charger le programme",
     fig("09-fichiers", "Page Fichiers.", [(112, 214), (104, 530), (868, 112)]) + legend(
     "Appuie sur le fichier pour le sélectionner.",
-    "<b>CHARGER LE FICHIER</b> : l'écran passe sur la page Usinage.",
-    "<b>ACTUALISER</b> si un fichier que tu viens de déposer n'apparaît pas.")))
+    "<b>CHARGER</b> <i>nom du fichier</i> : l'écran passe sur la page Usinage.",
+    "<b>ACTUALISER</b> si un fichier n'apparaît pas. Onglets <b>Dossier gcodes</b>, <b>Clé USB</b> et <b>Historique</b> ; badges « chargé » et « interrompu ».")))
 P.append(step("6", "Vérifier le parcours avant de lancer",
     fig("10-usinage-charge", "Page Usinage, vue 3D du programme.", [(104, 112), (310, 112), (560, 112), (160, 320), (112, 566), (732, 154), (732, 316)]) + legend(
     "<b>Dessus / 3D / Face</b> : angle de vue.",
@@ -157,7 +157,7 @@ P.append(step("6", "Vérifier le parcours avant de lancer",
     "<b>DÉMARRER</b>.")))
 P.append(fig("11-vue-dessus", "Vue de dessus : pratique pour vérifier la position du dessin sur la pièce.", []))
 P.append(note("<b>Le dessin doit être entier dans le cadre gris.</b> S'il dépasse, la machine refusera avec l'<b>erreur 15</b> : le zéro est mal placé (souvent trop près d'un bord ou tout en haut en Z).", "warn"))
-P.append(note("<b>Mode test (facultatif)</b> : Machine → MODE TEST, puis le bouton devient <b>TESTER</b> sur la page Usinage. La machine lit tout le fichier sans bouger et signale les erreurs. Pour en sortir : Machine → RESET."))
+P.append(note("<b>Mode test (facultatif)</b> : Machine → MODE TEST, puis le bouton devient <b>TESTER</b> sur la page Usinage. La machine lit tout le fichier sans bouger et signale les erreurs. Pour en sortir : Machine → RESET, puis CONFIRMER LE RESET."))
 P.append(step("7", "Lancer et surveiller",
     """<p>Lunettes, aspiration, mains hors de la zone. <b>Allume la broche</b> (molette / interrupteur) puis <b>DÉMARRER</b>.</p>""" +
     fig("12-usinage-en-cours", "Usinage en cours.", [(205, 385), (732, 200), (732, 250), (732, 420), (790, 8), (912, 8)]) + legend(
@@ -165,7 +165,7 @@ P.append(step("7", "Lancer et surveiller",
     "Pourcentage et barre de progression.",
     "Temps écoulé et temps restant estimé.",
     "<b>Corrections</b> : avance −10 / −1 / 100 / +1 / +10 %, vitesse des rapides 25 / 50 / 100 %.",
-    "<b>PAUSE</b> : arrêt en douceur ; le bouton devient <b>REPRISE</b>.",
+    "<b>PAUSE</b> : arrêt en douceur ; le bouton devient <b>REPRISE</b>. Pendant l'usinage, le gros bouton DÉMARRER devient lui aussi PAUSE / REPRISE.",
     "<b>STOP</b> : arrêt complet, position conservée.")))
 P.append(fig("13-pause", "En pause : pastille orange et bouton REPRISE (vert).", [(298, 14), (790, 8)]))
 P.append(note("<b>Danger immédiat</b> (choc, pièce qui bouge) : utilise l'<b>arrêt d'urgence de la machine</b> ou coupe son alimentation. L'écran n'est pas un arrêt d'urgence.", "danger"))
@@ -187,22 +187,24 @@ P.append("""<ol class="plain">
 P.append('<h2 class="chap">6. En cas de problème</h2>')
 P.append("""<table>
 <tr><th>Situation</th><th>Que faire</th></tr>
-<tr><td>Pastille <b>Alarme</b> (rouge)</td><td>Lis le message en haut. Souvent : fin de course touché ou arrêt brutal. <b>DÉBLOQUER</b>, puis <b>ORIGINE</b>.</td></tr>
+<tr><td>Pastille <b>Alarme</b> (rouge)</td><td>Lis le message en haut. Souvent : fin de course touché ou arrêt brutal. <b>DÉBLOQUER</b>, puis <b>PRISE D'ORIGINE</b>.</td></tr>
 <tr><td><b>Erreur 15</b> : hors des limites</td><td>Le programme sortirait de la machine. Zéro trop près d'un bord, ou Z0 fait tout en haut alors que le programme remonte (Z+5). Vérifie que le dessin est dans le cadre gris.</td></tr>
 <tr><td>« Palpage : aucun contact »</td><td>Pince mal branchée, ou fraise trop haute (augmente la descente maximale ou approche la fraise).</td></tr>
-<tr><td>L'écran ne se connecte pas</td><td>Câble USB de la CNC ; Machine → ACTUALISER → CONNECTER ; CNCjs ne doit pas être connecté à la machine.</td></tr>
+<tr><td>L'écran ne se connecte pas</td><td>Câble USB de la CNC ; Machine → ACTUALISER → CONNECTER.</td></tr>
 <tr><td>Le dessin sort du cadre gris</td><td>Zéro mal placé, ou origine du programme différente de celle prévue dans la FAO.</td></tr>
-<tr><td>Le fichier n'apparaît pas</td><td>Déposé avec « Watch Directory » dans CNCjs ? Puis Fichiers → ACTUALISER.</td></tr>
+<tr><td>Le fichier n'apparaît pas</td><td>Envoyé depuis la page web (onglet Fichiers) ? Sinon Fichiers → ACTUALISER.</td></tr>
 <tr><td>Le CB1 s'éteint tout seul</td><td>Alimentation : utilise une alimentation 5 V 3 A dédiée, rien d'autre sur le même chargeur.</td></tr>
 </table>""")
-P.append("""<p class="small"><b>Macros</b> : fichier <code>~/.config/cnc-ecran/macros.txt</code> sur le CB1, une par ligne :
-<code>Nom | commande ; commande</code>. Exemples fournis : <i>Parking</i>, <i>Au-dessus du zéro</i>.</p>""")
+P.append("""<p class="small"><b>Macros</b> : <b>Tableau → MACROS…</b>. Elles se modifient depuis la page web (panneau Macros →
+<b>Modifier les macros…</b>) ou dans <code>~/.config/cnc-ecran/macros.txt</code> sur le CB1, une par ligne :
+<code>Nom | commande ; commande</code>. Exemples fournis : <i>Parking</i>, <i>Au-dessus du zéro</i>.</p>
+<p class="small"><b>Page web, au clavier</b> : <b>Espace</b> = pause / reprise, <b>Échap</b> = STOP pendant un usinage ou un déplacement.</p>""")
 
 # --- 7. Aide-mémoire
 P.append("""<div class="memo">
 <h2>Aide-mémoire</h2>
 <ol>
-<li><span>Allumer</span> → <b>ORIGINE</b></li>
+<li><span>Allumer</span> → <b>PRISE D'ORIGINE</b></li>
 <li><span>Brider</span> la pièce, monter la fraise</li>
 <li><span>Tableau</span> X+ / Y+ jusqu'au coin → <b>ZÉRO XY</b></li>
 <li><span>Palpage</span> plaque + pince → <b>LANCER</b> → retirer plaque et pince</li>
@@ -210,6 +212,7 @@ P.append("""<div class="memo">
 <li><span>Usinage</span> dessin dans le cadre gris ? bonne profondeur ?</li>
 <li><span>Broche</span> ON → <b>DÉMARRER</b></li>
 <li><span>Fin</span> broche OFF → <b>Z EN HAUT</b></li>
+<li><span>Ranger</span> Machine → <b>ÉTEINDRE LE CB1</b> → confirmer, attendre l'écran noir, couper le courant</li>
 </ol>
 <p class="stop">Problème : <b>STOP</b> à l'écran — Danger : <b>arrêt d'urgence de la machine</b></p>
 </div>""")

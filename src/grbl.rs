@@ -9,10 +9,18 @@ pub struct Pos {
 
 impl Pos {
     pub fn sub(self, o: Pos) -> Pos {
-        Pos { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+        Pos {
+            x: self.x - o.x,
+            y: self.y - o.y,
+            z: self.z - o.z,
+        }
     }
     pub fn add(self, o: Pos) -> Pos {
-        Pos { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+        Pos {
+            x: self.x + o.x,
+            y: self.y + o.y,
+            z: self.z + o.z,
+        }
     }
 }
 
@@ -59,7 +67,10 @@ fn parse_pos(s: &str) -> Option<Pos> {
 pub fn parse_status(s: &str) -> Option<Status> {
     let inner = s.strip_prefix('<')?.strip_suffix('>')?;
     let mut fields = inner.split('|');
-    let mut st = Status { state: fields.next()?.to_string(), ..Default::default() };
+    let mut st = Status {
+        state: fields.next()?.to_string(),
+        ..Default::default()
+    };
     for f in fields {
         let Some((k, v)) = f.split_once(':') else { continue };
         match k {
@@ -96,10 +107,10 @@ pub fn parse_line(raw: &str) -> Line {
     if let Some(n) = s.strip_prefix("ALARM:") {
         return Line::Alarm(n.trim().parse().unwrap_or(0));
     }
-    if s.starts_with('<') {
-        if let Some(st) = parse_status(s) {
-            return Line::Status(st);
-        }
+    if s.starts_with('<')
+        && let Some(st) = parse_status(s)
+    {
+        return Line::Status(st);
     }
     if s.starts_with("Grbl ") || s.starts_with("GrblHAL ") {
         return Line::Welcome(s.to_string());
@@ -110,12 +121,11 @@ pub fn parse_line(raw: &str) -> Line {
     if s.starts_with('[') {
         return Line::Feedback(s.to_string());
     }
-    if let Some(rest) = s.strip_prefix('$') {
-        if let Some((k, v)) = rest.split_once('=') {
-            if let Ok(n) = k.parse() {
-                return Line::Setting(n, v.to_string());
-            }
-        }
+    if let Some(rest) = s.strip_prefix('$')
+        && let Some((k, v)) = rest.split_once('=')
+        && let Ok(n) = k.parse()
+    {
+        return Line::Setting(n, v.to_string());
     }
     Line::Other(s.to_string())
 }
@@ -138,8 +148,9 @@ pub fn clean_gcode_line(line: &str) -> Option<String> {
 }
 
 /// État simplifié pour l'interface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Kind {
+    #[default]
     Disconnected = 0,
     Idle = 1,
     Run = 2,
@@ -191,7 +202,11 @@ pub fn alarm_text(n: u32) -> String {
         9 => "Origine : fin de course introuvable",
         _ => "",
     };
-    if t.is_empty() { format!("Alarme {n}") } else { format!("Alarme {n} : {t}") }
+    if t.is_empty() {
+        format!("Alarme {n}")
+    } else {
+        format!("Alarme {n} : {t}")
+    }
 }
 
 pub fn error_text(n: u32) -> String {
@@ -211,7 +226,11 @@ pub fn error_text(n: u32) -> String {
         33 => "cible du mouvement invalide",
         _ => "",
     };
-    if t.is_empty() { format!("Erreur {n}") } else { format!("Erreur {n} : {t}") }
+    if t.is_empty() {
+        format!("Erreur {n}")
+    } else {
+        format!("Erreur {n} : {t}")
+    }
 }
 
 #[cfg(test)]
@@ -223,14 +242,23 @@ mod tests {
         let l = parse_line("<Idle|MPos:1.000,-2.500,3.250|FS:0,0|WCO:0.000,1.000,2.000>");
         let Line::Status(s) = l else { panic!() };
         assert_eq!(s.state, "Idle");
-        assert_eq!(s.mpos, Some(Pos { x: 1.0, y: -2.5, z: 3.25 }));
+        assert_eq!(
+            s.mpos,
+            Some(Pos {
+                x: 1.0,
+                y: -2.5,
+                z: 3.25
+            })
+        );
         assert_eq!(s.wco, Some(Pos { x: 0.0, y: 1.0, z: 2.0 }));
         assert_eq!(s.feed, Some(0.0));
     }
 
     #[test]
     fn status_hold_ov_pins() {
-        let Line::Status(s) = parse_line("<Hold:0|WPos:0.0,0.0,0.0|FS:500,12000|Ov:120,100,90|Pn:XZ>") else { panic!() };
+        let Line::Status(s) = parse_line("<Hold:0|WPos:0.0,0.0,0.0|FS:500,12000|Ov:120,100,90|Pn:XZ>") else {
+            panic!()
+        };
         assert_eq!(state_kind(&s.state), Kind::Hold);
         assert_eq!(s.ov, Some((120, 100, 90)));
         assert_eq!(s.spindle, Some(12000.0));
@@ -243,7 +271,10 @@ mod tests {
         assert_eq!(parse_line("error:9"), Line::Error(9));
         assert_eq!(parse_line("ALARM:1"), Line::Alarm(1));
         assert!(matches!(parse_line("Grbl 1.1h ['$' for help]"), Line::Welcome(_)));
-        assert_eq!(parse_line("[MSG:Caution: Unlocked]"), Line::Msg("Caution: Unlocked".into()));
+        assert_eq!(
+            parse_line("[MSG:Caution: Unlocked]"),
+            Line::Msg("Caution: Unlocked".into())
+        );
         assert_eq!(parse_line("$110=2000.000"), Line::Setting(110, "2000.000".into()));
     }
 

@@ -12,21 +12,22 @@ routine pour chaque usinage. Les captures d'écran sont dans `manuel/captures/`.
 | Élément | Rôle |
 |---|---|
 | Pastille d'état | Vert *Prêt*, bleu *Usinage*, orange *Pause*, rouge *Alarme*, violet *Déplacement* |
-| **ORIGINE** | Prise d'origine de la machine (`$H`) : les 3 axes vont toucher leurs fins de course |
-| **DÉBLOQUER** | Remplace ORIGINE quand la machine est en alarme (`$X`) |
+| Titre « repère G54 › » | Un appui ouvre le choix du repère de travail (G54 à G59) |
+| **PRISE D'ORIGINE** | Prise d'origine de la machine (`$H`) : les 3 axes vont toucher leurs fins de course |
+| **DÉBLOQUER** | Remplace PRISE D'ORIGINE quand la machine est en alarme (`$X`) |
 | **PAUSE / REPRISE** | Met en pause ou relance le mouvement en douceur |
-| **STOP** | Arrêt complet de l'usinage, sans perdre la position |
+| **STOP** | Arrêt complet de l'usinage, sans perdre la position (le grand bouton rouge à bord blanc, en haut à droite) |
 
 **Menu de gauche**
 
 | Page | Sert à |
 |---|---|
-| **Tableau** | Voir la position, déplacer la fraise, faire les zéros, broche |
+| **Tableau** | Voir la position, déplacer la fraise, faire les zéros, broche, macros |
 | **Palpage** | Trouver automatiquement le dessus de la pièce (zéro Z) avec la plaque |
-| **Fichiers** | Choisir le programme G-code à usiner |
+| **Fichiers** | Choisir le programme G-code à usiner (dossier gcodes, clé USB, historique) |
 | **Usinage** | Vue 3D du parcours, lancement, progression, corrections de vitesse |
-| **Console** | Envoyer une commande à la main, lire les réponses de GRBL, macros |
-| **Machine** | Connexion USB, repère de travail (G54…), mode test, reset |
+| **Console** | Envoyer une commande à la main, lire les réponses de GRBL |
+| **Machine** | Connexion USB, repère de travail (G54…), prise d'origine, réglages GRBL, mode test, reset, redémarrage du logiciel, extinction du CB1 |
 
 **Le vocabulaire utile**
 
@@ -57,7 +58,7 @@ routine pour chaque usinage. Les captures d'écran sont dans `manuel/captures/`.
 Dans **Console**, appuie sur **$I** puis **$$** : cela affiche la version du firmware et
 tous les réglages. Envoie-moi le résultat la première fois, pour vérifier :
 
-- `$22=1` : la prise d'origine est activée (nécessaire pour le bouton ORIGINE) ;
+- `$22=1` : la prise d'origine est activée (nécessaire pour le bouton PRISE D'ORIGINE) ;
 - `$130`, `$131`, `$132` : la course de la machine (environ 400 / 400 / 75 mm) ;
 - `$110`… `$112` : les vitesses maximales.
 
@@ -88,16 +89,17 @@ Dans ton logiciel de FAO (Fusion, Carbide Create, Easel, Vectric…) :
 1. Post-processeur **GRBL**, unités en **mm**.
 2. Note où se trouve **l'origine du programme** (souvent le **coin avant gauche, dessus
    de la pièce**). C'est là que tu feras le zéro sur la machine.
-3. Exporte le fichier (`.nc`, `.gcode`, `.ngc` ou `.tap`).
+3. Exporte le fichier (`.nc`, `.gcode`, `.ngc`, `.tap`, `.gc` ou `.cnc`).
 
 **Envoyer le fichier sur le CB1** :
 
-1. Ouvre `http://adresse-du-cb1:8000` (CNCjs) sur ton PC.
-2. Widget **Watch Directory** → glisse le fichier (pas « Upload G-code »).
-3. Sur l'écran : **Fichiers** → **ACTUALISER** → il apparaît.
+1. Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau).
+2. Onglet **Fichiers** → glisse le fichier sur la liste (ou bouton **Envoyer…**).
+3. Il apparaît tout seul dans **Fichiers** sur l'écran.
 
-> CNCjs ne sert qu'à **déposer les fichiers**. Ne clique pas sur *Open* dans CNCjs :
-> il ne peut pas utiliser le port USB en même temps que l'écran.
+> Un fichier du même nom existe déjà ? La page propose de le remplacer. Le programme
+> chargé sur l'écran ne peut être ni remplacé, ni renommé, ni supprimé. Détails de la
+> page web : section 8.
 
 ---
 
@@ -106,7 +108,7 @@ Dans ton logiciel de FAO (Fusion, Carbide Create, Easel, Vectric…) :
 ### Étape 1 — Prise d'origine
 
 1. Vérifie que rien ne gêne la course de la machine.
-2. Appuie sur **ORIGINE** (barre du haut). La machine va en haut, puis au fond.
+2. Appuie sur **PRISE D'ORIGINE** (barre du haut). La machine va en haut, puis au fond.
 3. La pastille repasse à **Prêt**.
 
 > À faire **à chaque allumage**. Sans prise d'origine, la machine ne sait pas où elle est.
@@ -125,6 +127,9 @@ Bride la pièce bien à plat, monte la fraise, serre la pince.
 Page **Tableau** :
 
 1. Choisis le **Pas** (ex. 10 mm pour approcher, puis 1, 0.1 pour affiner) et la vitesse.
+   - **Réglages XY / Z** : X-Y et Z ont chacun leur pas et leur vitesse (Z va au plus
+     à 1000 mm/min). Un appui sur une flèche Z affiche les réglages de Z.
+   - Le bouton **…** au bout de la rangée Pas sert à saisir un autre pas (ex. 2.5 mm).
 2. Avec les flèches (**X−/X+**, **Y−/Y+**), amène la pointe de la fraise **au-dessus du
    point d'origine** de ton programme (le coin de la pièce, en général).
    - **Pas à pas** : chaque appui avance du pas choisi.
@@ -138,11 +143,13 @@ Page **Tableau** :
 
 ### Étape 4 — Zéro Z avec la plaque de palpage
 
-1. Place la fraise **au-dessus de la pièce**, à 5–10 mm environ du dessus.
+1. Place la fraise **au-dessus de la pièce**, à 5–10 mm environ du dessus. La page
+   **Palpage** affiche Z et a ses propres boutons **Z+ / Z−** (pas 0.1, 1 ou 10 mm).
 2. Pose la **plaque sur la pièce**, sous la fraise, et la **pince sur la fraise**.
 3. Page **Palpage** : vérifie que le voyant s'allume quand la pince touche la plaque.
 4. **LANCER LE PALPAGE Z**. La fraise descend lentement, touche, puis remonte de quelques mm.
-5. Message « Palpage réussi » : le **dessus de la pièce est maintenant Z0**.
+5. Message « Palpage réussi » : le **dessus de la pièce est maintenant Z0**. L'encadré
+   **Dernier palpage** garde le résultat (Z mesuré, ou la raison d'un échec).
 6. **Retire la plaque et la pince.**
 
 > Sans plaque : descends la fraise à la main au pas de 0.1 jusqu'à pincer une feuille de
@@ -150,20 +157,28 @@ Page **Tableau** :
 
 ### Étape 5 — Charger et vérifier le programme
 
-1. **Fichiers** → choisis le fichier → **CHARGER LE FICHIER**. L'écran passe sur **Usinage**.
+1. **Fichiers** → choisis le fichier (sa ligne est surlignée) → **CHARGER** *nom du fichier*.
+   L'écran passe sur **Usinage**. À droite de la liste : un aperçu du parcours, les
+   dimensions et la durée du fichier choisi. **Date / Nom** change l'ordre de la liste.
+   **SUPPRIMER** (dossier gcodes seulement) efface le fichier choisi après un second appui
+   sur **CONFIRMER LA SUPPRESSION** dans les 4 secondes ; le fichier chargé est protégé.
+   Les badges signalent le fichier **chargé** et celui **interrompu** (avec sa ligne).
+   Onglets : **Dossier gcodes**, **Clé USB** (si une clé est branchée) et **Historique**
+   (un usinage interrompu se recharge, la reprise à une ligne propose la ligne enregistrée).
 2. Regarde la **vue du parcours** :
    - bleu = coupes, pointillés gris = déplacements rapides ;
    - les axes X (rouge) / Y (vert) / Z (bleu) marquent **ton zéro** ;
    - le **cadre gris** = la course de la machine : le dessin doit être **dedans** ;
    - **Dessus / 3D / Face**, glisser du doigt pour pivoter, **+ / −** pour zoomer,
      le bouton cible pour recadrer.
-3. Sous le nom du fichier : les dimensions (X, Y, Z mini et maxi). Vérifie qu'elles
-   correspondent à ta pièce et que la profondeur (Z mini) est la bonne.
+3. Sous le nom du fichier : les dimensions, la profondeur (Z mini) et le nombre de
+   lignes. Un appui dessus affiche les bornes détaillées (X, Y, Z mini et maxi). Vérifie
+   qu'elles correspondent à ta pièce et que la profondeur est la bonne.
 4. Avant de lancer, remonte la fraise de quelques mm au-dessus de la pièce (Z+).
 
 **Facultatif — mode test** : **Machine** → **MODE TEST ($C)**, puis **TESTER** dans
 Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour en sortir :
-**Machine** → **RESET DU CONTRÔLEUR**.
+**Machine** → **RESET DU CONTRÔLEUR**, puis **CONFIRMER LE RESET** dans les 4 secondes.
 
 ### Étape 6 — Lancer
 
@@ -179,7 +194,7 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 |---|---|
 | Ralentir / accélérer la coupe | **Corrections → Avance** : −10, −1, 100, +1, +10 (%) |
 | Ralentir les déplacements rapides | **Vitesse rapide** : 25 %, 50 %, 100 % |
-| Pause (vérifier, souffler les copeaux) | **PAUSE**, puis **REPRISE** |
+| Pause (vérifier, souffler les copeaux) | **PAUSE**, puis **REPRISE** (en haut, ou le gros bouton de la page Usinage) |
 | Problème | **STOP** — la machine freine puis s'arrête, la position est conservée |
 
 > En cas de danger immédiat (choc, pièce qui bouge) : **bouton d'arrêt d'urgence de la
@@ -211,7 +226,7 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 | ALLER À X0 Y0 | `G90 G0 X0 Y0` | Revient au-dessus du zéro pièce (**remonte Z avant !**) |
 | ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
 | Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine |
-| ORIGINE Z | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
+| PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
 | MARCHE / ARRÊT | `M3` / `M5` | Broche (si la carte la commande) |
 
 ---
@@ -220,27 +235,77 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 
 | Message / situation | Que faire |
 |---|---|
-| Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. **DÉBLOQUER**, puis **ORIGINE**. |
+| Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. **DÉBLOQUER**, puis **PRISE D'ORIGINE**. |
 | **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
-| L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER** ; CNCjs ne doit pas avoir ouvert le port. |
+| L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER**. |
 | Le dessin sort du cadre gris | Mauvais zéro, ou origine du programme différente de celle prévue en FAO. |
 | Le CB1 s'éteint tout seul | Alimentation : utiliser une alimentation 5 V 3 A dédiée. |
+| L'écran ne répond plus normalement | **Machine → REDÉMARRER LE LOGICIEL**, puis **CONFIRMER** : le logiciel se relance en quelques secondes. |
 
 **Console** : **$$** = réglages, **$#** = zéros mémorisés, **$G** = modes actifs,
 **$I** = version. **SAISIR G-CODE** permet de taper n'importe quelle commande.
+**MASQUER OK** cache les réponses « ok » de GRBL pour mieux lire le reste.
 
-**Macros** (Console) : définies dans `~/.config/cnc-ecran/macros.txt` sur le CB1, une par ligne :
-`Nom | commande ; commande`. Exemple fourni : *Parking*, *Au-dessus du zéro*.
+**Réglages GRBL** : **Machine → RÉGLAGES GRBL ($$)** affiche les réglages du contrôleur
+avec leur signification (lecture seule ; **RELIRE** les redemande à GRBL).
+
+**Macros** : **Tableau → MACROS…** (colonne « Aller à »). Elles se modifient depuis la
+page web (panneau Macros → **Modifier les macros…**) ou dans
+`~/.config/cnc-ecran/macros.txt` sur le CB1, une par ligne : `Nom | commande ; commande`.
+Exemple fourni : *Parking*, *Au-dessus du zéro*. Six macros au plus.
 
 ---
 
 ## 7. Aide-mémoire (à imprimer)
 
-1. Allumer → **ORIGINE**
+1. Allumer → **PRISE D'ORIGINE**
 2. Brider la pièce, monter la fraise
 3. **Tableau** : amener au coin → **ZÉRO XY**
 4. **Palpage** : plaque + pince → **LANCER** → retirer plaque et pince
 5. **Fichiers** → **CHARGER** → vérifier la vue 3D (dans le cadre, bonne profondeur)
 6. Broche ON → **DÉMARRER**
 7. Fin → broche OFF → **Z EN HAUT**
+8. Pour ranger : **Machine → ÉTEINDRE LE CB1** → **CONFIRMER**, attendre l'écran noir, puis couper le courant
+
+---
+
+## 8. Depuis le PC : la page web
+
+Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau). Rien à installer.
+
+- **Fichiers** : glisse tes fichiers G-code sur la liste pour les envoyer. Dossiers,
+  renommer, supprimer, télécharger, trier par date, nom, taille, dimensions ou durée
+  (la flèche inverse l'ordre), champ **Rechercher…** pour filtrer par nom.
+  **Aperçu** montre le parcours en 3D ; **Charger** le prépare sur l'écran, comme
+  depuis l'onglet Fichiers de l'écran. L'onglet **Clé USB** apparaît quand une clé est
+  branchée sur le CB1 (lecture seule : **Copier dans gcodes**).
+- **Suivi** : état, voyants X Y Z (fins de course), P (sonde) et D (porte) à côté de
+  l'état, positions, progression, temps restant, vue 3D avec la fraise, le zéro, une
+  grille de 10 mm et la course de la machine en pointillés, console et caméra.
+  Le nom du programme chargé est en titre du panneau Usinage ; survole ses dimensions
+  pour voir les bornes X, Y, Z. Un bouton grisé explique pourquoi quand on le survole.
+- **Panneaux repliables** : Palpage Z, Broche, Macros, Machine et Caméra se replient
+  d'un clic sur leur titre ; le navigateur s'en souvient.
+- **Pilotage** : tout ce que fait l'écran (déplacements, zéros, palpage, origine,
+  broche, macros, lancement, reprise à une ligne, corrections, saisie G-code).
+  Au clavier, souris posée sur le pavé de déplacement : flèches pour X et Y, Page↑ /
+  Page↓ pour Z. Ailleurs dans la page, ces touches font seulement défiler.
+  Partout dans la page : **Espace** = pause / reprise, **Échap** = STOP (pendant un
+  usinage ou un déplacement ; sinon Échap ferme seulement un menu ouvert).
+- **Macros** : **Modifier les macros…** ouvre l'éditeur (nom, puis les commandes
+  séparées par « ; », sans accent ni `! ~ ?`). **Enregistrer** les met à jour sur
+  l'écran aussi.
+- **Console** : **Masquer ok**, **Défilement auto** et **Effacer** (efface la page
+  seulement). Dans le champ G-code, **↑ / ↓** rappellent les commandes précédentes.
+- **Historique** : chaque usinage avec sa durée et sa fin. Un usinage interrompu peut
+  être rechargé et repris à la ligne enregistrée.
+
+Qui a la main ? Les deux, comme Mainsail et KlipperScreen pour une imprimante 3D.
+C'est l'état de la machine qui décide : pendant un usinage, seuls PAUSE, REPRISE, STOP
+et les corrections sont acceptés, d'où qu'ils viennent. Chaque action venue du PC
+s'affiche sur l'écran (« Depuis le PC : … ») pour la personne devant la machine.
+L'écran verrouillé ne bloque pas le PC.
+
+Sécurité : en déplacement continu depuis le PC, si le navigateur se ferme ou perd le
+Wi-Fi, la machine s'arrête en moins d'une seconde.

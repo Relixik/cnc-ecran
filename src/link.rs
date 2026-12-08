@@ -53,13 +53,22 @@ pub enum Ev {
     Disconnected(Option<String>),
     Status(Status),
     /// Texte de console ; `out` = envoyé par nous.
-    Console { text: String, out: bool },
+    Console {
+        text: String,
+        out: bool,
+    },
     Alarm(u32),
     Error(u32),
     JobStarted(usize),
-    JobProgress { acked: usize, total: usize },
+    JobProgress {
+        acked: usize,
+        total: usize,
+    },
     /// Usinage suspendu sur un M6 : (numéro d'outil, numéro de ligne)
-    ToolChange { tool: Option<u32>, line: usize },
+    ToolChange {
+        tool: Option<u32>,
+        line: usize,
+    },
     JobResumed,
     JobDone,
     JobAborted(String),
@@ -256,7 +265,16 @@ impl Worker {
             Cmd::StartJob(lines) => {
                 if self.job.is_none() && !lines.is_empty() {
                     let n = lines.len();
-                    self.job = Some(Job { lines, next: 0, acked: 0, draining: false, tool_wait: false, suspended: false, spindle: None, last_s: 0.0 });
+                    self.job = Some(Job {
+                        lines,
+                        next: 0,
+                        acked: 0,
+                        draining: false,
+                        tool_wait: false,
+                        suspended: false,
+                        spindle: None,
+                        last_s: 0.0,
+                    });
                     self.emit(Ev::JobStarted(n));
                 }
             }
@@ -336,9 +354,8 @@ impl Worker {
     fn stop_progress(&mut self, state: &str) {
         let Some(t) = self.stopping else { return };
         let settled = t.elapsed() >= Duration::from_millis(150);
-        let safe = state == "Hold:0"
-            || state.starts_with("Alarm")
-            || (state == "Idle" && self.pending.is_empty() && settled);
+        let safe =
+            state == "Hold:0" || state.starts_with("Alarm") || (state == "Idle" && self.pending.is_empty() && settled);
         if safe {
             self.stopping = None;
             self.write_rt(rt::RESET);
@@ -350,11 +367,22 @@ impl Worker {
 
     fn pump(&mut self) -> io::Result<()> {
         // Lecture
+        // Une commande traitée juste avant (déconnexion, connexion ratée) a pu fermer le port.
+        let Some(port) = self.port.as_mut() else {
+            return Ok(());
+        };
         let mut buf = [0u8; 512];
-        let n = match self.port.as_mut().unwrap().read(&mut buf) {
+        let n = match port.read(&mut buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "port fermé")),
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => 0,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                0
+            }
             Err(e) => return Err(e),
         };
         self.rx.extend_from_slice(&buf[..n]);
@@ -373,11 +401,11 @@ impl Worker {
         }
 
         // Arrêt : reset si GRBL ne confirme pas l'arrêt dans les temps
-        if let Some(t) = self.stopping {
-            if t.elapsed() > Duration::from_secs(5) {
-                self.stopping = None;
-                self.write_rt(rt::RESET);
-            }
+        if let Some(t) = self.stopping
+            && t.elapsed() > Duration::from_secs(5)
+        {
+            self.stopping = None;
+            self.write_rt(rt::RESET);
         }
 
         self.fill()
@@ -391,7 +419,11 @@ impl Worker {
         loop {
             let (line, origin, idx) = if let Some(l) = self.user_q.front() {
                 (l.clone(), Origin::User, 0)
-            } else if let Some(j) = self.job.as_mut().filter(|j| j.next < j.lines.len() && !j.suspended && !j.tool_wait) {
+            } else if let Some(j) = self
+                .job
+                .as_mut()
+                .filter(|j| j.next < j.lines.len() && !j.suspended && !j.tool_wait)
+            {
                 let line = j.lines[j.next].clone();
                 if let Some((rest, _)) = strip_m6(&line) {
                     // Changement d'outil : on n'envoie pas M6 (inconnu de GRBL), on
@@ -413,7 +445,9 @@ impl Worker {
             if self.inflight + len > RX_BUFFER && self.inflight > 0 {
                 return Ok(());
             }
-            let p = self.port.as_mut().unwrap();
+            let Some(p) = self.port.as_mut() else {
+                return Ok(());
+            };
             p.write_all(line.as_bytes())?;
             p.write_all(b"\n")?;
             p.flush()?;
@@ -430,7 +464,9 @@ impl Worker {
     }
 
     fn ack(&mut self, err: Option<u32>) {
-        let Some((len, origin, idx)) = self.pending.pop_front() else { return };
+        let Some((len, origin, idx)) = self.pending.pop_front() else {
+            return;
+        };
         self.inflight = self.inflight.saturating_sub(len);
         if origin != Origin::Job {
             return;
@@ -461,20 +497,29 @@ impl Worker {
                 let user = matches!(self.pending.front(), Some((_, Origin::User, _)));
                 self.ack(None);
                 if user {
-                    self.emit(Ev::Console { text: "ok".into(), out: false });
+                    self.emit(Ev::Console {
+                        text: "ok".into(),
+                        out: false,
+                    });
                 }
             }
             Line::Error(n) => {
                 self.ack(Some(n));
                 self.emit(Ev::Error(n));
-                self.emit(Ev::Console { text: grbl::error_text(n), out: false });
+                self.emit(Ev::Console {
+                    text: grbl::error_text(n),
+                    out: false,
+                });
             }
             Line::Alarm(n) => {
                 if self.job.take().is_some() {
                     self.emit(Ev::JobAborted(grbl::alarm_text(n)));
                 }
                 self.emit(Ev::Alarm(n));
-                self.emit(Ev::Console { text: grbl::alarm_text(n), out: false });
+                self.emit(Ev::Console {
+                    text: grbl::alarm_text(n),
+                    out: false,
+                });
             }
             Line::Status(st) => {
                 self.stop_progress(&st.state);
@@ -505,9 +550,15 @@ impl Worker {
                 self.stopping = None;
                 self.emit(Ev::Console { text: w, out: false });
             }
-            Line::Msg(m) => self.emit(Ev::Console { text: format!("[MSG:{m}]"), out: false }),
+            Line::Msg(m) => self.emit(Ev::Console {
+                text: format!("[MSG:{m}]"),
+                out: false,
+            }),
             Line::Feedback(t) | Line::Other(t) => self.emit(Ev::Console { text: t, out: false }),
-            Line::Setting(n, v) => self.emit(Ev::Console { text: format!("${n}={v}"), out: false }),
+            Line::Setting(n, v) => self.emit(Ev::Console {
+                text: format!("${n}={v}"),
+                out: false,
+            }),
         }
     }
 }
@@ -551,7 +602,10 @@ mod tests {
         w.handle_cmd(Cmd::StartJob(job.iter().map(|s| s.to_string()).collect()));
         run_for(&mut w, Duration::from_millis(3000));
         let evs: Vec<Ev> = rx.try_iter().collect();
-        assert!(evs.iter().any(|e| matches!(e, Ev::JobAborted(m) if m.contains("Erreur 15"))));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Ev::JobAborted(m) if m.contains("Erreur 15")))
+        );
         assert!(!evs.iter().any(|e| matches!(e, Ev::Alarm(_))), "alarme pendant l'arrêt");
         assert!(w.stopping.is_none(), "le reset final n'a pas été envoyé");
     }
@@ -563,7 +617,10 @@ mod tests {
         run_for(&mut w, Duration::from_millis(100));
         w.handle_cmd(Cmd::StartJob(vec!["G1X20F1200".into()])); // 1 s de mouvement
         run_for(&mut w, Duration::from_millis(500));
-        assert!(!rx.try_iter().any(|e| matches!(e, Ev::JobDone)), "fin annoncée trop tôt");
+        assert!(
+            !rx.try_iter().any(|e| matches!(e, Ev::JobDone)),
+            "fin annoncée trop tôt"
+        );
         run_for(&mut w, Duration::from_millis(1000));
         assert!(rx.try_iter().any(|e| matches!(e, Ev::JobDone)));
     }
@@ -587,7 +644,10 @@ mod tests {
         w.handle_cmd(Cmd::StartJob(job.iter().map(|s| s.to_string()).collect()));
         run_for(&mut w, Duration::from_millis(800));
         let evs: Vec<Ev> = rx.try_iter().collect();
-        assert!(evs.iter().any(|e| matches!(e, Ev::ToolChange { tool: Some(2), line: 4 })));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Ev::ToolChange { tool: Some(2), line: 4 }))
+        );
         assert!(w.job.as_ref().unwrap().suspended);
         // Pendant la suspension, une commande manuelle passe (ex. palpage / jog).
         w.handle_cmd(Cmd::Send("$J=G91X1F3000".into()));
@@ -597,7 +657,13 @@ mod tests {
         run_for(&mut w, Duration::from_millis(5000));
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "usinage non terminé");
-        let sent: Vec<String> = evs.iter().filter_map(|e| match e { Ev::Console { text, out: true } => Some(text.clone()), _ => None }).collect();
+        let sent: Vec<String> = evs
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Console { text, out: true } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
         assert!(sent.contains(&"M3S12000".to_string()), "broche non relancée : {sent:?}");
     }
 
@@ -613,5 +679,51 @@ mod tests {
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(!evs.iter().any(|e| matches!(e, Ev::Alarm(_))), "alarme pendant l'arrêt");
         assert!(w.stopping.is_none());
+    }
+
+    /// Attend le premier événement de connexion ou de déconnexion ; `None` si le thread grbl est mort.
+    fn next_link_event(rx: &Receiver<Ev>) -> Option<Ev> {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(e @ (Ev::Connected(_) | Ev::Disconnected(_))) => return Some(e),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
+
+    /// Le bouton DÉCONNECTER (écran ou web), puis CONNECTER : le thread grbl doit survivre.
+    #[test]
+    fn reconnect_after_disconnect() {
+        let (tx, rx) = spawn();
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Connected(_))));
+        let _ = tx.send(Cmd::Disconnect);
+        assert!(matches!(next_link_event(&rx), Some(Ev::Disconnected(None))));
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(
+            matches!(next_link_event(&rx), Some(Ev::Connected(_))),
+            "thread grbl arrêté après la déconnexion"
+        );
+    }
+
+    /// Connexion à un port absent alors qu'on est connecté : refus, puis le thread grbl doit survivre.
+    #[test]
+    fn reconnect_after_failed_connect() {
+        let (tx, rx) = spawn();
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Connected(_))));
+        let _ = tx.send(Cmd::Connect("PORT_ABSENT".into()));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Disconnected(None))));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Disconnected(Some(_)))));
+        // Le temps de recliquer : envoyée trop tôt, la commande serait lue avant `pump` et masquerait le bug.
+        thread::sleep(Duration::from_millis(200));
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(
+            matches!(next_link_event(&rx), Some(Ev::Connected(_))),
+            "thread grbl arrêté après l'échec de connexion"
+        );
     }
 }

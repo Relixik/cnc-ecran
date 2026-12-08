@@ -66,7 +66,12 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize) -> Option<Resume> {
         }
     }
     // Point de départ de la ligne n : fin du dernier trajet avant elle (en mm, repère pièce).
-    let start = tp.segs.iter().take_while(|s| (s.line as usize) < n).last().map(|s| s.b)?;
+    let start = tp
+        .segs
+        .iter()
+        .take_while(|s| (s.line as usize) < n)
+        .last()
+        .map(|s| s.b)?;
     let scale = if units == "G20" { 25.4 } else { 1.0 };
     let plunge = feed.map(|f| (f * scale).min(300.0)).unwrap_or(100.0);
 
@@ -76,7 +81,10 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize) -> Option<Resume> {
         "G53 G0 Z-1".to_string(),
     ];
     if spindle != "M5" {
-        out.push(format!("{spindle} S{}", speed.map(|s| fmt(s as f32)).unwrap_or_else(|| "10000".into())));
+        out.push(format!(
+            "{spindle} S{}",
+            speed.map(|s| fmt(s as f32)).unwrap_or_else(|| "10000".into())
+        ));
         out.push("G4 P3".into());
     }
     out.push(format!("G0 X{} Y{}", fmt(start[0]), fmt(start[1])));
@@ -99,15 +107,34 @@ mod tests {
 
     #[test]
     fn rebuilds_state_and_approaches_safely() {
-        let lines: Vec<String> = ["G21 G90 G17", "G55", "M3 S12000", "G0 Z5", "G0 X10 Y10", "G1 Z-2 F150", "G1 X30 F600", "G1 Y30", "G1 X10"]
-            .iter()
-            .map(|s| s.replace(' ', ""))
-            .collect();
+        let lines: Vec<String> = [
+            "G21 G90 G17",
+            "G55",
+            "M3 S12000",
+            "G0 Z5",
+            "G0 X10 Y10",
+            "G1 Z-2 F150",
+            "G1 X30 F600",
+            "G1 Y30",
+            "G1 X10",
+        ]
+        .iter()
+        .map(|s| s.replace(' ', ""))
+        .collect();
         let tp = parse_from(&lines, [0.0; 3]);
         let r = build(&lines, &tp, 7).unwrap();
         assert_eq!(
             &r.lines[..r.preamble],
-            ["G21 G90 G17 G55", "G53 G0 Z-1", "M3 S12000", "G4 P3", "G0 X30 Y10", "G0 Z0", "G1 Z-2 F300", "G21 G90 F600"]
+            [
+                "G21 G90 G17 G55",
+                "G53 G0 Z-1",
+                "M3 S12000",
+                "G4 P3",
+                "G0 X30 Y10",
+                "G0 Z0",
+                "G1 Z-2 F300",
+                "G21 G90 F600"
+            ]
         );
         assert_eq!(&r.lines[r.preamble..], ["G1Y30", "G1X10"]);
         assert!(build(&lines, &tp, 0).is_none());

@@ -1,9 +1,16 @@
+mod actions;
+mod files;
 mod grbl;
+mod history;
 mod link;
-mod settings;
-mod sim;
 mod resume;
+mod settings;
+mod shared;
+mod sim;
+#[cfg(test)]
+mod snapshots;
 mod toolpath;
+mod web;
 
 slint::include_modules!();
 
@@ -15,13 +22,14 @@ use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
+use actions::{Action, Gate, Goto, JogGuard, Origin, SettingField};
 use grbl::{Kind, Pos};
 use link::{Cmd, Ev, SIM_PORT, rt};
 use settings::{Settings, fmt_num};
+use shared::{SharedRef, Snapshot};
 use toolpath::{Renderer, Scene, Toolpath, View};
 
 const CONSOLE_MAX: usize = 300;
-const GCODE_EXT: &[&str] = &["nc", "gcode", "ngc", "tap", "gc", "cnc"];
 /// Durée max d'un jog continu si le relâchement du doigt n'est jamais reçu.
 const JOG_CONT_SECONDS: f64 = 8.0;
 const JOG_CONT_MAX_MM: f64 = 500.0;
@@ -62,8 +70,9 @@ struct App {
     accel: [f32; 3],
     /// Temps restant estimé depuis chaque segment du programme chargé.
     est: Vec<f32>,
-    /// Résumé du fichier chargé (sans la durée).
+    /// Résumé du fichier chargé (sans la durée) et ses bornes détaillées.
     job_summary: String,
+    job_bounds: String,
     job_path: Option<PathBuf>,
     /// Usinage en cours : (première ligne du programme exécutée, lignes ajoutées avant).
     job_map: (usize, usize),
@@ -85,9 +94,66 @@ struct App {
     homing_dir: u32,
     /// Dernière position machine connue.
     mpos: [f32; 3],
+    /// État publié pour l'interface web.
+    shared: SharedRef,
+    /// Change à chaque chargement de programme (le navigateur recharge le parcours).
+    job_id: u64,
+    /// Serveur web absent (port occupé) : rappelé à chaque connexion.
+    web_error: Option<String>,
+    /// Change à chaque chargement seulement : LANCER et la reprise refusent un programme chargé entre-temps.
+    load_id: u64,
+    /// `load_id` à l'ouverture du pavé, pour la reprise à une ligne.
+    keypad_load: u64,
+    files_rev: u64,
+    history_rev: u64,
+    /// Coupe-circuit des déplacements continus lancés depuis le web.
+    jog_guard: JogGuard,
+    /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
+    job_started_at: u64,
+    stop_requested: bool,
+    /// Lignes envoyées à la liaison, `JobStarted` pas encore reçu : compte comme un usinage pour les garde-fous.
+    job_starting: bool,
+    /// Broches actives du dernier rapport (`Pn:` : X Y Z fins de course, P sonde, D porte…).
+    pins: String,
+    /// Historique affiché sur l'écran, le plus récent d'abord.
+    history: Vec<history::Record>,
+    /// Dernier palpage : quand, et Z machine du contact ou la raison de l'échec.
+    probe: Option<(Instant, Result<f64, String>)>,
+    /// Réglages GRBL lus avec `$$` (numéro → valeur), affichés en lecture sur la page Machine.
+    grbl_settings: std::collections::BTreeMap<u32, String>,
 }
 
-fn edit_title(target: i32) -> &'static str {
+/// Bornes acceptées pour un réglage (affichées sur le pavé, vérifiées à l'enregistrement).
+fn setting_range(field: SettingField) -> (f64, f64) {
+    match field {
+        SettingField::Plate => (0.0, 100.0),
+        SettingField::Depth => (0.5, 100.0),
+        SettingField::Feed => (1.0, 1000.0),
+        SettingField::Retract => (0.0, 50.0),
+        SettingField::Spindle => (0.0, 30000.0),
+    }
+}
+
+fn setting_field(target: i32) -> Option<SettingField> {
+    Some(match target {
+        1 => SettingField::Plate,
+        2 => SettingField::Depth,
+        3 => SettingField::Feed,
+        4 => SettingField::Retract,
+        5 => SettingField::Spindle,
+        _ => return None,
+    })
+}
+
+fn edit_title(target: i32) -> String {
+    let base = edit_base_title(target);
+    match setting_field(target).map(setting_range) {
+        Some((lo, hi)) => format!("{base} — de {} à {}", fmt_num(lo), fmt_num(hi)),
+        None => base.to_string(),
+    }
+}
+
+fn edit_base_title(target: i32) -> &'static str {
     match target {
         1 => "Épaisseur de la plaque de palpage (mm), mesurée au pied à coulisse",
         2 => "Descente maximale du palpage (mm)",
@@ -97,8 +163,12 @@ fn edit_title(target: i32) -> &'static str {
         10 => "Position pièce de X à définir ici (mm)",
         11 => "Position pièce de Y à définir ici (mm)",
         12 => "Position pièce de Z à définir ici (mm)",
-        30 => "Reprendre à la ligne n° (la fraise remonte, va au point de départ de cette ligne, redescend puis continue)",
+        30 => {
+            "Reprendre à la ligne n° (la fraise remonte, va au point de départ de cette ligne, redescend puis continue)"
+        }
         20 => "Commande G-code à envoyer",
+        40 => "Pas de déplacement X / Y (mm, de 0.001 à 400)",
+        41 => "Pas de déplacement Z (mm, de 0.001 à 400)",
         _ => "",
     }
 }
@@ -110,23 +180,6 @@ fn apply_settings(ui: &AppWindow, s: &Settings) {
     ui.set_probe_retract(fmt_num(s.retract).into());
 }
 
-fn gcode_dirs() -> Vec<PathBuf> {
-    if let Ok(d) = std::env::var("CNC_GCODE_DIR") {
-        return vec![PathBuf::from(d)];
-    }
-    let mut v = Vec::new();
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/cnc".into());
-        v.push(PathBuf::from(home).join("gcodes"));
-        // Clés USB montées automatiquement
-        v.push(PathBuf::from("/media"));
-    }
-    #[cfg(not(target_os = "linux"))]
-    v.push(PathBuf::from("gcodes"));
-    v
-}
-
 fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -135,14 +188,149 @@ fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
             if depth > 0 {
                 scan_files(&p, depth - 1, out);
             }
-        } else if p
-            .extension()
-            .and_then(|x| x.to_str())
-            .is_some_and(|x| GCODE_EXT.contains(&x.to_ascii_lowercase().as_str()))
-        {
+        } else if files::is_gcode(&p) {
             out.push(p);
         }
     }
+}
+
+/// Liste de l'écran pour l'onglet choisi : 0 dossier gcodes, 1 clé USB (`/media`), 2 historique.
+/// Fichiers sur 3 niveaux, les plus récents d'abord, avec les badges « chargé » et « interrompu ».
+fn refresh_files(ui: &AppWindow, a: &mut App) {
+    let dirs = files::gcode_dirs();
+    ui.set_usb_available(dirs.len() > 1);
+    let root = ui.get_files_root();
+    let now = unix_now();
+    let entries: Vec<FileEntry> = if root == 2 {
+        a.history = history::read(&settings::config_dir());
+        a.history.reverse();
+        a.files.clear();
+        ui.set_files_dir("Usinages passés, le plus récent en haut".into());
+        a.history.iter().map(|r| history_entry(r, now)).collect()
+    } else {
+        let dir = dirs.get(root as usize).or(dirs.first());
+        let mut found = Vec::new();
+        if let Some(d) = dir {
+            if !d.starts_with("/media") {
+                let _ = std::fs::create_dir_all(d);
+            }
+            scan_files(d, 3, &mut found);
+        }
+        if ui.get_files_sort() == 1 {
+            found.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+        } else {
+            let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+            found.sort_by_key(|p| std::cmp::Reverse(modified(p)));
+        }
+        ui.set_files_dir(dir.map(|d| d.display().to_string()).unwrap_or_default().into());
+        a.files = found;
+        a.files.iter().map(|p| file_entry(a, p, now)).collect()
+    };
+    ui.set_files(ModelRc::new(VecModel::from(entries)));
+    ui.set_selected_file(-1);
+    ui.set_selected_detail("".into());
+    ui.set_preview_image(slint::Image::default());
+    a.files_rev += 1;
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+}
+
+fn file_entry(a: &App, p: &Path, now: u64) -> FileEntry {
+    let meta = std::fs::metadata(p).ok();
+    let size = meta.as_ref().map(|m| human_size(m.len())).unwrap_or_default();
+    let age = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| format!("  ·  modifié {}", fmt_ago(now.saturating_sub(d.as_secs()))))
+        .unwrap_or_default();
+    let badge = match &a.pending_resume {
+        Some((r, line)) if same_file(r, p) => format!("interrompu L{}", line + 1),
+        _ if a.job_path.as_deref().is_some_and(|j| same_file(j, p)) => "chargé".into(),
+        _ => String::new(),
+    };
+    FileEntry {
+        name: p.file_name().unwrap_or_default().to_string_lossy().to_string().into(),
+        info: format!("{size}{age}").into(),
+        badge: badge.into(),
+    }
+}
+
+fn history_entry(r: &history::Record, now: u64) -> FileEntry {
+    let dur = fmt_duration(Duration::from_secs(r.seconds));
+    FileEntry {
+        name: r.file.clone().into(),
+        info: format!("{}  ·  {dur}  ·  {}", r.result, fmt_ago(now.saturating_sub(r.start))).into(),
+        badge: match r.line {
+            Some(l) if r.result != "terminé" => format!("ligne {l}").into(),
+            _ => "".into(),
+        },
+    }
+}
+
+/// « il y a 5 min » : l'écran n'a pas le fuseau horaire, une durée relative ne dépend pas de lui.
+fn fmt_ago(secs: u64) -> String {
+    match secs {
+        s if s < 60 => "à l'instant".into(),
+        s if s < 3600 => format!("il y a {} min", s / 60),
+        s if s < 86_400 => format!("il y a {} h", s / 3600),
+        s => format!("il y a {} j", s / 86_400),
+    }
+}
+
+/// Petit aperçu 3D du parcours d'un fichier de la liste, cadré sur le programme.
+fn file_preview(p: &Path, w: u32, h: u32) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+    let text = files::read_for_load(p).ok()?;
+    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    if tp.is_empty() {
+        return None;
+    }
+    let mut view = View::default();
+    view.fit(tp.min, tp.max, w as f32, h as f32);
+    let scene = Scene {
+        path: &tp,
+        done: None,
+        tool: None,
+        envelope: None,
+    };
+    Some(Renderer::default().render(&scene, &view, w, h))
+}
+
+/// Fichier de la liste relatif au dossier gcodes (la clé USB est en lecture seule).
+fn gcodes_relative(p: &Path) -> Option<String> {
+    let root = files::Roots::from_env().gcodes.canonicalize().ok()?;
+    let rel = p
+        .canonicalize()
+        .ok()?
+        .strip_prefix(root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Some(rel)
+}
+
+/// Dimensions et durée estimée d'un fichier de la liste (lu à la sélection seulement).
+fn file_detail(p: &Path, rates: [f32; 3], accel: [f32; 3]) -> String {
+    let Ok(text) = files::read_for_load(p) else {
+        return "Fichier illisible".into();
+    };
+    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    if tp.is_empty() {
+        return format!("{} lignes, aucun déplacement", lines.len());
+    }
+    let d = [0, 1, 2].map(|k| tp.max[k] - tp.min[k]);
+    let t = tp.remaining_times(rates, accel).first().copied().unwrap_or(0.0);
+    format!(
+        "{:.0} × {:.0} × {:.0} mm  ·  {} lignes  ·  durée ≈ {}",
+        d[0],
+        d[1],
+        d[2],
+        lines.len(),
+        fmt_duration(Duration::from_secs_f32(t))
+    )
 }
 
 fn human_size(n: u64) -> String {
@@ -154,7 +342,8 @@ fn human_size(n: u64) -> String {
 }
 
 /// Résumé d'un programme : nombre de lignes et étendue des cotes en coordonnées pièce.
-fn analyze(lines: &[String]) -> String {
+/// Résumé court du programme (dimensions, profondeur, lignes) et bornes détaillées (affichées à l'appui).
+fn analyze(lines: &[String]) -> (String, String) {
     let mut abs = true;
     let mut cur = [0.0f64; 3];
     let mut min = [f64::MAX; 3];
@@ -183,7 +372,10 @@ fn analyze(lines: &[String]) -> String {
             }
         }
         // G10/G28/G53/G92 ne décrivent pas un trajet en coordonnées pièce.
-        if words.iter().any(|&(c, v)| c == b'G' && [10.0, 28.0, 30.0, 53.0, 92.0].contains(&v)) {
+        if words
+            .iter()
+            .any(|&(c, v)| c == b'G' && [10.0, 28.0, 30.0, 53.0, 92.0].contains(&v))
+        {
             continue;
         }
         let mut moved = false;
@@ -205,12 +397,22 @@ fn analyze(lines: &[String]) -> String {
         }
     }
     if min[0] > max[0] {
-        return format!("{} lignes", lines.len());
+        let n = format!("{} lignes", lines.len());
+        return (n.clone(), n);
     }
-    format!(
-        "{} lignes  ·  X {:.1} → {:.1}  ·  Y {:.1} → {:.1}  ·  Z {:.1} → {:.1} mm",
-        lines.len(), min[0], max[0], min[1], max[1], min[2], max[2]
-    )
+    let short = format!(
+        "{:.0} × {:.0} × {:.0} mm  ·  Z mini {:.1}  ·  {} lignes",
+        max[0] - min[0],
+        max[1] - min[1],
+        max[2] - min[2],
+        min[2],
+        lines.len()
+    );
+    let bounds = format!(
+        "X {:.1} → {:.1}  ·  Y {:.1} → {:.1}  ·  Z {:.1} → {:.1} mm",
+        min[0], max[0], min[1], max[1], min[2], max[2]
+    );
+    (short, bounds)
 }
 
 /// Redessine la vue du parcours si quelque chose a changé (vue, avancement, position).
@@ -242,7 +444,13 @@ fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
             let mut hi = [0.0f32; 3];
             for k in 0..3 {
                 let m = a.mpos[k];
-                let positive = if m > 0.5 { true } else if m < -0.5 { false } else { a.homing_dir & (1 << k) != 0 };
+                let positive = if m > 0.5 {
+                    true
+                } else if m < -0.5 {
+                    false
+                } else {
+                    a.homing_dir & (1 << k) != 0
+                };
                 let (l, h) = if positive { (0.0, t[k]) } else { (-t[k], 0.0) };
                 lo[k] = l - o[k];
                 hi[k] = h - o[k];
@@ -255,7 +463,9 @@ fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
 
 /// Explication en clair si le programme chargé sort de la course depuis le zéro actuel.
 fn limits_problem(a: &App) -> String {
-    let Some((lo, hi)) = envelope(a) else { return String::new() };
+    let Some((lo, hi)) = envelope(a) else {
+        return String::new();
+    };
     if a.tp.is_empty() {
         return String::new();
     }
@@ -271,7 +481,8 @@ fn limits_problem(a: &App) -> String {
     if min[2] < lo[2] - tol {
         out.push(format!(
             "Z : le programme descend jusqu'à Z{:.1}, mais il ne reste que {:.1} mm sous ton zéro Z.",
-            min[2], (-lo[2]).max(0.0)
+            min[2],
+            (-lo[2]).max(0.0)
         ));
     }
     for (k, n) in [(0, "X"), (1, "Y")] {
@@ -285,7 +496,13 @@ fn limits_problem(a: &App) -> String {
     out.join("\n")
 }
 
-fn render_path_inner(ui: &AppWindow, a: &mut App, done: Option<usize>, tool: Option<[f32; 3]>, envelope: Option<([f32; 3], [f32; 3])>) {
+fn render_path_inner(
+    ui: &AppWindow,
+    a: &mut App,
+    done: Option<usize>,
+    tool: Option<[f32; 3]>,
+    envelope: Option<([f32; 3], [f32; 3])>,
+) {
     let (w, h) = a.path_px;
     if !a.path_dirty && a.path_last == (done, tool) {
         return;
@@ -293,18 +510,25 @@ fn render_path_inner(ui: &AppWindow, a: &mut App, done: Option<usize>, tool: Opt
     if a.path_fit {
         let (min, max) = if !a.tp.is_empty() {
             (a.tp.min, a.tp.max)
-        } else if let Some(e) = envelope {
-            e
         } else {
-            ([-50.0, -50.0, -10.0], [50.0, 50.0, 10.0])
+            envelope.unwrap_or(([-50.0, -50.0, -10.0], [50.0, 50.0, 10.0]))
         };
         a.view.fit(min, max, w as f32, h as f32);
         a.path_fit = false;
     }
-    let scene = Scene { path: &a.tp, done, tool, envelope };
+    let scene = Scene {
+        path: &a.tp,
+        done,
+        tool,
+        envelope,
+    };
     let img = a.renderer.render(&scene, &a.view, w, h);
     ui.set_path_image(slint::Image::from_rgb8(img));
-    ui.set_path_caption(if envelope.is_some() { "cadre gris : course machine".into() } else { "".into() });
+    ui.set_path_caption(if envelope.is_some() {
+        "cadre gris : course machine".into()
+    } else {
+        "".into()
+    });
     a.path_dirty = false;
     a.path_last = (done, tool);
 }
@@ -318,7 +542,11 @@ fn sent_lines(a: &App) -> usize {
 
 fn job_info(a: &App) -> String {
     match a.est.first() {
-        Some(&t) if t > 0.0 => format!("{}  ·  durée ≈ {}", a.job_summary, fmt_duration(Duration::from_secs_f32(t))),
+        Some(&t) if t > 0.0 => format!(
+            "{}  ·  durée ≈ {}",
+            a.job_summary,
+            fmt_duration(Duration::from_secs_f32(t))
+        ),
         _ => a.job_summary.clone(),
     }
 }
@@ -360,6 +588,580 @@ fn fmt_duration(d: Duration) -> String {
     }
 }
 
+fn set_msg(ui: &AppWindow, text: &str, error: bool) {
+    ui.set_message(text.into());
+    ui.set_message_error(error);
+}
+
+/// Message à la connexion : l'usinage interrompu d'abord, puis la panne du serveur web, qui ne doit pas
+/// disparaître derrière « Connecté à … » (la connexion automatique suit le démarrage de près).
+fn connected_msg(
+    pending: Option<&(PathBuf, usize)>,
+    job_loaded: bool,
+    web_error: Option<&str>,
+    port: &str,
+) -> (String, bool) {
+    match (pending, web_error) {
+        (Some((f, l)), _) if !job_loaded => {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            let text = format!(
+                "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
+                l + 1
+            );
+            (text, true)
+        }
+        (_, Some(e)) => (e.to_string(), true),
+        _ => (format!("Connecté à {port}"), false),
+    }
+}
+
+fn gate(ui: &AppWindow, a: &App) -> Gate {
+    Gate {
+        connected: a.connected,
+        job_running: a.job_running || a.job_starting,
+        job_suspended: ui.get_job_suspended(),
+        job_loaded: ui.get_job_loaded(),
+        load_id: a.load_id,
+        state: if a.connected {
+            grbl::state_kind(&a.state)
+        } else {
+            Kind::Disconnected
+        },
+        check_mode: ui.get_check_mode(),
+        probe_contact: ui.get_probe_contact(),
+        // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
+        out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
+    }
+}
+
+/// Plafonne la vitesse d'un jog à celle de l'axe le plus lent qui bouge ($110 à $112, 0 = inconnue).
+fn capped_feed(dx: i8, dy: i8, dz: i8, feed: f64, rates: [f32; 3]) -> f64 {
+    [dx, dy, dz]
+        .into_iter()
+        .zip(rates)
+        .filter(|&(d, r)| d != 0 && r > 0.0)
+        .fold(feed, |f, (_, r)| f.min(f64::from(r)))
+}
+
+/// Pas saisi au pavé : 0.001 mm (résolution de la ligne de jog) à 400 mm (course de la machine).
+fn free_step(text: &str) -> Result<f64, String> {
+    match text.replace(',', ".").parse::<f64>() {
+        Ok(v) if (0.001..=400.0).contains(&v) => Ok(v),
+        _ => Err(format!("Pas invalide : « {text} » (0.001 à 400 mm)")),
+    }
+}
+
+fn jog_line(dx: i8, dy: i8, dz: i8, dist: f64, feed: f64) -> String {
+    let mut s = String::from("$J=G91 G21");
+    for (name, d) in [("X", dx), ("Y", dy), ("Z", dz)] {
+        if d != 0 {
+            s += &format!(" {name}{:.3}", d as f64 * dist);
+        }
+    }
+    s + &format!(" F{feed:.0}")
+}
+
+/// Pas et vitesse de jog de l'écran pour XY ou Z ; un index de pas négatif désigne le pas saisi au pavé.
+fn jog_params(ui: &AppWindow, z: bool) -> (f64, f64) {
+    let (index, custom, feeds, feed_index) = if z {
+        (
+            ui.get_z_step_index(),
+            ui.get_z_custom_step(),
+            ui.get_z_feeds(),
+            ui.get_z_feed_index(),
+        )
+    } else {
+        (
+            ui.get_step_index(),
+            ui.get_custom_step(),
+            ui.get_feeds(),
+            ui.get_feed_index(),
+        )
+    };
+    let step = match usize::try_from(index) {
+        Ok(i) => ui.get_steps().row_data(i).and_then(|s| s.parse().ok()),
+        Err(_) => custom.parse().ok(),
+    };
+    let feed = usize::try_from(feed_index)
+        .ok()
+        .and_then(|i| feeds.row_data(i))
+        .and_then(|s| s.parse().ok());
+    (step.unwrap_or(1.0), feed.unwrap_or(if z { 300.0 } else { 1000.0 }))
+}
+
+/// Les boutons de l'écran envoient du G-code brut ; ceux qu'on reconnaît deviennent des actions avec leur garde-fou.
+fn screen_command(s: &str) -> Action {
+    match s {
+        "$H" => Action::Home,
+        "$HZ" => Action::HomeZ,
+        "$X" => Action::Unlock,
+        "$C" => Action::CheckMode,
+        "M5" => Action::SpindleOff,
+        "G90 G0 X0 Y0" => Action::Goto { to: Goto::Xy0 },
+        "G90 G0 Z0" => Action::Goto { to: Goto::Z0 },
+        "G53 G0 Z0" => Action::Goto { to: Goto::ZTop },
+        "G54" | "G55" | "G56" | "G57" | "G58" | "G59" => Action::Wcs { name: s.into() },
+        _ => match s.strip_prefix("G10 L20 P0 ") {
+            Some(axes) => Action::Zero {
+                x: axes.contains('X'),
+                y: axes.contains('Y'),
+                z: axes.contains('Z'),
+            },
+            None => Action::Mdi { line: s.into() },
+        },
+    }
+}
+
+/// Exécute une action de l'écran ; un refus s'affiche dans la barre de message.
+fn screen_act(ui: &AppWindow, app: &RefCell<App>, action: Action) -> bool {
+    let r = perform(ui, &mut app.borrow_mut(), action, Origin::Screen);
+    if let Err(e) = &r {
+        set_msg(ui, e, true);
+    }
+    r.is_ok()
+}
+
+/// Chemin unique d'une action (écran ou web) vers la liaison série : garde-fou, puis exécution.
+fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Result<(), String> {
+    actions::check(&action, &gate(ui, a))?;
+    let label = actions::label(&action);
+    let tx = a.tx.clone();
+    let send = |s: &str| {
+        let _ = tx.send(Cmd::Send(s.to_string()));
+    };
+    match action {
+        Action::Connect { port } => {
+            a.auto_connect = true;
+            let _ = tx.send(Cmd::Connect(port));
+        }
+        Action::Disconnect => {
+            a.auto_connect = false;
+            let _ = tx.send(Cmd::Disconnect);
+        }
+        Action::Jog { dx, dy, dz, step, feed } => {
+            send(&jog_line(dx, dy, dz, step, capped_feed(dx, dy, dz, feed, a.rates)));
+        }
+        Action::JogStart { dx, dy, dz, feed } => {
+            let feed = capped_feed(dx, dy, dz, feed, a.rates);
+            let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
+            send(&jog_line(dx, dy, dz, dist, feed));
+            if origin == Origin::Web {
+                a.jog_guard.start(Instant::now());
+            }
+        }
+        Action::JogKeep => {
+            a.jog_guard.keep(Instant::now());
+            return Ok(());
+        }
+        Action::JogStop => {
+            a.jog_guard.stop();
+            let _ = tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+        }
+        Action::Home => send("$H"),
+        Action::HomeZ => send("$HZ"),
+        Action::Unlock => send("$X"),
+        Action::Zero { x, y, z } => {
+            let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, "Z0")]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, w)| *w)
+                .collect();
+            send(&format!("G10 L20 P0 {}", axes.join(" ")));
+        }
+        Action::SetWork { axis, value } => {
+            let axis = axis.to_ascii_uppercase();
+            if !matches!(axis, 'X' | 'Y' | 'Z') || !(-10000.0..=10000.0).contains(&value) {
+                return Err("Valeur hors limites (-10000 à 10000)".into());
+            }
+            send(&format!("G10 L20 P0 {axis}{}", fmt_num(value)));
+        }
+        Action::Goto { to } => send(match to {
+            Goto::Xy0 => "G90 G0 X0 Y0",
+            Goto::Z0 => "G90 G0 Z0",
+            Goto::ZTop => "G53 G0 Z0",
+        }),
+        Action::Wcs { name } => {
+            if !["G54", "G55", "G56", "G57", "G58", "G59"].contains(&name.as_str()) {
+                return Err(format!("Repère inconnu : {name}"));
+            }
+            send(&name);
+            send("$G");
+        }
+        Action::SpindleOn { cw } => {
+            // Vitesse réelle réglée à la molette : S sert seulement à activer la sortie broche.
+            send(&format!(
+                "{} S{}",
+                if cw { "M3" } else { "M4" },
+                fmt_num(a.settings.spindle)
+            ));
+            send("$G");
+        }
+        Action::SpindleOff => {
+            send("M5");
+            send("$G");
+        }
+        Action::Probe => {
+            for l in a.settings.probe_lines() {
+                send(&l);
+            }
+            set_msg(
+                ui,
+                &format!("Palpage Z en cours (plaque {} mm)…", fmt_num(a.settings.plate)),
+                false,
+            );
+        }
+        Action::Mdi { line } => {
+            let line = line.trim().to_ascii_uppercase();
+            if line.is_empty() {
+                return Ok(());
+            }
+            send(&line);
+            // Repère changé ou broche : relire l'état modal ($G) pour l'affichage.
+            if ["G5", "M3", "M4", "M5"].iter().any(|p| line.starts_with(p)) {
+                send("$G");
+            }
+        }
+        Action::Macro { index, name } => {
+            let Some((known, cmds)) = a.macros.get(index) else {
+                return Err("Macro inconnue".into());
+            };
+            if name.is_some_and(|n| n != *known) {
+                return Err("La liste des macros a changé : vérifie avant de relancer".into());
+            }
+            for c in cmds {
+                send(c);
+            }
+        }
+        Action::Override { byte } => {
+            let _ = tx.send(Cmd::Realtime(byte));
+        }
+        Action::Pause => {
+            let _ = tx.send(Cmd::Pause);
+        }
+        Action::Resume => {
+            let _ = tx.send(Cmd::Resume);
+        }
+        Action::Stop => {
+            a.jog_guard.stop();
+            a.stop_requested = a.job_running;
+            let _ = tx.send(Cmd::Stop);
+        }
+        Action::Reset => {
+            let _ = tx.send(Cmd::Realtime(rt::RESET));
+        }
+        Action::CheckMode => send("$C"),
+        Action::LoadFile { path } => load_file(ui, a, path)?,
+        Action::ReloadResume => {
+            let (path, _) = a.pending_resume.clone().ok_or("Aucun usinage interrompu à reprendre")?;
+            load_file(ui, a, path)?;
+        }
+        Action::StartJob { .. } => {
+            if let Some((_, lines)) = &a.job {
+                let _ = tx.send(Cmd::StartJob(lines.clone()));
+                a.job_starting = true;
+            }
+            a.job_map = (0, 0);
+        }
+        Action::ResumeAt { line, .. } => {
+            let n = line + 1;
+            let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0);
+            if n < 2 || n > total {
+                return Err(format!("Ligne à choisir entre 2 et {total}"));
+            }
+            let r = a.job.as_ref().and_then(|(_, lines)| resume::build(lines, &a.tp, line));
+            let Some(r) = r else {
+                return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
+            };
+            a.job_map = (line, r.preamble);
+            let _ = tx.send(Cmd::StartJob(r.lines));
+            a.job_starting = true;
+            set_msg(ui, &format!("Reprise à la ligne {n}"), false);
+        }
+        Action::ResumeToolChange => {
+            let _ = tx.send(Cmd::ResumeJob);
+        }
+        Action::SetSetting { field, value } => {
+            let (lo, hi) = setting_range(field);
+            if !(lo..=hi).contains(&value) {
+                return Err(format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)));
+            }
+            let s = &mut a.settings;
+            *match field {
+                SettingField::Plate => &mut s.plate,
+                SettingField::Depth => &mut s.depth,
+                SettingField::Feed => &mut s.feed,
+                SettingField::Retract => &mut s.retract,
+                SettingField::Spindle => &mut s.spindle,
+            } = value;
+            apply_settings(ui, &a.settings);
+            match a.settings.save() {
+                Ok(()) => set_msg(ui, "Réglage enregistré", false),
+                Err(e) => set_msg(ui, &format!("Réglage non enregistré : {e}"), true),
+            }
+        }
+        Action::SetMacros { macros } => {
+            let macros: Vec<(String, Vec<String>)> = macros
+                .into_iter()
+                .map(|m| {
+                    let cmds = m
+                        .commands
+                        .iter()
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty());
+                    (m.name.trim().to_string(), cmds.collect())
+                })
+                .collect();
+            settings::save_macros(&macros).map_err(|e| format!("Macros non enregistrées : {e}"))?;
+            a.macros = macros;
+            show_macros(ui, &a.macros);
+        }
+    }
+    if origin == Origin::Web {
+        set_msg(ui, &format!("Depuis le PC : {label}"), false);
+    }
+    Ok(())
+}
+
+fn show_macros(ui: &AppWindow, macros: &[(String, Vec<String>)]) {
+    let names: Vec<SharedString> = macros.iter().map(|(n, _)| n.into()).collect();
+    ui.set_macros(ModelRc::new(VecModel::from(names)));
+}
+
+/// `$110=3000.000` → (110, "3000.000").
+fn grbl_setting(text: &str) -> Option<(u32, String)> {
+    let (n, v) = text.strip_prefix('$')?.split_once('=')?;
+    Some((n.parse().ok()?, v.trim().to_string()))
+}
+
+/// Libellé des réglages GRBL courants (les autres restent affichés avec leur seul numéro).
+fn grbl_setting_label(n: u32) -> &'static str {
+    match n {
+        0 => "durée d'impulsion pas (µs)",
+        1 => "délai avant repos des moteurs (ms)",
+        2 => "inversion des impulsions",
+        3 => "inversion des sens",
+        4 => "inversion de l'activation moteurs",
+        5 => "inversion des fins de course",
+        6 => "inversion de la sonde",
+        10 => "contenu du rapport d'état",
+        11 => "déviation de jonction (mm)",
+        12 => "tolérance des arcs (mm)",
+        13 => "rapport en pouces",
+        20 => "limites logicielles",
+        21 => "limites matérielles",
+        22 => "prise d'origine active",
+        23 => "sens de la prise d'origine",
+        24 => "vitesse de recherche origine, lente (mm/min)",
+        25 => "vitesse de recherche origine (mm/min)",
+        26 => "anti-rebond fins de course (ms)",
+        27 => "dégagement après origine (mm)",
+        30 => "vitesse broche max (tr/min)",
+        31 => "vitesse broche min (tr/min)",
+        32 => "mode laser",
+        100 => "pas par mm X",
+        101 => "pas par mm Y",
+        102 => "pas par mm Z",
+        110 => "vitesse max X (mm/min)",
+        111 => "vitesse max Y (mm/min)",
+        112 => "vitesse max Z (mm/min)",
+        120 => "accélération X (mm/s²)",
+        121 => "accélération Y (mm/s²)",
+        122 => "accélération Z (mm/s²)",
+        130 => "course X (mm)",
+        131 => "course Y (mm)",
+        132 => "course Z (mm)",
+        _ => "",
+    }
+}
+
+fn settings_rows(map: &std::collections::BTreeMap<u32, String>) -> ModelRc<FileEntry> {
+    let rows: Vec<FileEntry> = map
+        .iter()
+        .map(|(n, v)| FileEntry {
+            name: format!("${n} = {v}").into(),
+            info: grbl_setting_label(*n).into(),
+            badge: "".into(),
+        })
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+/// Arrêt du système. `deploy/deployer.ps1` autorise cette seule commande sans mot de passe (sudoers).
+fn power_off() -> Result<(), String> {
+    if cfg!(not(target_os = "linux")) {
+        return Err("Extinction possible seulement sur le CB1".into());
+    }
+    let status = std::process::Command::new("sudo")
+        .args(["-n", "/usr/bin/systemctl", "poweroff"])
+        .status()
+        .map_err(|e| format!("Extinction impossible : {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Extinction refusée : droit absent sur le CB1 (refaire le déploiement)".into())
+    }
+}
+
+/// Ligne `[PRB:x,y,z:ok]` de GRBL : `Some(Some(z machine))` au contact, `Some(None)` sans contact.
+fn probe_contact_z(text: &str) -> Option<Option<f64>> {
+    let body = text.strip_prefix("[PRB:")?.strip_suffix(']')?;
+    let (pos, ok) = body.rsplit_once(':')?;
+    let z = pos.split(',').nth(2)?.trim().parse::<f64>().ok()?;
+    Some((ok == "1").then_some(z))
+}
+
+/// Encadré « Dernier palpage » : texte, et 0 aucun, 1 réussi, 2 échec.
+fn probe_summary(probe: Option<&(Instant, Result<f64, String>)>) -> (String, i32) {
+    match probe {
+        None => ("Aucun palpage depuis le démarrage".into(), 0),
+        Some((at, r)) => {
+            let ago = fmt_ago(at.elapsed().as_secs());
+            match r {
+                Ok(z) => (
+                    format!("Réussi {ago} : contact à Z machine {z:.3}, Z0 réglé sur le dessus de la pièce"),
+                    1,
+                ),
+                Err(why) => (format!("Échec {ago} : {why}. Le zéro Z n'a pas changé."), 2),
+            }
+        }
+    }
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn record_history(a: &mut App, result: &str, reason: &str, line: Option<usize>) {
+    let r = history::Record {
+        start: a.job_started_at,
+        file: a.job.as_ref().map(|(n, _)| n.clone()).unwrap_or_default(),
+        path: a.job_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        seconds: a.job_start.map(|s| s.elapsed().as_secs()).unwrap_or(0),
+        result: result.into(),
+        reason: reason.into(),
+        line,
+    };
+    if let Err(e) = history::append(&settings::config_dir(), &r) {
+        eprintln!("historique : {e}");
+    }
+    a.history_rev += 1;
+}
+
+fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
+    // Lu et marqué chargé sous le verrou : un envoi depuis le PC ne peut pas le remplacer entre les deux.
+    let text = {
+        let mut shared = a.shared.lock().ok();
+        let text = files::read_for_load(&path)?;
+        if let Some(s) = shared.as_mut() {
+            s.job_file = Some(path.clone());
+        }
+        text
+    };
+    a.job_id += 1;
+    a.load_id += 1;
+    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    ui.set_loaded_name(name.clone().into());
+    ui.set_job_loaded(!lines.is_empty());
+    ui.set_progress(0.0);
+    ui.set_progress_lines("-".into());
+    ui.set_progress_elapsed("-".into());
+    set_msg(ui, &format!("{name} chargé"), false);
+    a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
+    a.est = a.tp.remaining_times(a.rates, a.accel);
+    (a.job_summary, a.job_bounds) = analyze(&lines);
+    ui.set_loaded_info(job_info(a).into());
+    ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
+    a.resume_hint = match &a.pending_resume {
+        Some((p, l)) if *p == path => Some(*l),
+        _ => None,
+    };
+    a.job_path = Some(path);
+    a.renderer.invalidate();
+    a.path_fit = true;
+    a.path_dirty = true;
+    a.exec_seg = 0;
+    a.progress = (0, 0);
+    a.job_start = None;
+    a.job_end = None;
+    a.job = Some((name, lines));
+    Ok(())
+}
+
+/// Copie pour le web de ce que l'écran affiche (positions en nombres, pas en texte).
+fn publish(ui: &AppWindow, a: &App) {
+    let pct = |s: SharedString| s.trim_end_matches('%').parse().unwrap_or(100);
+    let f3 = |v: [f32; 3]| v.map(|x| x as f64);
+    let snap = Snapshot {
+        connected: a.connected,
+        port: ui.get_port_name().into(),
+        ports: a.ports.clone(),
+        state: a.state.clone(),
+        state_label: ui.get_state_text().into(),
+        state_kind: ui.get_state_kind(),
+        wpos: f3(a.wpos.unwrap_or_default()),
+        mpos: f3(a.mpos),
+        wcs: ui.get_wcs().into(),
+        feed: ui.get_feed_text().parse().unwrap_or(0.0),
+        spindle: ui.get_spindle_text().parse().unwrap_or(0.0),
+        spindle_running: ui.get_spindle_running(),
+        ov: [pct(ui.get_ov_feed()), pct(ui.get_ov_rapid()), pct(ui.get_ov_spindle())],
+        probe_contact: ui.get_probe_contact(),
+        check_mode: ui.get_check_mode(),
+        settings: [
+            a.settings.plate,
+            a.settings.depth,
+            a.settings.feed,
+            a.settings.retract,
+            a.settings.spindle,
+        ],
+        macros: a.macros.iter().map(|(n, _)| n.clone()).collect(),
+        macro_commands: a.macros.iter().map(|(_, c)| c.join(" ; ")).collect(),
+        rates: a.rates,
+        accel: a.accel,
+        pins: a.pins.clone(),
+        envelope: envelope(a),
+        resume_path: a.pending_resume.as_ref().map(|(p, _)| p.clone()),
+        resume_line: a.pending_resume.as_ref().map(|(_, l)| *l),
+        job_name: ui.get_loaded_name().into(),
+        job_info: ui.get_loaded_info().into(),
+        job_bounds: a.job_bounds.clone(),
+        job_loaded: ui.get_job_loaded(),
+        job_running: a.job_running,
+        job_suspended: ui.get_job_suspended(),
+        tool_change_text: ui.get_tool_change_text().into(),
+        job_warning: a.job_warning.clone(),
+        progress: ui.get_progress(),
+        lines_done: sent_lines(a),
+        lines_total: a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0),
+        elapsed: ui.get_progress_elapsed().into(),
+        left: ui.get_progress_left().into(),
+        exec_line: a
+            .tp
+            .segs
+            .get(a.exec_seg)
+            .map_or(a.job.as_ref().map_or(0, |(_, l)| l.len()), |s| s.line as usize),
+        resume_hint: a.resume_hint,
+        resume_file: a
+            .pending_resume
+            .as_ref()
+            .map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().to_string()),
+        busy_path: a.job_path.clone(),
+        message: ui.get_message().into(),
+        message_error: ui.get_message_error(),
+        job_id: a.job_id,
+        load_id: a.load_id,
+        files_rev: a.files_rev,
+        history_rev: a.history_rev,
+    };
+    if let Ok(mut s) = a.shared.lock() {
+        s.update(|n| *n = snap);
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     // `cnc-ecran --bench fichier.nc` : mesure le temps de lecture et de rendu du parcours.
     let args: Vec<String> = std::env::args().collect();
@@ -368,7 +1170,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let t0 = Instant::now();
         let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
         let tp = toolpath::parse_from(&lines, [0.0; 3]);
-        println!("{} lignes, {} segments, lecture {:?}", lines.len(), tp.segs.len(), t0.elapsed());
+        println!(
+            "{} lignes, {} segments, lecture {:?}",
+            lines.len(),
+            tp.segs.len(),
+            t0.elapsed()
+        );
         let (w, h) = (608, 420);
         let mut view = View::default();
         view.fit(tp.min, tp.max, w as f32, h as f32);
@@ -376,13 +1183,23 @@ fn main() -> Result<(), slint::PlatformError> {
         for i in 0..5 {
             view.yaw += 3.0;
             let t = Instant::now();
-            let scene = Scene { path: &tp, done: Some(tp.segs.len() / 2), tool: Some([0.0; 3]), envelope: None };
+            let scene = Scene {
+                path: &tp,
+                done: Some(tp.segs.len() / 2),
+                tool: Some([0.0; 3]),
+                envelope: None,
+            };
             let _ = r.render(&scene, &view, w, h);
             println!("rendu complet {i} : {:?}", t.elapsed());
         }
         let t = Instant::now();
         for k in 0..10 {
-            let scene = Scene { path: &tp, done: Some(tp.segs.len() / 2 + k * 10), tool: Some([1.0; 3]), envelope: None };
+            let scene = Scene {
+                path: &tp,
+                done: Some(tp.segs.len() / 2 + k * 10),
+                tool: Some([1.0; 3]),
+                envelope: None,
+            };
             let _ = r.render(&scene, &view, w, h);
         }
         println!("mise à jour pendant l'usinage : {:?} par image", t.elapsed() / 10);
@@ -390,9 +1207,23 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let ui = AppWindow::new()?;
     let (tx, rx) = link::spawn();
+    let (web_tx, web_rx) = std::sync::mpsc::channel::<web::WebReq>();
 
     let console = Rc::new(VecModel::<ConsoleLine>::default());
-    ui.set_console(ModelRc::from(console.clone()));
+    let hide_ok = Rc::new(std::cell::Cell::new(false));
+    let shown = Rc::new(slint::FilterModel::new(console.clone(), {
+        let hide_ok = hide_ok.clone();
+        move |l: &ConsoleLine| !(hide_ok.get() && l.kind == 0 && l.text == "ok")
+    }));
+    ui.set_console(ModelRc::from(shown.clone()));
+    ui.on_toggle_hide_ok({
+        let (weak, hide_ok) = (ui.as_weak(), hide_ok.clone());
+        move || {
+            hide_ok.set(!hide_ok.get());
+            weak.unwrap().set_hide_ok(hide_ok.get());
+            shown.reset();
+        }
+    });
     let app = Rc::new(RefCell::new(App {
         tx,
         connected: false,
@@ -427,6 +1258,7 @@ fn main() -> Result<(), slint::PlatformError> {
         accel: [300.0, 300.0, 300.0],
         est: Vec::new(),
         job_summary: String::new(),
+        job_bounds: String::new(),
         job_path: None,
         job_map: (0, 0),
         resume_hint: None,
@@ -437,22 +1269,44 @@ fn main() -> Result<(), slint::PlatformError> {
         travel: [None; 3],
         homing_dir: 0,
         mpos: [0.0; 3],
+        shared: SharedRef::default(),
+        job_id: 0,
+        web_error: None,
+        load_id: 0,
+        keypad_load: 0,
+        files_rev: 0,
+        history_rev: 0,
+        jog_guard: JogGuard::default(),
+        job_started_at: 0,
+        stop_requested: false,
+        job_starting: false,
+        pins: String::new(),
+        history: Vec::new(),
+        probe: None,
+        grbl_settings: std::collections::BTreeMap::new(),
     }));
     {
-        let a = app.borrow();
+        let mut a = app.borrow_mut();
+        let port = web::port();
+        if let Err(e) = web::spawn(port, a.shared.clone(), web_tx) {
+            eprintln!("serveur web : {e}");
+            let text = format!("Interface web indisponible : port {port} occupé");
+            set_msg(&ui, &text, true);
+            a.web_error = Some(text);
+        }
         if let Some((p, l)) = &a.pending_resume {
             let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            ui.set_message(format!("Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.", l + 1).into());
+            ui.set_message(
+                format!(
+                    "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
+                    l + 1
+                )
+                .into(),
+            );
         }
         apply_settings(&ui, &a.settings);
-        let names: Vec<SharedString> = a.macros.iter().map(|(n, _)| n.into()).collect();
-        ui.set_macros(ModelRc::new(VecModel::from(names)));
+        show_macros(&ui, &a.macros);
     }
-
-    let set_msg = |ui: &AppWindow, text: &str, error: bool| {
-        ui.set_message(text.into());
-        ui.set_message_error(error);
-    };
 
     // --- Ports ---
     let refresh_ports = {
@@ -472,64 +1326,53 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_ports();
     ui.on_refresh_ports(refresh_ports.clone());
 
+    // Raccourci : chaque bouton de l'écran passe par `perform` (mêmes garde-fous que le web).
+    let act = {
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |action: Action| -> bool { weak.upgrade().is_some_and(|ui| screen_act(&ui, &app, action)) }
+    };
     ui.on_connect({
-        let app = app.clone();
+        let (app, act) = (app.clone(), act.clone());
         move |i| {
-            let mut a = app.borrow_mut();
-            if let Some(p) = a.ports.get(i as usize).cloned() {
-                a.auto_connect = true;
-                let _ = a.tx.send(Cmd::Connect(p));
+            let port = app.borrow().ports.get(i as usize).cloned();
+            if let Some(port) = port {
+                act(Action::Connect { port });
             }
         }
     });
     ui.on_disconnect({
-        let app = app.clone();
+        let act = act.clone();
         move || {
-            let mut a = app.borrow_mut();
-            a.auto_connect = false;
-            let _ = a.tx.send(Cmd::Disconnect);
+            act(Action::Disconnect);
         }
     });
 
     // --- Commandes ---
-    let send = {
-        let app = app.clone();
-        move |c: Cmd| {
-            let _ = app.borrow().tx.send(c);
-        }
-    };
     ui.on_command({
-        let send = send.clone();
+        let act = act.clone();
         move |s| {
-            send(Cmd::Send(s.to_string()));
-            // Repère changé ou zéro : relire l'état modal ($G) pour afficher le repère actif.
-            if s.starts_with("G5") || s.starts_with("M3") || s.starts_with("M4") || s.starts_with("M5") {
-                send(Cmd::Send("$G".into()));
-            }
+            act(screen_command(&s));
         }
     });
     ui.on_resume_job({
-        let send = send.clone();
-        move || send(Cmd::ResumeJob)
+        let act = act.clone();
+        move || {
+            act(Action::ResumeToolChange);
+        }
     });
     ui.on_spindle_on({
-        let app = app.clone();
+        let act = act.clone();
         move |cw| {
-            let a = app.borrow();
-            // Vitesse réelle réglée à la molette : S sert seulement à activer la sortie broche.
-            let _ = a.tx.send(Cmd::Send(format!("{} S{}", if cw { "M3" } else { "M4" }, fmt_num(a.settings.spindle))));
-            let _ = a.tx.send(Cmd::Send("$G".into()));
+            act(Action::SpindleOn { cw });
         }
     });
     ui.on_run_macro({
-        let app = app.clone();
+        let act = act.clone();
         move |i| {
-            let a = app.borrow();
-            if let Some((_, cmds)) = a.macros.get(i as usize) {
-                for c in cmds {
-                    let _ = a.tx.send(Cmd::Send(c.clone()));
-                }
-            }
+            act(Action::Macro {
+                index: i as usize,
+                name: None,
+            });
         }
     });
 
@@ -547,9 +1390,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 4 => fmt_num(s.retract),
                 5 => fmt_num(s.spindle),
                 30 => (a.resume_hint.unwrap_or(0) + 1).to_string(),
+                40 => ui.get_custom_step().to_string(),
+                41 => ui.get_z_custom_step().to_string(),
                 _ => String::new(),
             };
             a.keypad_target = target;
+            a.keypad_load = a.load_id;
             a.keypad_value = current.clone();
             a.keypad_fresh = true;
             ui.set_keypad_title(edit_title(target).into());
@@ -587,107 +1433,98 @@ fn main() -> Result<(), slint::PlatformError> {
         move || weak.unwrap().set_keypad_open(false)
     });
     ui.on_keypad_ok({
-        let (app, weak) = (app.clone(), ui.as_weak());
+        let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move || {
             let ui = weak.unwrap();
-            let mut a = app.borrow_mut();
-            let target = a.keypad_target;
-            let text = a.keypad_value.trim().to_string();
-            if target == 20 {
-                if !text.is_empty() {
-                    let _ = a.tx.send(Cmd::Send(text.to_ascii_uppercase()));
-                }
-                ui.set_keypad_open(false);
-                return;
-            }
-            if target == 30 {
-                let n = text.parse::<usize>().unwrap_or(0);
-                let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0);
-                if n < 2 || n > total {
-                    set_msg(&ui, &format!("Ligne à choisir entre 2 et {total}"), true);
-                    return;
-                }
-                if !a.job_warning.is_empty() {
-                    set_msg(&ui, "Programme hors des limites : voir l'avertissement orange", true);
-                    return;
-                }
-                let r = a.job.as_ref().and_then(|(_, lines)| resume::build(lines, &a.tp, n - 1));
-                match r {
-                    Some(r) => {
-                        a.job_map = (n - 1, r.preamble);
-                        let _ = a.tx.send(Cmd::StartJob(r.lines));
-                        set_msg(&ui, &format!("Reprise à la ligne {n}"), false);
+            let (target, text, load) = {
+                let a = app.borrow();
+                (a.keypad_target, a.keypad_value.trim().to_string(), a.keypad_load)
+            };
+            if let 40 | 41 = target {
+                match free_step(&text) {
+                    Ok(v) if target == 40 => {
+                        ui.set_custom_step(fmt_num(v).into());
+                        ui.set_step_index(-1);
                     }
-                    None => set_msg(&ui, &format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"), true),
+                    Ok(v) => {
+                        ui.set_z_custom_step(fmt_num(v).into());
+                        ui.set_z_step_index(-1);
+                    }
+                    Err(e) => return set_msg(&ui, &e, true),
                 }
+                return ui.set_keypad_open(false);
+            }
+            let action = match target {
+                20 => Action::Mdi { line: text },
+                30 => Action::ResumeAt {
+                    line: text.parse::<usize>().unwrap_or(0).saturating_sub(1),
+                    load,
+                },
+                _ => {
+                    let Ok(value) = text.parse::<f64>() else {
+                        set_msg(&ui, &format!("Valeur invalide : « {text} »"), true);
+                        return;
+                    };
+                    match (target, setting_field(target)) {
+                        (_, Some(field)) => Action::SetSetting { field, value },
+                        (10..=12, _) => Action::SetWork {
+                            axis: ['X', 'Y', 'Z'][(target - 10) as usize],
+                            value,
+                        },
+                        _ => return,
+                    }
+                }
+            };
+            if act(action) {
                 ui.set_keypad_open(false);
-                return;
             }
-            let Ok(v) = text.parse::<f64>() else {
-                set_msg(&ui, &format!("Valeur invalide : « {text} »"), true);
-                return;
-            };
-            let (lo, hi) = match target {
-                1 => (0.0, 100.0),
-                2 => (0.5, 100.0),
-                3 => (1.0, 1000.0),
-                4 => (0.0, 50.0),
-                5 => (0.0, 30000.0),
-                _ => (-10000.0, 10000.0),
-            };
-            if !(lo..=hi).contains(&v) {
-                set_msg(&ui, &format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)), true);
-                return;
-            }
-            match target {
-                1 => a.settings.plate = v,
-                2 => a.settings.depth = v,
-                3 => a.settings.feed = v,
-                4 => a.settings.retract = v,
-                5 => a.settings.spindle = v,
-                10..=12 => {
-                    let axis = ["X", "Y", "Z"][(target - 10) as usize];
-                    let _ = a.tx.send(Cmd::Send(format!("G10 L20 P0 {axis}{}", fmt_num(v))));
-                }
-                _ => {}
-            }
-            if (1..=5).contains(&target) {
-                apply_settings(&ui, &a.settings);
-                match a.settings.save() {
-                    Ok(()) => set_msg(&ui, "Réglage enregistré", false),
-                    Err(e) => set_msg(&ui, &format!("Réglage non enregistré : {e}"), true),
-                }
-            }
-            ui.set_keypad_open(false);
         }
     });
     ui.on_realtime({
-        let send = send.clone();
-        move |b| send(Cmd::Realtime(b as u8))
+        let act = act.clone();
+        move |b| {
+            act(match b as u8 {
+                rt::RESET => Action::Reset,
+                rt::JOG_CANCEL => Action::JogStop,
+                byte => Action::Override { byte },
+            });
+        }
     });
     ui.on_pause({
-        let send = send.clone();
-        move || send(Cmd::Pause)
+        let act = act.clone();
+        move || {
+            act(Action::Pause);
+        }
     });
     ui.on_resume({
-        let send = send.clone();
-        move || send(Cmd::Resume)
+        let act = act.clone();
+        move || {
+            act(Action::Resume);
+        }
     });
     ui.on_stop({
-        let (send, weak) = (send.clone(), ui.as_weak());
+        let (weak, act) = (ui.as_weak(), act.clone());
         move || {
             let ui = weak.unwrap();
+            // Écran verrouillé pendant l'usinage : STOP devient PAUSE (le web n'est pas concerné).
             if ui.get_locked() {
-                send(Cmd::Pause);
-                set_msg(&ui, "Pause. Maintiens DÉVERROUILLER pour arrêter ou reprendre.", false);
+                if act(Action::Pause) {
+                    set_msg(&ui, "Pause. Maintiens DÉVERROUILLER pour arrêter ou reprendre.", false);
+                }
             } else {
-                send(Cmd::Stop);
+                act(Action::Stop);
             }
         }
     });
     ui.on_locked_touch({
         let weak = ui.as_weak();
-        move || set_msg(&weak.unwrap(), "Écran verrouillé : maintiens DÉVERROUILLER (en haut). PAUSE et STOP restent actifs.", false)
+        move || {
+            set_msg(
+                &weak.unwrap(),
+                "Écran verrouillé : maintiens DÉVERROUILLER (en haut). PAUSE et STOP restent actifs.",
+                false,
+            )
+        }
     });
     ui.on_clear_console({
         let app = app.clone();
@@ -695,138 +1532,183 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // --- Jog ---
-    let jog_params = |ui: &AppWindow| -> (f64, f64) {
-        let step = ui.get_steps().row_data(ui.get_step_index() as usize).and_then(|s| s.parse().ok()).unwrap_or(1.0);
-        let feed = ui.get_feeds().row_data(ui.get_feed_index() as usize).and_then(|s| s.parse().ok()).unwrap_or(1000.0);
-        (step, feed)
-    };
-    fn jog_line(dx: i32, dy: i32, dz: i32, dist: f64, feed: f64) -> String {
-        let mut s = String::from("$J=G91 G21");
-        for (name, d) in [("X", dx), ("Y", dy), ("Z", dz)] {
-            if d != 0 {
-                s += &format!(" {name}{:.3}", d as f64 * dist);
-            }
-        }
-        s + &format!(" F{feed:.0}")
-    }
     ui.on_jog({
-        let (send, weak) = (send.clone(), ui.as_weak());
+        let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (step, feed) = jog_params(&weak.unwrap());
-            send(Cmd::Send(jog_line(dx, dy, dz, step, feed)));
+            let (step, feed) = jog_params(&weak.unwrap(), dz != 0);
+            act(Action::Jog {
+                dx: dx as i8,
+                dy: dy as i8,
+                dz: dz as i8,
+                step,
+                feed,
+            });
         }
     });
     ui.on_jog_start({
-        let (send, weak) = (send.clone(), ui.as_weak());
+        let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (_, feed) = jog_params(&weak.unwrap());
-            let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
-            send(Cmd::Send(jog_line(dx, dy, dz, dist, feed)));
+            let (_, feed) = jog_params(&weak.unwrap(), dz != 0);
+            act(Action::JogStart {
+                dx: dx as i8,
+                dy: dy as i8,
+                dz: dz as i8,
+                feed,
+            });
+        }
+    });
+    ui.on_jog_z({
+        let (weak, act) = (ui.as_weak(), act.clone());
+        move |dz, step| {
+            let (_, feed) = jog_params(&weak.unwrap(), true);
+            act(Action::Jog {
+                dx: 0,
+                dy: 0,
+                dz: dz as i8,
+                step: f64::from(step),
+                feed,
+            });
         }
     });
     // Palpage Z : séquence de CNCjs avec les réglages mémorisés.
     ui.on_probe_z({
-        let (app, weak) = (app.clone(), ui.as_weak());
+        let act = act.clone();
         move || {
-            let ui = weak.unwrap();
-            let a = app.borrow();
-            for l in a.settings.probe_lines() {
-                let _ = a.tx.send(Cmd::Send(l));
-            }
-            set_msg(&ui, &format!("Palpage Z en cours (plaque {} mm)…", fmt_num(a.settings.plate)), false);
+            act(Action::Probe);
         }
     });
     ui.on_jog_stop({
-        let send = send.clone();
-        move || send(Cmd::Realtime(rt::JOG_CANCEL))
+        let act = act.clone();
+        move || {
+            act(Action::JogStop);
+        }
     });
 
     // --- Fichiers ---
-    let refresh_files = {
+    refresh_files(&ui, &mut app.borrow_mut());
+    ui.on_refresh_files({
         let (app, weak) = (app.clone(), ui.as_weak());
-        move || {
-            let ui = weak.unwrap();
-            let dirs = gcode_dirs();
-            let mut files = Vec::new();
-            for d in &dirs {
-                if !d.starts_with("/media") {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                scan_files(d, 3, &mut files);
-            }
-            files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-            files.reverse();
-            let entries: Vec<FileEntry> = files
-                .iter()
-                .map(|p| FileEntry {
-                    name: p.file_name().unwrap_or_default().to_string_lossy().to_string().into(),
-                    info: std::fs::metadata(p).map(|m| human_size(m.len())).unwrap_or_default().into(),
-                })
-                .collect();
-            ui.set_files(ModelRc::new(VecModel::from(entries)));
-            ui.set_files_dir(dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join("  +  ").into());
-            ui.set_selected_file(-1);
-            app.borrow_mut().files = files;
-        }
-    };
-    refresh_files();
-    ui.on_refresh_files(refresh_files);
+        move || refresh_files(&weak.unwrap(), &mut app.borrow_mut())
+    });
 
     ui.on_load_file({
-        let (app, weak) = (app.clone(), ui.as_weak());
+        let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move |i| {
             let ui = weak.unwrap();
-            let Some(path) = app.borrow().files.get(i as usize).cloned() else { return };
-            match std::fs::read_to_string(&path) {
-                Ok(text) => {
-                    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
-                    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-                    ui.set_loaded_name(name.clone().into());
-                    let summary = analyze(&lines);
-                    ui.set_job_loaded(!lines.is_empty());
-                    ui.set_progress(0.0);
-                    ui.set_progress_lines("-".into());
-                    ui.set_progress_elapsed("-".into());
-                    set_msg(&ui, &format!("{name} chargé"), false);
-                    let mut a = app.borrow_mut();
-                    a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
-                    a.est = a.tp.remaining_times(a.rates, a.accel);
-                    a.job_summary = summary;
-                    ui.set_loaded_info(job_info(&a).into());
-                    ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
-                    a.job_path = Some(path.clone());
-                    a.resume_hint = match &a.pending_resume {
-                        Some((p, l)) if *p == path => Some(*l),
-                        _ => None,
-                    };
-                    a.renderer.invalidate();
-                    a.path_fit = true;
-                    a.path_dirty = true;
-                    if !a.job_running {
-                        a.exec_seg = 0;
-                        a.progress = (0, 0);
-                        a.job_start = None;
-                        a.job_end = None;
-                    }
-                    a.job = Some((name, lines));
+            if ui.get_files_root() != 2 {
+                let path = app.borrow().files.get(i as usize).cloned();
+                if let Some(path) = path {
+                    act(Action::LoadFile { path });
                 }
-                Err(e) => set_msg(&ui, &format!("Lecture impossible : {e}"), true),
+                return;
+            }
+            let Some(record) = app.borrow().history.get(i as usize).cloned() else {
+                return;
+            };
+            // Le chemin vient d'un fichier texte : il doit rester dans les dossiers G-code.
+            let Some(path) = files::inside_roots(&files::Roots::from_env(), Path::new(&record.path)) else {
+                set_msg(&ui, "Fichier introuvable dans les dossiers G-code", true);
+                return;
+            };
+            if act(Action::LoadFile { path }) && record.result != "terminé" {
+                app.borrow_mut().resume_hint = record.line.map(|l| l.saturating_sub(1));
             }
         }
     });
-    ui.on_start_job({
+    ui.on_select_file({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let ui = weak.unwrap();
+            let a = app.borrow();
+            let detail = match (ui.get_files_root(), a.files.get(i as usize), a.history.get(i as usize)) {
+                (2, _, Some(r)) => {
+                    let why = if r.reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" : {}", r.reason)
+                    };
+                    format!("{}{why}", r.path)
+                }
+                (_, Some(p), _) => file_detail(p, a.rates, a.accel),
+                _ => String::new(),
+            };
+            ui.set_selected_detail(detail.into());
+            let path = match ui.get_files_root() {
+                2 => a.history.get(i as usize).map(|r| PathBuf::from(&r.path)),
+                _ => a.files.get(i as usize).cloned(),
+            };
+            let img = path.and_then(|p| file_preview(&p, 300, 220));
+            ui.set_preview_image(img.map(slint::Image::from_rgb8).unwrap_or_default());
+        }
+    });
+    ui.on_power_off({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            let ui = weak.unwrap();
+            if app.borrow().job_running {
+                set_msg(&ui, "Impossible pendant un usinage", true);
+                return;
+            }
+            match power_off() {
+                Ok(()) => set_msg(&ui, "Extinction du CB1… attendez que l'écran s'éteigne", false),
+                Err(e) => set_msg(&ui, &e, true),
+            }
+        }
+    });
+    ui.on_delete_file({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let ui = weak.unwrap();
+            let mut a = app.borrow_mut();
+            let Some(path) = a.files.get(i as usize).cloned().filter(|_| ui.get_files_root() == 0) else {
+                return;
+            };
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let r = gcodes_relative(&path)
+                .ok_or_else(|| "Fichier hors du dossier gcodes".to_string())
+                .and_then(|rel| {
+                    // Le chargé est protégé : LANCER l'usinerait encore.
+                    let busy = a.shared.lock().ok().and_then(|s| s.job_file.clone());
+                    files::delete(&files::Roots::from_env(), files::Root::Gcodes, &rel, busy.as_deref())
+                });
+            match r {
+                Ok(()) => {
+                    set_msg(&ui, &format!("{name} supprimé"), false);
+                    refresh_files(&ui, &mut a);
+                }
+                Err(e) => set_msg(&ui, &e, true),
+            }
+        }
+    });
+    ui.on_show_bounds({
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
             let a = app.borrow();
-            if !a.job_warning.is_empty() {
-                set_msg(&weak.unwrap(), "Programme hors des limites : voir l'avertissement orange", true);
+            if !a.job_bounds.is_empty() {
+                set_msg(
+                    &weak.unwrap(),
+                    &format!("Bornes du programme : {}", a.job_bounds),
+                    false,
+                );
+            }
+        }
+    });
+    // Sur le CB1, systemd relance l'appli (Restart=always) ; sur le PC, elle se ferme.
+    ui.on_restart_app({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            if app.borrow().job_running {
+                set_msg(&weak.unwrap(), "Impossible pendant un usinage", true);
                 return;
             }
-            if let Some((_, lines)) = &a.job {
-                let _ = a.tx.send(Cmd::StartJob(lines.clone()));
-            }
-            drop(a);
-            app.borrow_mut().job_map = (0, 0);
+            std::process::exit(0);
+        }
+    });
+    ui.on_start_job({
+        let (app, act) = (app.clone(), act.clone());
+        move || {
+            let load = app.borrow().load_id;
+            act(Action::StartJob { load });
         }
     });
 
@@ -891,24 +1773,37 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
 
+            let files_dirty = a.shared.lock().map(|mut s| std::mem::take(&mut s.files_dirty)).unwrap_or(false);
+            if files_dirty {
+                refresh_files(&ui, &mut a);
+            }
+            // Demandes du navigateur : mêmes garde-fous que l'écran.
+            while let Ok(r) = web_rx.try_recv() {
+                let res = perform(&ui, &mut a, r.action, Origin::Web).map(|()| a.load_id);
+                let _ = r.reply.send(res);
+            }
+
+            if a.jog_guard.expired(Instant::now()) {
+                let _ = a.tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+                set_msg(&ui, "Déplacement arrêté : le navigateur ne répond plus", true);
+            }
+
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     Ev::Connected(p) => {
                         a.connected = true;
                         ui.set_connected(true);
                         ui.set_port_name(p.clone().into());
-                        match (&a.pending_resume, &a.job) {
-                            (Some((f, l)), None) => {
-                                let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
-                                set_msg(&ui, &format!("Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.", l + 1), true);
-                            }
-                            _ => set_msg(&ui, &format!("Connecté à {p}"), false),
-                        }
+                        let (text, error) =
+                            connected_msg(a.pending_resume.as_ref(), a.job.is_some(), a.web_error.as_deref(), &p);
+                        set_msg(&ui, &text, error);
                         let _ = a.tx.send(Cmd::Send("$G".into()));
                         let _ = a.tx.send(Cmd::Send("$$".into()));
                     }
                     Ev::Disconnected(why) => {
                         a.connected = false;
+                        a.job_starting = false;
+                        a.jog_guard.stop();
                         a.wpos = None;
                         a.has_wco = false;
                         a.path_dirty = true;
@@ -947,6 +1842,8 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_feed_text(format!("{:.0}", st.feed.unwrap_or(0.0)).into());
                         ui.set_spindle_text(format!("{:.0}", st.spindle.unwrap_or(0.0)).into());
                         ui.set_probe_contact(st.pins.as_deref().is_some_and(|p| p.contains('P')));
+                        a.pins = st.pins.unwrap_or_default();
+                        ui.set_pins(a.pins.clone().into());
                         ui.set_check_mode(st.state == "Check");
                         if let Some((f, r, s)) = st.ov {
                             ui.set_ov_rapid(format!("{r}%").into());
@@ -979,6 +1876,10 @@ fn main() -> Result<(), slint::PlatformError> {
                                 }
                             }
                         }
+                        if let Some((n, v)) = grbl_setting(&text) {
+                            a.grbl_settings.insert(n, v);
+                            ui.set_grbl_settings(settings_rows(&a.grbl_settings));
+                        }
                         for (k, key) in ["$130=", "$131=", "$132="].iter().enumerate() {
                             if let Some(v) = text.strip_prefix(key).and_then(|v| v.parse::<f32>().ok()) {
                                 a.travel[k] = Some(v);
@@ -986,20 +1887,36 @@ fn main() -> Result<(), slint::PlatformError> {
                                 a.path_dirty = true;
                             }
                         }
-                        if text.starts_with("[PRB:") {
-                            if text.ends_with(":1]") {
+                        if let Some(z) = probe_contact_z(&text) {
+                            let ok = z.is_some();
+                            a.probe = Some((Instant::now(), z.ok_or_else(|| "aucun contact".to_string())));
+                            if ok {
                                 set_msg(&ui, "Palpage réussi : zéro Z réglé sur le dessus de la plaque", false);
                             } else {
                                 set_msg(&ui, "Palpage : aucun contact", true);
                             }
                         }
                         let kind = if out { 1 } else if text.starts_with("Erreur") || text.starts_with("Alarme") { 2 } else { 0 };
+                        if let Ok(mut s) = a.shared.lock() {
+                            s.push_console(text.clone(), kind as u8);
+                        }
                         a.console.push(ConsoleLine { text: text.into(), kind });
                         if a.console.row_count() > CONSOLE_MAX {
                             a.console.remove(0);
                         }
                     }
-                    Ev::Alarm(n) => set_msg(&ui, &grbl::alarm_text(n), true),
+                    Ev::Alarm(n) => {
+                        // 4 et 5 : échecs de palpage (sonde déjà en contact, ou rien touché sur la descente).
+                        if n == 4 || n == 5 {
+                            let why = if n == 4 {
+                                "la sonde touchait déjà au départ".to_string()
+                            } else {
+                                format!("aucun contact sur {} mm de descente", fmt_num(a.settings.depth))
+                            };
+                            a.probe = Some((Instant::now(), Err(why)));
+                        }
+                        set_msg(&ui, &grbl::alarm_text(n), true);
+                    }
                     Ev::Error(n) => {
                         if !a.job_running {
                             set_msg(&ui, &grbl::error_text(n), true);
@@ -1007,6 +1924,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     Ev::JobStarted(total) => {
                         a.job_running = true;
+                        a.job_starting = false;
+                        a.stop_requested = false;
+                        a.job_started_at = unix_now();
+                        a.job_id += 1;
                         a.job_start = Some(Instant::now());
                         a.job_end = None;
                         a.progress = (0, total);
@@ -1050,6 +1971,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_job_running(false);
                         let t = a.job_start.map(|s| fmt_duration(s.elapsed())).unwrap_or_default();
                         set_msg(&ui, &format!("Usinage terminé en {t}"), false);
+                        record_history(&mut a, "terminé", "", None);
                     }
                     Ev::JobAborted(why) => {
                         a.job_running = false;
@@ -1058,11 +1980,14 @@ fn main() -> Result<(), slint::PlatformError> {
                         a.resume_hint = Some(line);
                         if let Some(p) = a.job_path.clone() {
                             save_resume(&p, line);
+                            a.pending_resume = Some((p, line));
                         }
                         ui.set_job_suspended(false);
                         a.job_end = Some(Instant::now());
                         ui.set_job_running(false);
                         set_msg(&ui, &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1), true);
+                        let result = if a.stop_requested { "arrêté" } else { "interrompu" };
+                        record_history(&mut a, result, &why, Some(line + 1));
                     }
                 }
             }
@@ -1070,10 +1995,10 @@ fn main() -> Result<(), slint::PlatformError> {
             // Où en est la fraise sur le parcours (GRBL accepte les lignes en avance).
             if a.job_running {
                 let sent = sent_lines(&a);
-                if let Some(t) = a.wpos {
-                    if let Some(i) = a.tp.locate(t, a.exec_seg, sent) {
-                        a.exec_seg = i;
-                    }
+                if let Some(t) = a.wpos
+                    && let Some(i) = a.tp.locate(t, a.exec_seg, sent)
+                {
+                    a.exec_seg = i;
                 }
                 // Mémorise régulièrement où on en est, pour reprendre après une coupure.
                 let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(0);
@@ -1104,6 +2029,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_progress_elapsed(fmt_duration(elapsed).into());
                 let left = if a.job_running && done >= total && frac >= 0.99 {
                     "fin des mouvements…".to_string()
+                } else if !a.job_running && a.job_end.is_some() && !a.tp.is_empty() && a.exec_seg >= a.tp.segs.len() {
+                    "terminé".to_string()
                 } else if a.job_running && !a.est.is_empty() {
                     // Estimation corrigée par la vitesse réellement observée depuis le début.
                     let start_seg = a.tp.segs.iter().position(|s| s.line as usize >= a.job_map.0).unwrap_or(0);
@@ -1125,6 +2052,12 @@ fn main() -> Result<(), slint::PlatformError> {
             if ui.get_page() == 2 {
                 render_path(&ui, &mut a);
             }
+            if ui.get_page() == 5 {
+                let (text, kind) = probe_summary(a.probe.as_ref());
+                ui.set_probe_result(text.into());
+                ui.set_probe_result_kind(kind);
+            }
+            publish(&ui, &a);
 
             // Branchement à chaud : connexion automatique à l'unique port USB détecté.
             if !a.connected && a.auto_connect && a.last_scan.elapsed() > Duration::from_secs(3) {
@@ -1154,4 +2087,115 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jog_feed_is_capped_by_the_slowest_moving_axis() {
+        let rates = [3000.0, 2500.0, 1000.0];
+        assert_eq!(capped_feed(1, 0, 0, 3000.0, rates), 3000.0);
+        assert_eq!(capped_feed(0, 1, 0, 3000.0, rates), 2500.0);
+        assert_eq!(capped_feed(0, 0, -1, 3000.0, rates), 1000.0);
+        assert_eq!(capped_feed(1, 1, 1, 500.0, rates), 500.0);
+        assert_eq!(
+            capped_feed(0, 0, 1, 3000.0, [3000.0, 3000.0, 0.0]),
+            3000.0,
+            "rate unknown"
+        );
+    }
+
+    #[test]
+    fn probe_report_gives_the_contact_z() {
+        assert_eq!(probe_contact_z("[PRB:-12.000,-3.500,-42.135:1]"), Some(Some(-42.135)));
+        assert_eq!(probe_contact_z("[PRB:0.000,0.000,-10.000:0]"), Some(None));
+        assert_eq!(probe_contact_z("[GC:G0 G54]"), None);
+        assert_eq!(probe_contact_z("[PRB:abc:1]"), None);
+        let at = Instant::now();
+        assert_eq!(probe_summary(None).1, 0);
+        assert_eq!(probe_summary(Some(&(at, Ok(-42.135)))).1, 1);
+        let (text, kind) = probe_summary(Some(&(at, Err("aucun contact sur 10 mm de descente".into()))));
+        assert_eq!(kind, 2);
+        assert!(
+            text.contains("aucun contact") && text.contains("n'a pas changé"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn ages_are_relative_and_keypad_titles_show_the_range() {
+        assert_eq!(fmt_ago(30), "à l'instant");
+        assert_eq!(fmt_ago(5 * 60), "il y a 5 min");
+        assert_eq!(fmt_ago(3 * 3600 + 59), "il y a 3 h");
+        assert_eq!(fmt_ago(2 * 86_400), "il y a 2 j");
+        assert!(edit_title(2).ends_with("de 0.5 à 100"), "{}", edit_title(2));
+        assert_eq!(edit_title(20), "Commande G-code à envoyer");
+    }
+
+    #[test]
+    fn free_step_accepts_a_comma_and_rejects_out_of_range() {
+        assert_eq!(free_step("2.5"), Ok(2.5));
+        assert_eq!(free_step("0,05"), Ok(0.05));
+        assert_eq!(free_step("400"), Ok(400.0));
+        for bad in ["0", "-1", "0.0001", "401", "", "abc"] {
+            assert!(free_step(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn connection_keeps_the_web_server_error_visible() {
+        let msg = "Interface web indisponible : port 80 occupé";
+        let web = Some(msg);
+        assert_eq!(connected_msg(None, false, web, "COM3"), (msg.to_string(), true));
+        assert_eq!(
+            connected_msg(None, false, None, "COM3"),
+            ("Connecté à COM3".to_string(), false)
+        );
+        let pending = (PathBuf::from("/g/boite.nc"), 41);
+        let (text, error) = connected_msg(Some(&pending), false, web, "COM3");
+        assert!(
+            text.starts_with("Usinage de boite.nc interrompu à la ligne 42") && error,
+            "{text}"
+        );
+    }
+
+    /// Chaque bouton de l'écran doit tomber sur l'action qui porte son garde-fou : un texte de `main.slint`
+    /// non reconnu deviendrait `Mdi`, permis pendant un déplacement.
+    #[test]
+    fn screen_buttons_map_to_guarded_actions() {
+        let slint = include_str!("../ui/main.slint");
+        let quoted = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
+        let mut commands = Vec::new();
+        for (i, l) in slint.lines().enumerate() {
+            let Some(arg) = l
+                .split("root.command(")
+                .nth(1)
+                .and_then(|r| r.rsplit_once(')'))
+                .map(|(a, _)| a)
+            else {
+                continue;
+            };
+            if arg.contains("a.name") {
+                commands.extend(["X", "Y", "Z"].map(|a| arg.replace("\" + a.name + \"", a).replace('"', "")));
+            } else if arg.contains('"') {
+                commands.extend(quoted(arg));
+            } else {
+                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus.
+                let list = slint
+                    .lines()
+                    .take(i)
+                    .filter(|f| f.contains(&format!("for {arg} in [")))
+                    .last();
+                commands.extend(quoted(list.expect("valeurs de la boucle")));
+            }
+        }
+        assert!(commands.len() > 15, "{commands:?}");
+        for c in &commands {
+            if let Action::Mdi { .. } = screen_command(c) {
+                assert!(["$$", "$#", "$G", "$I"].contains(&c.as_str()), "{c:?} devient Mdi");
+            }
+        }
+    }
 }
