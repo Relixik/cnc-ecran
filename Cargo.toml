@@ -1,0 +1,24 @@
+[package]
+name = "cnc-ecran"
+version = "0.1.0"
+edition = "2024"
+description = "Interface tactile pour piloter une CNC GRBL (Genmitsu 4040-PRO MAX) depuis un BTT CB1"
+
+[dependencies]
+serialport = { version = "4.10", default-features = false }
+
+# Sur le CB1 : dessin direct via DRM/KMS + tactile via libinput, sans serveur X.
+[target.'cfg(target_os = "linux")'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-18", "backend-linuxkms-noseat", "renderer-software", "software-renderer-systemfonts", "software-renderer-path"] }
+
+# Sur le PC Windows : fenêtre classique pour développer avec le simulateur.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-18", "backend-winit", "renderer-software", "software-renderer-path"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

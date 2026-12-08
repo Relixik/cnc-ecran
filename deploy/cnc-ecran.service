@@ -1,0 +1,20 @@
+[Unit]
+Description=Ecran tactile CNC
+# L'appli prend l'écran HDMI : pas de console texte sur tty1 en même temps.
+Conflicts=getty@tty1.service
+After=systemd-user-sessions.service getty@tty1.service
+
+[Service]
+User=cnc
+Group=cnc
+SupplementaryGroups=video render input dialout tty
+# Basculer la console en mode graphique (évite le texte/curseur par-dessus l'interface)
+AmbientCapabilities=CAP_SYS_TTY_CONFIG
+WorkingDirectory=/home/cnc
+Environment=SLINT_DRM_DEVICE=/dev/dri/card0
+ExecStart=/home/cnc/cnc-ecran/cnc-ecran
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

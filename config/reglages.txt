@@ -1,0 +1,6 @@
+# Réglages de l'écran CNC (modifiés depuis l'écran)
+palpage_epaisseur_plaque = 15.35
+palpage_descente_max = 10
+palpage_vitesse = 20
+palpage_degagement = 4
+broche_vitesse = 10000

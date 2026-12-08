@@ -1,0 +1,246 @@
+# Manuel d'utilisation — écran CNC (Genmitsu 4040-PRO MAX)
+
+Ce manuel suit l'ordre réel des opérations : la mise en place (une seule fois), puis la
+routine pour chaque usinage. Les captures d'écran sont dans `manuel/captures/`.
+
+---
+
+## 1. L'interface en un coup d'œil
+
+**Barre du haut (toujours visible)**
+
+| Élément | Rôle |
+|---|---|
+| Pastille d'état | Vert *Prêt*, bleu *Usinage*, orange *Pause*, rouge *Alarme*, violet *Déplacement* |
+| **ORIGINE** | Prise d'origine de la machine (`$H`) : les 3 axes vont toucher leurs fins de course |
+| **DÉBLOQUER** | Remplace ORIGINE quand la machine est en alarme (`$X`) |
+| **PAUSE / REPRISE** | Met en pause ou relance le mouvement en douceur |
+| **STOP** | Arrêt complet de l'usinage, sans perdre la position |
+
+**Menu de gauche**
+
+| Page | Sert à |
+|---|---|
+| **Tableau** | Voir la position, déplacer la fraise, faire les zéros, broche |
+| **Palpage** | Trouver automatiquement le dessus de la pièce (zéro Z) avec la plaque |
+| **Fichiers** | Choisir le programme G-code à usiner |
+| **Usinage** | Vue 3D du parcours, lancement, progression, corrections de vitesse |
+| **Console** | Envoyer une commande à la main, lire les réponses de GRBL, macros |
+| **Machine** | Connexion USB, repère de travail (G54…), mode test, reset |
+
+**Le vocabulaire utile**
+
+- **Coordonnées machine** : position absolue de la machine, fixée par la prise d'origine.
+  Ne change jamais d'elle-même.
+- **Coordonnées pièce** (le gros chiffre sur le Tableau) : position par rapport au **zéro
+  que tu définis** sur ta pièce. C'est ce zéro que le programme G-code utilise.
+- **Faire le zéro** = dire à la machine « ici, c'est X0 / Y0 / Z0 de ma pièce ».
+
+---
+
+## 2. Mise en place (une seule fois)
+
+### 2.1 Alimentation et branchements
+
+1. **Alimente le CB1 avec une alimentation 5 V 3 A dédiée**, pas avec un chargeur
+   de téléphone multiport (c'était la cause des coupures).
+2. Branche l'écran en HDMI et son câble USB (pour le tactile).
+3. Branche la CNC en USB sur le CB1.
+4. Si tu as une caméra, branche-la **après** le démarrage du CB1, ou via un hub USB alimenté.
+5. Allume le CB1 : l'écran démarre tout seul et se connecte tout seul à la CNC
+   (message « Connecté à /dev/ttyUSB0 »).
+
+> Si l'écran dit « Plusieurs ports USB », va dans **Machine**, choisis le bon port, **CONNECTER**.
+
+### 2.2 Première vérification de la machine (à faire avec moi)
+
+Dans **Console**, appuie sur **$I** puis **$$** : cela affiche la version du firmware et
+tous les réglages. Envoie-moi le résultat la première fois, pour vérifier :
+
+- `$22=1` : la prise d'origine est activée (nécessaire pour le bouton ORIGINE) ;
+- `$130`, `$131`, `$132` : la course de la machine (environ 400 / 400 / 75 mm) ;
+- `$110`… `$112` : les vitesses maximales.
+
+**Ne modifie pas les réglages `$` sans savoir ce qu'ils font.**
+
+### 2.3 Tester la plaque de palpage
+
+1. Page **Palpage**, branche la pince sur la fraise et pose la plaque.
+2. Touche la plaque avec la pince : le voyant **Test du circuit** doit passer à *Contact*.
+3. Mesure l'**épaisseur de ta plaque au pied à coulisse** et saisis-la dans
+   *Épaisseur de la plaque* (appui sur le champ → pavé numérique → VALIDER).
+   La valeur est mémorisée.
+
+Si le voyant ne s'allume pas : ne lance **pas** de palpage, la fraise descendrait dans la plaque.
+
+### 2.4 La broche (molette)
+
+Sur la 4040-PRO MAX, la vitesse se règle à la **molette du moteur**.
+Si les boutons MARCHE / ARRÊT de l'écran n'agissent pas sur ta broche, allume-la et
+éteins-la à la main : **toujours avant de lancer l'usinage et après la fin**.
+
+---
+
+## 3. Préparer le fichier G-code (sur le PC)
+
+Dans ton logiciel de FAO (Fusion, Carbide Create, Easel, Vectric…) :
+
+1. Post-processeur **GRBL**, unités en **mm**.
+2. Note où se trouve **l'origine du programme** (souvent le **coin avant gauche, dessus
+   de la pièce**). C'est là que tu feras le zéro sur la machine.
+3. Exporte le fichier (`.nc`, `.gcode`, `.ngc` ou `.tap`).
+
+**Envoyer le fichier sur le CB1** :
+
+1. Ouvre `http://adresse-du-cb1:8000` (CNCjs) sur ton PC.
+2. Widget **Watch Directory** → glisse le fichier (pas « Upload G-code »).
+3. Sur l'écran : **Fichiers** → **ACTUALISER** → il apparaît.
+
+> CNCjs ne sert qu'à **déposer les fichiers**. Ne clique pas sur *Open* dans CNCjs :
+> il ne peut pas utiliser le port USB en même temps que l'écran.
+
+---
+
+## 4. Usiner : la routine, étape par étape
+
+### Étape 1 — Prise d'origine
+
+1. Vérifie que rien ne gêne la course de la machine.
+2. Appuie sur **ORIGINE** (barre du haut). La machine va en haut, puis au fond.
+3. La pastille repasse à **Prêt**.
+
+> À faire **à chaque allumage**. Sans prise d'origine, la machine ne sait pas où elle est.
+>
+> Sur ta 4040-PRO MAX, l'origine est **à l'avant gauche, en haut** (à confirmer avec `$$`).
+> Après la prise d'origine, les coordonnées machine sont donc : X et Y à 0, qui **augmentent**
+> vers la droite (X+) et vers le fond (Y+) ; Z à 0 en haut, qui devient **négatif** en descendant.
+> Pour aller sur ta pièce, tu utilises donc **X+, Y+ et Z−**.
+
+### Étape 2 — Fixer la pièce et la fraise
+
+Bride la pièce bien à plat, monte la fraise, serre la pince.
+
+### Étape 3 — Zéro X et Y (coin de la pièce)
+
+Page **Tableau** :
+
+1. Choisis le **Pas** (ex. 10 mm pour approcher, puis 1, 0.1 pour affiner) et la vitesse.
+2. Avec les flèches (**X−/X+**, **Y−/Y+**), amène la pointe de la fraise **au-dessus du
+   point d'origine** de ton programme (le coin de la pièce, en général).
+   - **Pas à pas** : chaque appui avance du pas choisi.
+   - **Continu (maintenir)** : la machine bouge tant que tu gardes le doigt appuyé.
+   - Utilise **Z+ / Z−** pour descendre près de la pièce et bien viser, puis remonte.
+3. Appuie sur **ZÉRO XY**. Les positions X et Y affichent 0.000.
+
+> Le petit bouton **0** à droite de chaque axe fait le zéro d'un seul axe.
+> Un appui sur le chiffre permet de **saisir une position** (ex. X = 3 si la fraise
+> touche le bord et que son rayon fait 3 mm).
+
+### Étape 4 — Zéro Z avec la plaque de palpage
+
+1. Place la fraise **au-dessus de la pièce**, à 5–10 mm environ du dessus.
+2. Pose la **plaque sur la pièce**, sous la fraise, et la **pince sur la fraise**.
+3. Page **Palpage** : vérifie que le voyant s'allume quand la pince touche la plaque.
+4. **LANCER LE PALPAGE Z**. La fraise descend lentement, touche, puis remonte de quelques mm.
+5. Message « Palpage réussi » : le **dessus de la pièce est maintenant Z0**.
+6. **Retire la plaque et la pince.**
+
+> Sans plaque : descends la fraise à la main au pas de 0.1 jusqu'à pincer une feuille de
+> papier entre fraise et pièce, puis bouton **0** de l'axe Z.
+
+### Étape 5 — Charger et vérifier le programme
+
+1. **Fichiers** → choisis le fichier → **CHARGER LE FICHIER**. L'écran passe sur **Usinage**.
+2. Regarde la **vue du parcours** :
+   - bleu = coupes, pointillés gris = déplacements rapides ;
+   - les axes X (rouge) / Y (vert) / Z (bleu) marquent **ton zéro** ;
+   - le **cadre gris** = la course de la machine : le dessin doit être **dedans** ;
+   - **Dessus / 3D / Face**, glisser du doigt pour pivoter, **+ / −** pour zoomer,
+     le bouton cible pour recadrer.
+3. Sous le nom du fichier : les dimensions (X, Y, Z mini et maxi). Vérifie qu'elles
+   correspondent à ta pièce et que la profondeur (Z mini) est la bonne.
+4. Avant de lancer, remonte la fraise de quelques mm au-dessus de la pièce (Z+).
+
+**Facultatif — mode test** : **Machine** → **MODE TEST ($C)**, puis **TESTER** dans
+Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour en sortir :
+**Machine** → **RESET DU CONTRÔLEUR**.
+
+### Étape 6 — Lancer
+
+1. Lunettes, aspiration, mains hors de la zone.
+2. Allume la **broche** (molette ou bouton MARCHE) et règle sa vitesse.
+3. **Usinage** → **DÉMARRER**.
+4. Suis la progression : la partie **rouge** est usinée, le point blanc et rouge est la fraise,
+   avec le temps écoulé et le temps restant estimé.
+
+**Pendant l'usinage** :
+
+| Besoin | Action |
+|---|---|
+| Ralentir / accélérer la coupe | **Corrections → Avance** : −10, −1, 100, +1, +10 (%) |
+| Ralentir les déplacements rapides | **Vitesse rapide** : 25 %, 50 %, 100 % |
+| Pause (vérifier, souffler les copeaux) | **PAUSE**, puis **REPRISE** |
+| Problème | **STOP** — la machine freine puis s'arrête, la position est conservée |
+
+> En cas de danger immédiat (choc, pièce qui bouge) : **bouton d'arrêt d'urgence de la
+> machine** ou **coupure de l'alimentation de la CNC**. L'écran n'est pas un arrêt d'urgence.
+
+### Étape 7 — Changement d'outil (si le programme en contient, M6)
+
+1. L'usinage se met en attente, la broche est coupée, un bandeau orange s'affiche.
+2. **Tableau** → **Z EN HAUT**, change la fraise.
+3. **Palpage** → refais le **zéro Z** avec la plaque (la nouvelle fraise n'a pas la même longueur).
+   **Ne refais pas le zéro X/Y.**
+4. Retire la plaque, puis **Usinage** → **REPRENDRE** (la broche est relancée si
+   l'écran la commande ; sinon, rallume-la à la main avant).
+
+### Étape 8 — Fin
+
+1. Le message « Usinage terminé » s'affiche.
+2. Éteins la broche si elle tourne encore.
+3. **Tableau** → **Z EN HAUT**, puis dégage la pièce.
+
+---
+
+## 5. Les boutons du Tableau, en détail
+
+| Bouton | Commande | Effet |
+|---|---|---|
+| ZÉRO XY | `G10 L20 P0 X0 Y0` | Position actuelle = X0 Y0 de la pièce |
+| ZÉRO XYZ | `G10 L20 P0 X0 Y0 Z0` | Idem pour les 3 axes |
+| ALLER À X0 Y0 | `G90 G0 X0 Y0` | Revient au-dessus du zéro pièce (**remonte Z avant !**) |
+| ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
+| Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine |
+| ORIGINE Z | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
+| MARCHE / ARRÊT | `M3` / `M5` | Broche (si la carte la commande) |
+
+---
+
+## 6. En cas de problème
+
+| Message / situation | Que faire |
+|---|---|
+| Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. **DÉBLOQUER**, puis **ORIGINE**. |
+| **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
+| « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
+| L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER** ; CNCjs ne doit pas avoir ouvert le port. |
+| Le dessin sort du cadre gris | Mauvais zéro, ou origine du programme différente de celle prévue en FAO. |
+| Le CB1 s'éteint tout seul | Alimentation : utiliser une alimentation 5 V 3 A dédiée. |
+
+**Console** : **$$** = réglages, **$#** = zéros mémorisés, **$G** = modes actifs,
+**$I** = version. **SAISIR G-CODE** permet de taper n'importe quelle commande.
+
+**Macros** (Console) : définies dans `~/.config/cnc-ecran/macros.txt` sur le CB1, une par ligne :
+`Nom | commande ; commande`. Exemple fourni : *Parking*, *Au-dessus du zéro*.
+
+---
+
+## 7. Aide-mémoire (à imprimer)
+
+1. Allumer → **ORIGINE**
+2. Brider la pièce, monter la fraise
+3. **Tableau** : amener au coin → **ZÉRO XY**
+4. **Palpage** : plaque + pince → **LANCER** → retirer plaque et pince
+5. **Fichiers** → **CHARGER** → vérifier la vue 3D (dans le cadre, bonne profondeur)
+6. Broche ON → **DÉMARRER**
+7. Fin → broche OFF → **Z EN HAUT**

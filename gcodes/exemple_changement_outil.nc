@@ -1,0 +1,23 @@
+(Exemple : ébauche avec la fraise 1, puis finition avec la fraise 2)
+G21 G90 G17
+G0 Z5
+G0 X10 Y10
+M3 S10000
+G1 Z-1 F150
+G1 X30 F600
+G1 Y30
+G1 X10
+G1 Y10
+G0 Z10
+M5
+T2 M6
+M3 S12000
+G0 X15 Y15
+G1 Z-0.5 F150
+G1 X25 F400
+G1 Y25
+G1 X15
+G1 Y15
+G0 Z10
+M5
+G0 X0 Y0

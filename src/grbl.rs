@@ -1,0 +1,257 @@
+//! Protocole GRBL 1.1 : analyse des lignes reçues du contrôleur.
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Pos {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+impl Pos {
+    pub fn sub(self, o: Pos) -> Pos {
+        Pos { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z }
+    }
+    pub fn add(self, o: Pos) -> Pos {
+        Pos { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z }
+    }
+}
+
+/// Rapport d'état `<Idle|MPos:...|FS:...>`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Status {
+    /// État brut, ex. "Idle", "Run", "Hold:0", "Alarm".
+    pub state: String,
+    pub mpos: Option<Pos>,
+    pub wpos: Option<Pos>,
+    pub wco: Option<Pos>,
+    pub feed: Option<f64>,
+    pub spindle: Option<f64>,
+    /// Surcharges (avance, rapide, broche) en %.
+    pub ov: Option<(u32, u32, u32)>,
+    pub pins: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    Ok,
+    Error(u32),
+    Alarm(u32),
+    Status(Status),
+    /// Message d'accueil "Grbl 1.1h ['$' for help]" (envoyé après chaque reset).
+    Welcome(String),
+    /// `[MSG:...]`
+    Msg(String),
+    /// Autres retours entre crochets : `[GC:...]`, `[G54:...]`, `[VER:...]`…
+    Feedback(String),
+    /// Réglage `$100=800.000`
+    Setting(u32, String),
+    Other(String),
+}
+
+fn parse_pos(s: &str) -> Option<Pos> {
+    let mut it = s.split(',').map(|v| v.trim().parse::<f64>());
+    let x = it.next()?.ok()?;
+    let y = it.next()?.ok()?;
+    let z = it.next()?.ok()?;
+    Some(Pos { x, y, z })
+}
+
+pub fn parse_status(s: &str) -> Option<Status> {
+    let inner = s.strip_prefix('<')?.strip_suffix('>')?;
+    let mut fields = inner.split('|');
+    let mut st = Status { state: fields.next()?.to_string(), ..Default::default() };
+    for f in fields {
+        let Some((k, v)) = f.split_once(':') else { continue };
+        match k {
+            "MPos" => st.mpos = parse_pos(v),
+            "WPos" => st.wpos = parse_pos(v),
+            "WCO" => st.wco = parse_pos(v),
+            "FS" => {
+                let mut it = v.split(',');
+                st.feed = it.next().and_then(|a| a.parse().ok());
+                st.spindle = it.next().and_then(|a| a.parse().ok());
+            }
+            "F" => st.feed = v.parse().ok(),
+            "Ov" => {
+                let n: Vec<u32> = v.split(',').filter_map(|a| a.parse().ok()).collect();
+                if n.len() == 3 {
+                    st.ov = Some((n[0], n[1], n[2]));
+                }
+            }
+            "Pn" => st.pins = Some(v.to_string()),
+            _ => {}
+        }
+    }
+    Some(st)
+}
+
+pub fn parse_line(raw: &str) -> Line {
+    let s = raw.trim();
+    if s == "ok" {
+        return Line::Ok;
+    }
+    if let Some(n) = s.strip_prefix("error:") {
+        return Line::Error(n.trim().parse().unwrap_or(0));
+    }
+    if let Some(n) = s.strip_prefix("ALARM:") {
+        return Line::Alarm(n.trim().parse().unwrap_or(0));
+    }
+    if s.starts_with('<') {
+        if let Some(st) = parse_status(s) {
+            return Line::Status(st);
+        }
+    }
+    if s.starts_with("Grbl ") || s.starts_with("GrblHAL ") {
+        return Line::Welcome(s.to_string());
+    }
+    if let Some(m) = s.strip_prefix("[MSG:").and_then(|m| m.strip_suffix(']')) {
+        return Line::Msg(m.to_string());
+    }
+    if s.starts_with('[') {
+        return Line::Feedback(s.to_string());
+    }
+    if let Some(rest) = s.strip_prefix('$') {
+        if let Some((k, v)) = rest.split_once('=') {
+            if let Ok(n) = k.parse() {
+                return Line::Setting(n, v.to_string());
+            }
+        }
+    }
+    Line::Other(s.to_string())
+}
+
+/// Retire commentaires et espaces d'une ligne de G-code. Renvoie None si la ligne est vide.
+pub fn clean_gcode_line(line: &str) -> Option<String> {
+    let mut out = String::with_capacity(line.len());
+    let mut in_paren = false;
+    for c in line.chars() {
+        match c {
+            '(' => in_paren = true,
+            ')' => in_paren = false,
+            ';' if !in_paren => break,
+            _ if in_paren => {}
+            c if c.is_whitespace() => {}
+            c => out.push(c.to_ascii_uppercase()),
+        }
+    }
+    if out.is_empty() || out == "%" { None } else { Some(out) }
+}
+
+/// État simplifié pour l'interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Disconnected = 0,
+    Idle = 1,
+    Run = 2,
+    Hold = 3,
+    Alarm = 4,
+    Moving = 5,
+    Other = 6,
+}
+
+pub fn state_kind(state: &str) -> Kind {
+    let base = state.split(':').next().unwrap_or("");
+    match base {
+        "Idle" => Kind::Idle,
+        "Run" => Kind::Run,
+        "Hold" | "Door" => Kind::Hold,
+        "Alarm" => Kind::Alarm,
+        "Jog" | "Home" => Kind::Moving,
+        _ => Kind::Other,
+    }
+}
+
+pub fn state_label(state: &str) -> String {
+    let base = state.split(':').next().unwrap_or("");
+    match base {
+        "Idle" => "Prêt",
+        "Run" => "Usinage",
+        "Hold" => "Pause",
+        "Jog" => "Déplacement",
+        "Home" => "Prise d'origine",
+        "Alarm" => "ALARME",
+        "Door" => "Porte ouverte",
+        "Check" => "Mode test",
+        "Sleep" => "Veille",
+        other => return other.to_string(),
+    }
+    .to_string()
+}
+
+pub fn alarm_text(n: u32) -> String {
+    let t = match n {
+        1 => "Fin de course déclenché : position perdue, refaire l'origine",
+        2 => "Déplacement hors des limites logicielles",
+        3 => "Reset pendant un mouvement : position perdue, refaire l'origine",
+        4 => "Sonde : déjà en contact avant le palpage",
+        5 => "Sonde : aucun contact pendant le palpage",
+        6 => "Origine : reset pendant la prise d'origine",
+        7 => "Origine : porte ouverte pendant la prise d'origine",
+        8 => "Origine : impossible de dégager le fin de course",
+        9 => "Origine : fin de course introuvable",
+        _ => "",
+    };
+    if t.is_empty() { format!("Alarme {n}") } else { format!("Alarme {n} : {t}") }
+}
+
+pub fn error_text(n: u32) -> String {
+    let t = match n {
+        1 => "lettre de commande attendue",
+        2 => "valeur numérique invalide",
+        3 => "commande $ non reconnue par ce firmware (ex. $HZ si l'origine axe par axe n'est pas compilée)",
+        4 => "valeur négative interdite",
+        5 => "prise d'origine non activée ($22)",
+        8 => "commande refusée : la machine n'est pas au repos",
+        9 => "verrouillé par une alarme : faire l'origine ou débloquer",
+        15 => "déplacement hors des limites de la machine",
+        16 => "commande de déplacement invalide",
+        20 => "commande G-code non supportée",
+        22 => "vitesse d'avance F non définie",
+        24 => "deux commandes du même groupe sur une ligne",
+        33 => "cible du mouvement invalide",
+        _ => "",
+    };
+    if t.is_empty() { format!("Erreur {n}") } else { format!("Erreur {n} : {t}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_mpos_wco() {
+        let l = parse_line("<Idle|MPos:1.000,-2.500,3.250|FS:0,0|WCO:0.000,1.000,2.000>");
+        let Line::Status(s) = l else { panic!() };
+        assert_eq!(s.state, "Idle");
+        assert_eq!(s.mpos, Some(Pos { x: 1.0, y: -2.5, z: 3.25 }));
+        assert_eq!(s.wco, Some(Pos { x: 0.0, y: 1.0, z: 2.0 }));
+        assert_eq!(s.feed, Some(0.0));
+    }
+
+    #[test]
+    fn status_hold_ov_pins() {
+        let Line::Status(s) = parse_line("<Hold:0|WPos:0.0,0.0,0.0|FS:500,12000|Ov:120,100,90|Pn:XZ>") else { panic!() };
+        assert_eq!(state_kind(&s.state), Kind::Hold);
+        assert_eq!(s.ov, Some((120, 100, 90)));
+        assert_eq!(s.spindle, Some(12000.0));
+        assert_eq!(s.pins.as_deref(), Some("XZ"));
+    }
+
+    #[test]
+    fn simple_lines() {
+        assert_eq!(parse_line("ok\r"), Line::Ok);
+        assert_eq!(parse_line("error:9"), Line::Error(9));
+        assert_eq!(parse_line("ALARM:1"), Line::Alarm(1));
+        assert!(matches!(parse_line("Grbl 1.1h ['$' for help]"), Line::Welcome(_)));
+        assert_eq!(parse_line("[MSG:Caution: Unlocked]"), Line::Msg("Caution: Unlocked".into()));
+        assert_eq!(parse_line("$110=2000.000"), Line::Setting(110, "2000.000".into()));
+    }
+
+    #[test]
+    fn gcode_cleaning() {
+        assert_eq!(clean_gcode_line("G1 X10 Y2 ; commentaire").as_deref(), Some("G1X10Y2"));
+        assert_eq!(clean_gcode_line("(entete) g0 z5 (fin)").as_deref(), Some("G0Z5"));
+        assert_eq!(clean_gcode_line("   ; rien"), None);
+        assert_eq!(clean_gcode_line("%"), None);
+    }
+}

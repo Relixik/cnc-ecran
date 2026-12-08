@@ -1,0 +1,1464 @@
+// Interface tactile 1024x600 pour CNC GRBL — thème sombre à panneaux.
+import { ListView } from "std-widgets.slint";
+import { Icons } from "icons.slint";
+import "fonts/Roboto-Regular.ttf";
+import "fonts/Roboto-Medium.ttf";
+import "fonts/Roboto-Bold.ttf";
+
+export struct AxisInfo {
+    name: string,
+    work: string,
+    machine: string,
+}
+
+export struct FileEntry {
+    name: string,
+    info: string,
+}
+
+// kind : 0 reçu, 1 envoyé, 2 erreur
+export struct ConsoleLine {
+    text: string,
+    kind: int,
+}
+
+struct JogDef {
+    icon: string,
+    label: string,
+    dx: int,
+    dy: int,
+    dz: int,
+    col: int,
+    row: int,
+}
+
+global Pal {
+    out property <color> bg: #121212;
+    out property <color> surface: #1e1e1e;
+    out property <color> header: #272727;
+    out property <color> field: #2a2a2a;
+    out property <color> btn: #363636;
+    out property <color> disabled: #242424;
+    out property <color> line: #2e2e2e;
+    out property <color> text: #e8e8e8;
+    out property <color> dim: #9e9e9e;
+    out property <color> faint: #616161;
+    out property <color> primary: #d41216;
+    out property <color> success: #43a047;
+    out property <color> warning: #fb8c00;
+    out property <color> info: #1e88e5;
+    out property <color> error: #e53935;
+    out property <color> purple: #8e24aa;
+    out property <color> ax-x: #ef5350;
+    out property <color> ax-y: #66bb6a;
+    out property <color> ax-z: #42a5f5;
+}
+
+component Icon inherits Path {
+    in property <length> s: 20px;
+    width: self.s;
+    height: self.s;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: Pal.text;
+}
+
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <color> bg: Pal.btn;
+    in property <color> fg: Pal.text;
+    in property <length> size: 14px;
+    in property <length> icon-size: 20px;
+    in property <bool> vertical: false;
+    in property <bool> enabled: true;
+    callback clicked();
+    callback down();
+    callback up();
+    border-radius: 4px;
+    background: !root.enabled ? Pal.disabled : ta.pressed ? root.bg.brighter(0.35) : root.bg;
+    property <color> c: root.enabled ? root.fg : Pal.faint;
+    if !root.vertical: HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        padding-left: 8px;
+        padding-right: 8px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon { commands: root.icon; fill: root.c; s: root.icon-size; }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.c;
+            font-size: root.size;
+            font-weight: 500;
+            letter-spacing: 0.6px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    if root.vertical: VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        if root.icon != "": HorizontalLayout {
+            alignment: center;
+            Icon { commands: root.icon; fill: root.c; s: root.icon-size; }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.c;
+            font-size: root.size;
+            font-weight: 500;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.down();
+            }
+            if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.up();
+            }
+        }
+    }
+}
+
+// Panneau à en-tête (icône + titre), contenu en dessous.
+component Panel inherits Rectangle {
+    in property <string> title;
+    in property <string> icon;
+    border-radius: 4px;
+    background: Pal.surface;
+    clip: true;
+    VerticalLayout {
+        Rectangle {
+            height: 40px;
+            background: Pal.header;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { commands: root.icon; fill: Pal.dim; s: 18px; }
+                }
+                Text {
+                    text: root.title;
+                    color: Pal.text;
+                    font-size: 15px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        @children
+    }
+}
+
+// Groupe de boutons exclusifs (un seul actif).
+component Segmented inherits Rectangle {
+    in property <[string]> values;
+    in-out property <int> current;
+    height: 40px;
+    border-radius: 4px;
+    background: Pal.btn;
+    clip: true;
+    HorizontalLayout {
+        for v[i] in root.values: Rectangle {
+            background: i == root.current ? Pal.primary : sta.pressed ? #4a4a4a : transparent;
+            Rectangle {
+                x: 0px;
+                width: 1px;
+                background: i == 0 || i == root.current || i == root.current + 1 ? transparent : #ffffff14;
+            }
+            Text {
+                text: v;
+                color: i == root.current ? white : Pal.text;
+                font-size: 15px;
+                font-weight: 500;
+            }
+            sta := TouchArea {
+                clicked => {
+                    root.current = i;
+                }
+            }
+        }
+    }
+}
+
+component NavItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 76px;
+    background: root.active ? #d4121622 : ta.pressed ? #ffffff10 : transparent;
+    Rectangle {
+        x: 0px;
+        width: 3px;
+        background: root.active ? Pal.primary : transparent;
+    }
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        HorizontalLayout {
+            alignment: center;
+            Icon { commands: root.icon; s: 26px; fill: root.active ? Pal.primary : Pal.dim; }
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            color: root.active ? Pal.text : Pal.dim;
+        }
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component Caption inherits Text {
+    color: Pal.dim;
+    font-size: 13px;
+    vertical-alignment: center;
+}
+
+// Valeur réglable : un appui ouvre le pavé numérique.
+component Field inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> unit;
+    callback clicked();
+    height: 56px;
+    border-radius: 4px;
+    background: ta.pressed ? #333333 : Pal.field;
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: #ffffff1f;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.label; color: Pal.dim; font-size: 12px; }
+            Text { text: root.value + " " + root.unit; color: Pal.text; font-size: 20px; font-weight: 500; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon { commands: Icons.edit; fill: Pal.dim; s: 18px; }
+        }
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component Stat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 2px;
+    Text { text: root.label; color: Pal.dim; font-size: 12px; }
+    Text { text: root.value; color: Pal.text; font-size: 18px; font-weight: 500; }
+}
+
+// Bouton à maintenir appuyé (évite les appuis accidentels).
+component HoldBtn inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    callback activated();
+    border-radius: 4px;
+    background: Pal.btn;
+    clip: true;
+    fill := Rectangle {
+        x: 0px;
+        width: 0px;
+        background: Pal.warning;
+    }
+    states [
+        held when ta.pressed: {
+            fill.width: root.width;
+            in {
+                animate fill.width { duration: 1200ms; }
+            }
+            out {
+                animate fill.width { duration: 120ms; }
+            }
+        }
+    ]
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Icon { commands: root.icon; s: 18px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Text { text: root.text; color: Pal.text; font-size: 12px; font-weight: 500; }
+            Text { text: "maintenir appuyé"; color: Pal.text.with-alpha(0.7); font-size: 10px; }
+        }
+    }
+    ta := TouchArea { }
+    Timer {
+        interval: 1200ms;
+        running: ta.pressed;
+        triggered => {
+            root.activated();
+        }
+    }
+}
+
+component Legend inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> c;
+    spacing: 5px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 14px; height: 3px; background: root.c; }
+    }
+    Text { text: root.text; color: Pal.dim; font-size: 12px; vertical-alignment: center; }
+}
+
+export component AppWindow inherits Window {
+    title: "CNC";
+    width: 1024px;
+    height: 600px;
+    background: Pal.bg;
+    default-font-family: "Roboto";
+    default-font-size: 15px;
+
+    // --- État machine (rempli par Rust) ---
+    // 0 déconnecté, 1 prêt, 2 usinage, 3 pause, 4 alarme, 5 déplacement, 6 autre
+    in property <int> state-kind: 0;
+    in property <string> state-text: "Déconnecté";
+    in property <bool> connected: false;
+    in property <string> port-name;
+    in property <[AxisInfo]> axes: [
+        { name: "X", work: "-", machine: "-" },
+        { name: "Y", work: "-", machine: "-" },
+        { name: "Z", work: "-", machine: "-" },
+    ];
+    in property <string> wcs: "G54";
+    in property <string> feed-text: "0";
+    in property <string> spindle-text: "0";
+    in property <bool> spindle-running: false;
+    in property <string> ov-feed: "100%";
+    in property <string> ov-rapid: "100%";
+    in property <string> ov-spindle: "100%";
+    in property <string> message;
+    in property <bool> message-error;
+    in property <bool> check-mode: false;
+
+    // --- Jog ---
+    in property <[string]> steps: ["0.01", "0.1", "1", "10", "50"];
+    in-out property <int> step-index: 2;
+    in property <[string]> feeds: ["100", "500", "1000", "2000", "3000"];
+    in-out property <int> feed-index: 2;
+    in-out property <bool> continuous: false;
+
+    // --- Palpage ---
+    in property <string> probe-plate: "10";
+    in property <string> probe-depth: "10";
+    in property <string> probe-feed: "20";
+    in property <string> probe-retract: "4";
+    in property <bool> probe-contact: false;
+
+    // --- Fichiers / usinage ---
+    in property <[FileEntry]> files;
+    in property <string> files-dir;
+    in-out property <int> selected-file: -1;
+    in property <string> loaded-name;
+    in property <string> loaded-info;
+    in property <bool> job-loaded: false;
+    in property <bool> job-running: false;
+    in property <bool> job-suspended: false;
+    in property <string> tool-change-text;
+    in property <float> progress: 0;
+    in property <string> progress-lines: "-";
+    in property <string> progress-elapsed: "-";
+    in property <string> progress-left: "-";
+    // Vue du parcours (rendue par toolpath.rs)
+    in property <image> path-image;
+    in property <string> path-caption;
+    in property <string> job-warning;
+    // Verrouillage de l'écran pendant l'usinage
+    in-out property <bool> locked: false;
+    callback locked-touch();
+    in-out property <int> path-view: 1;
+    in-out property <int> path-pan-mode: 0;
+
+    // --- Console / connexion ---
+    in property <[ConsoleLine]> console;
+    in property <[string]> ports;
+    in-out property <int> selected-port: 0;
+    in property <[string]> macros;
+
+    // --- Pavé de saisie ---
+    in property <bool> keypad-open: false;
+    in property <bool> keypad-alpha: false;
+    in property <string> keypad-title;
+    in property <string> keypad-value;
+
+    in-out property <int> page: 0;
+
+    callback jog(int, int, int);
+    callback jog-start(int, int, int);
+    callback jog-stop();
+    callback command(string);
+    callback realtime(int);
+    callback probe-z();
+    callback edit(int);           // ouvre le pavé pour un champ (voir main.rs)
+    callback keypad-key(string);
+    callback keypad-ok();
+    callback keypad-cancel();
+    callback spindle-on(bool);
+    callback run-macro(int);
+    callback refresh-files();
+    callback load-file(int);
+    callback start-job();
+    callback resume-job();
+    callback pause();
+    callback resume();
+    callback stop();
+    callback connect(int);
+    callback disconnect();
+    callback refresh-ports();
+    callback clear-console();
+    callback path-size(length, length);
+    callback path-preset(int);
+    callback path-zoom(float);
+    callback path-drag(float, float);
+
+    property <bool> idle: root.state-kind == 1;
+    // Commandes manuelles : hors usinage, ou pendant un changement d'outil.
+    property <bool> manual: root.connected && (!root.job-running || root.job-suspended);
+    property <bool> can-move: root.manual && (root.state-kind == 1 || root.state-kind == 5);
+    property <bool> can-cmd: root.manual && root.idle;
+    property <color> state-color: root.state-kind == 1 ? Pal.success
+        : root.state-kind == 2 ? Pal.info
+        : root.state-kind == 3 ? Pal.warning
+        : root.state-kind == 4 ? Pal.error
+        : root.state-kind == 5 ? Pal.purple
+        : Pal.faint;
+
+    HorizontalLayout {
+        // ===== Barre de navigation =====
+        Rectangle {
+            width: 88px;
+            background: Pal.surface;
+            VerticalLayout {
+                Rectangle {
+                    height: 56px;
+                    background: Pal.primary;
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 6px;
+                            Icon { commands: Icons.spindle; s: 22px; fill: white; }
+                            Text { text: "CNC"; color: white; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                        }
+                    }
+                }
+                NavItem { icon: Icons.dashboard; text: "Tableau"; active: root.page == 0; clicked => { root.page = 0; } }
+                NavItem { icon: Icons.probe; text: "Palpage"; active: root.page == 5; clicked => { root.page = 5; } }
+                NavItem { icon: Icons.files; text: "Fichiers"; active: root.page == 1; clicked => { root.page = 1; root.refresh-files(); } }
+                NavItem { icon: Icons.job; text: "Usinage"; active: root.page == 2; clicked => { root.page = 2; } }
+                NavItem { icon: Icons.console; text: "Console"; active: root.page == 3; clicked => { root.page = 3; } }
+                NavItem { icon: Icons.machine; text: "Machine"; active: root.page == 4; clicked => { root.page = 4; root.refresh-ports(); } }
+                Rectangle { }
+            }
+            Rectangle {
+                x: parent.width - 1px;
+                width: 1px;
+                background: Pal.line;
+            }
+        }
+
+        VerticalLayout {
+            // ===== Barre du haut =====
+            Rectangle {
+                height: 56px;
+                background: Pal.surface;
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Pal.line;
+                }
+                HorizontalLayout {
+                    padding-left: 14px;
+                    padding-right: 8px;
+                    padding-top: 7px;
+                    padding-bottom: 7px;
+                    spacing: 10px;
+                    VerticalLayout {
+                        alignment: center;
+                        Text { text: "Genmitsu 4040-PRO MAX"; color: Pal.text; font-size: 16px; font-weight: 500; }
+                        Text {
+                            text: root.connected ? root.port-name + "  ·  repère " + root.wcs : "aucune machine connectée";
+                            color: Pal.dim;
+                            font-size: 12px;
+                        }
+                    }
+                    // Pastille d'état
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Rectangle {
+                            height: 30px;
+                            border-radius: 15px;
+                            background: root.state-color.with-alpha(0.18);
+                            border-width: 1px;
+                            border-color: root.state-color.with-alpha(0.5);
+                            HorizontalLayout {
+                                padding-left: 12px;
+                                padding-right: 14px;
+                                spacing: 8px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Rectangle { width: 9px; height: 9px; border-radius: 4.5px; background: root.state-color; }
+                                }
+                                Text { text: root.state-text; color: Pal.text; font-size: 14px; font-weight: 500; vertical-alignment: center; }
+                            }
+                        }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.message;
+                        color: root.message-error ? #ff8a80 : Pal.dim;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        wrap: word-wrap;
+                        overflow: elide;
+                    }
+                    if root.locked: HoldBtn {
+                        width: 118px;
+                        text: "DÉVERROUILLER";
+                        icon: Icons.unlock;
+                        activated => {
+                            root.locked = false;
+                        }
+                    }
+                    if !root.locked && root.job-running: Btn {
+                        width: 118px;
+                        text: "VERROUILLER";
+                        icon: Icons.lock;
+                        size: 12px;
+                        clicked => {
+                            root.locked = true;
+                        }
+                    }
+                    if !root.locked && !root.job-running: Btn {
+                        width: 118px;
+                        text: root.state-kind == 4 ? "DÉBLOQUER" : "ORIGINE";
+                        icon: root.state-kind == 4 ? Icons.unlock : Icons.home;
+                        enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
+                        bg: root.state-kind == 4 ? Pal.warning : Pal.btn;
+                        clicked => {
+                            root.command(root.state-kind == 4 ? "$X" : "$H");
+                        }
+                    }
+                    Btn {
+                        width: 112px;
+                        text: root.state-kind == 3 ? "REPRISE" : "PAUSE";
+                        icon: root.state-kind == 3 ? Icons.play : Icons.pause;
+                        // Verrouillé : la pause reste possible, la reprise demande de déverrouiller.
+                        enabled: root.connected && (root.state-kind == 2 || root.state-kind == 3 || root.state-kind == 5) && !(root.locked && root.state-kind == 3);
+                        bg: root.state-kind == 3 ? Pal.success : Pal.warning;
+                        clicked => {
+                            if (root.state-kind == 3) {
+                                root.resume();
+                            } else {
+                                root.pause();
+                            }
+                        }
+                    }
+                    Btn {
+                        width: 104px;
+                        text: "STOP";
+                        icon: Icons.stop;
+                        size: 16px;
+                        icon-size: 22px;
+                        enabled: root.connected;
+                        bg: Pal.error;
+                        clicked => {
+                            root.stop();
+                        }
+                    }
+                }
+            }
+
+            // ===== Contenu =====
+            Rectangle {
+                // ---- Tableau de bord ----
+                if root.page == 0: HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        width: 330px;
+                        spacing: 8px;
+                        Panel {
+                            title: "Position (pièce)";
+                            icon: Icons.position;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 6px;
+                                for a[i] in root.axes: Rectangle {
+                                    height: 74px;
+                                    border-radius: 4px;
+                                    background: dro-ta.pressed ? #2f2f2f : Pal.field;
+                                    property <color> ac: i == 0 ? Pal.ax-x : i == 1 ? Pal.ax-y : Pal.ax-z;
+                                    Rectangle {
+                                        x: 0px;
+                                        width: 4px;
+                                        border-radius: 2px;
+                                        background: parent.ac;
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 8px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: a.name;
+                                            width: 28px;
+                                            color: i == 0 ? Pal.ax-x : i == 1 ? Pal.ax-y : Pal.ax-z;
+                                            font-size: 30px;
+                                            font-weight: 700;
+                                            vertical-alignment: center;
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Text {
+                                                text: a.work;
+                                                color: Pal.text;
+                                                font-size: 32px;
+                                                font-weight: 500;
+                                                horizontal-alignment: right;
+                                            }
+                                            Text {
+                                                text: "machine " + a.machine;
+                                                color: Pal.dim;
+                                                font-size: 12px;
+                                                horizontal-alignment: right;
+                                            }
+                                        }
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Btn {
+                                                width: 56px;
+                                                height: 52px;
+                                                text: "0";
+                                                size: 20px;
+                                                enabled: root.can-cmd;
+                                                clicked => {
+                                                    root.command("G10 L20 P0 " + a.name + "0");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Appui sur la valeur : saisir la position pièce de cet axe
+                                    dro-ta := TouchArea {
+                                        width: parent.width - 72px;
+                                        x: 0px;
+                                        enabled: root.can-cmd;
+                                        clicked => { root.edit(10 + i); }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    height: 46px;
+                                    spacing: 6px;
+                                    Btn { text: "ZÉRO XY"; enabled: root.can-cmd; clicked => { root.command("G10 L20 P0 X0 Y0"); } }
+                                    Btn { text: "ZÉRO XYZ"; enabled: root.can-cmd; clicked => { root.command("G10 L20 P0 X0 Y0 Z0"); } }
+                                }
+                            }
+                        }
+                        Panel {
+                            title: "Broche";
+                            icon: Icons.spindle;
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 8px;
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    Stat { label: "État"; value: root.spindle-running ? "En marche" : "Arrêtée"; }
+                                    Stat { label: "Avance"; value: root.feed-text + " mm/min"; }
+                                }
+                                HorizontalLayout {
+                                    height: 44px;
+                                    spacing: 6px;
+                                    Btn { text: "MARCHE"; icon: Icons.play; bg: Pal.success; enabled: root.can-cmd; clicked => { root.spindle-on(true); } }
+                                    Btn { text: "ARRÊT"; icon: Icons.cancel; enabled: root.manual; clicked => { root.command("M5"); } }
+                                }
+                                Caption { text: "Vitesse réglée par la molette du moteur."; }
+                            }
+                        }
+                    }
+                    Panel {
+                        title: "Déplacement";
+                        icon: Icons.jog;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Caption { text: "Pas (mm)"; width: 64px; }
+                                Segmented { values: root.steps; current <=> root.step-index; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Caption { text: "mm/min"; width: 64px; }
+                                Segmented { values: root.feeds; current <=> root.feed-index; }
+                            }
+                            HorizontalLayout {
+                                spacing: 10px;
+                                Caption { text: "Mode"; width: 64px; }
+                                Segmented {
+                                    values: ["Pas à pas", "Continu (maintenir)"];
+                                    current: root.continuous ? 1 : 0;
+                                    changed current => { root.continuous = self.current == 1; }
+                                }
+                            }
+                            // Pavé XY en croix, colonne Z, raccourcis
+                            pad := Rectangle {
+                                property <length> k: min((self.width - 200px - 3 * 8px) / 4.3, (self.height - 2 * 8px) / 3);
+                                property <[JogDef]> keys: [
+                                    { icon: Icons.upleft, label: "", dx: -1, dy: 1, dz: 0, col: 0, row: 0 },
+                                    { icon: Icons.up, label: "Y+", dx: 0, dy: 1, dz: 0, col: 1, row: 0 },
+                                    { icon: Icons.upright, label: "", dx: 1, dy: 1, dz: 0, col: 2, row: 0 },
+                                    { icon: Icons.left, label: "X-", dx: -1, dy: 0, dz: 0, col: 0, row: 1 },
+                                    { icon: Icons.right, label: "X+", dx: 1, dy: 0, dz: 0, col: 2, row: 1 },
+                                    { icon: Icons.downleft, label: "", dx: -1, dy: -1, dz: 0, col: 0, row: 2 },
+                                    { icon: Icons.down, label: "Y-", dx: 0, dy: -1, dz: 0, col: 1, row: 2 },
+                                    { icon: Icons.downright, label: "", dx: 1, dy: -1, dz: 0, col: 2, row: 2 },
+                                    { icon: Icons.up, label: "Z+", dx: 0, dy: 0, dz: 1, col: 3, row: 0 },
+                                    { icon: Icons.down, label: "Z-", dx: 0, dy: 0, dz: -1, col: 3, row: 2 },
+                                ];
+                                for key in pad.keys: Btn {
+                                    x: key.col * (pad.k + 8px) + (key.col == 3 ? 0.3 * pad.k : 0px);
+                                    y: key.row * (pad.k + 8px);
+                                    width: pad.k;
+                                    height: pad.k;
+                                    icon: key.icon;
+                                    text: key.label;
+                                    vertical: true;
+                                    icon-size: key.label == "" ? 26px : 24px;
+                                    size: 14px;
+                                    fg: key.dz != 0 ? Pal.ax-z : key.dx != 0 && key.dy == 0 ? Pal.ax-x : key.dy != 0 && key.dx == 0 ? Pal.ax-y : Pal.text;
+                                    enabled: root.can-move;
+                                    // Sur l'appui (et pas le clic) : des tapes rapides
+                                    // seraient sinon fusionnées en double-clic et perdues.
+                                    down => {
+                                        if (root.continuous) {
+                                            root.jog-start(key.dx, key.dy, key.dz);
+                                        } else {
+                                            root.jog(key.dx, key.dy, key.dz);
+                                        }
+                                    }
+                                    up => {
+                                        if (root.continuous) {
+                                            root.jog-stop();
+                                        }
+                                    }
+                                }
+                                // Centre : annule un jog en cours
+                                Btn {
+                                    x: pad.k + 8px;
+                                    y: pad.k + 8px;
+                                    width: pad.k;
+                                    height: pad.k;
+                                    icon: Icons.cancel;
+                                    icon-size: 28px;
+                                    bg: #2c2c2c;
+                                    enabled: root.connected;
+                                    clicked => { root.realtime(133); }
+                                }
+                                Text {
+                                    x: 3.3 * pad.k + 24px;
+                                    y: pad.k + 8px;
+                                    width: pad.k;
+                                    height: pad.k;
+                                    text: "Z";
+                                    color: Pal.ax-z;
+                                    font-size: 26px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                VerticalLayout {
+                                    x: pad.width - 190px;
+                                    width: 190px;
+                                    height: 3 * pad.k + 16px;
+                                    spacing: 6px;
+                                    Btn { text: "ALLER À X0 Y0"; icon: Icons.target; size: 13px; enabled: root.can-cmd; clicked => { root.command("G90 G0 X0 Y0"); } }
+                                    Btn { text: "ALLER À Z0"; icon: Icons.zdown; size: 13px; enabled: root.can-cmd; clicked => { root.command("G90 G0 Z0"); } }
+                                    Btn { text: "Z EN HAUT"; icon: Icons.zup; size: 13px; enabled: root.can-cmd; clicked => { root.command("G53 G0 Z0"); } }
+                                    Btn {
+                                        text: "ORIGINE Z";
+                                        icon: Icons.home;
+                                        size: 13px;
+                                        enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
+                                        clicked => { root.command("$HZ"); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- Palpage Z ----
+                if root.page == 5: HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    Panel {
+                        title: "Palpage Z — plaque de contact";
+                        icon: Icons.probe;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            Field { label: "Épaisseur de la plaque (mesurée au pied à coulisse)"; value: root.probe-plate; unit: "mm"; clicked => { root.edit(1); } }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { label: "Descente maximale"; value: root.probe-depth; unit: "mm"; clicked => { root.edit(2); } }
+                                Field { label: "Vitesse de palpage"; value: root.probe-feed; unit: "mm/min"; clicked => { root.edit(3); } }
+                            }
+                            Field { label: "Dégagement après contact"; value: root.probe-retract; unit: "mm"; clicked => { root.edit(4); } }
+                            Rectangle { }
+                            Btn {
+                                height: 64px;
+                                text: "LANCER LE PALPAGE Z";
+                                icon: Icons.zdown;
+                                size: 17px;
+                                icon-size: 24px;
+                                bg: Pal.primary;
+                                enabled: root.can-cmd && !root.probe-contact;
+                                clicked => { root.probe-z(); }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 300px;
+                        spacing: 8px;
+                        Panel {
+                            title: "Test du circuit";
+                            icon: Icons.contact;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                Rectangle {
+                                    height: 96px;
+                                    border-radius: 4px;
+                                    background: root.probe-contact ? Pal.success.with-alpha(0.25) : Pal.field;
+                                    border-width: 1px;
+                                    border-color: root.probe-contact ? Pal.success : Pal.line;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            Icon { commands: Icons.contact; s: 30px; fill: root.probe-contact ? Pal.success : Pal.faint; }
+                                        }
+                                        Text {
+                                            text: root.probe-contact ? "CONTACT" : "Pas de contact";
+                                            color: root.probe-contact ? Pal.text : Pal.dim;
+                                            font-size: 18px;
+                                            font-weight: 500;
+                                            horizontal-alignment: center;
+                                        }
+                                    }
+                                }
+                                Caption {
+                                    text: "Touchez la plaque avec la pince : le voyant doit s'allumer. Sinon, vérifiez le branchement avant de palper.";
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                        Panel {
+                            title: "Déroulement";
+                            icon: Icons.info;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 6px;
+                                Caption { text: "1. Plaque posée sur la pièce, sous la fraise"; wrap: word-wrap; }
+                                Caption { text: "2. Pince sur la fraise"; wrap: word-wrap; }
+                                Caption { text: "3. Descente lente jusqu'au contact"; wrap: word-wrap; }
+                                Caption { text: "4. Dessus de la pièce = Z0, puis remontée"; wrap: word-wrap; }
+                                Caption { text: "5. Retirez la plaque et la pince"; wrap: word-wrap; }
+                                Rectangle { }
+                            }
+                        }
+                    }
+                }
+
+                // ---- Fichiers ----
+                if root.page == 1: VerticalLayout {
+                    padding: 8px;
+                    Panel {
+                        title: "Fichiers G-code";
+                        icon: Icons.files;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                height: 40px;
+                                spacing: 8px;
+                                Caption { text: root.files-dir; }
+                                Btn { width: 140px; text: "ACTUALISER"; icon: Icons.refresh; clicked => { root.refresh-files(); } }
+                            }
+                            ListView {
+                                for f[i] in root.files: Rectangle {
+                                    height: 54px;
+                                    background: i == root.selected-file ? #d4121633 : (fta.pressed ? #2a2a2a : transparent);
+                                    Rectangle {
+                                        y: parent.height - 1px;
+                                        height: 1px;
+                                        background: Pal.line;
+                                    }
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 16px;
+                                        spacing: 12px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Icon { commands: Icons.file; s: 22px; fill: i == root.selected-file ? Pal.primary : Pal.dim; }
+                                        }
+                                        Text { text: f.name; color: Pal.text; font-size: 17px; vertical-alignment: center; overflow: elide; }
+                                        Text { text: f.info; color: Pal.dim; font-size: 13px; vertical-alignment: center; horizontal-alignment: right; width: 100px; }
+                                    }
+                                    fta := TouchArea { clicked => { root.selected-file = i; } }
+                                }
+                            }
+                            if root.files.length == 0: Caption {
+                                text: "Aucun fichier G-code (.nc, .gcode, .ngc, .tap) dans ce dossier.";
+                                horizontal-alignment: center;
+                            }
+                            Btn {
+                                height: 54px;
+                                text: "CHARGER LE FICHIER";
+                                icon: Icons.job;
+                                size: 15px;
+                                bg: Pal.primary;
+                                enabled: root.selected-file >= 0 && !root.job-running;
+                                clicked => {
+                                    root.load-file(root.selected-file);
+                                    root.page = 2;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- Usinage ----
+                if root.page == 2: HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    Panel {
+                        title: "Parcours de la fraise";
+                        icon: Icons.jog;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                height: 40px;
+                                Segmented {
+                                    width: 200px;
+                                    values: ["Dessus", "3D", "Face"];
+                                    current: root.path-view;
+                                    changed current => { root.path-preset(self.current); }
+                                }
+                                Segmented {
+                                    width: 176px;
+                                    values: ["Pivoter", "Déplacer"];
+                                    current <=> root.path-pan-mode;
+                                }
+                                Rectangle { }
+                                Btn { width: 44px; text: "-"; size: 22px; clicked => { root.path-zoom(0.8); } }
+                                Btn { width: 44px; text: "+"; size: 22px; clicked => { root.path-zoom(1.25); } }
+                                Btn { width: 44px; icon: Icons.target; clicked => { root.path-preset(root.path-view); } }
+                            }
+                            Rectangle {
+                                border-radius: 4px;
+                                background: #161616;
+                                clip: true;
+                                init => { root.path-size(self.width, self.height); }
+                                changed width => { root.path-size(self.width, self.height); }
+                                changed height => { root.path-size(self.width, self.height); }
+                                Image {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    source: root.path-image;
+                                    image-fit: fill;
+                                }
+                                if !root.job-loaded: Text {
+                                    text: "Chargez un fichier (onglet Fichiers) pour voir son parcours";
+                                    color: Pal.faint;
+                                    font-size: 14px;
+                                }
+                                property <length> lx;
+                                property <length> ly;
+                                TouchArea {
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down) {
+                                            parent.lx = self.mouse-x;
+                                            parent.ly = self.mouse-y;
+                                        }
+                                    }
+                                    moved => {
+                                        root.path-drag((self.mouse-x - parent.lx) / 1px, (self.mouse-y - parent.ly) / 1px);
+                                        parent.lx = self.mouse-x;
+                                        parent.ly = self.mouse-y;
+                                    }
+                                }
+                                // Légende
+                                HorizontalLayout {
+                                    y: parent.height - 26px;
+                                    height: 22px;
+                                    padding-left: 10px;
+                                    spacing: 12px;
+                                    alignment: start;
+                                    Legend { text: "coupe"; c: #6fb6ff; }
+                                    Legend { text: "rapide"; c: #8a8a8a; }
+                                    Legend { text: "usiné"; c: #ff5252; }
+                                    Legend { text: "fraise"; c: #ffffff; }
+                                    Text { text: root.path-caption; color: Pal.faint; font-size: 12px; }
+                                }
+                                if root.job-warning != "" && !root.job-suspended: Rectangle {
+                                    x: 8px;
+                                    y: 8px;
+                                    width: parent.width - 16px;
+                                    height: wl.preferred-height;
+                                    border-radius: 4px;
+                                    background: #2a1d0cf0;
+                                    border-width: 1px;
+                                    border-color: Pal.warning;
+                                    wl := HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: start;
+                                            Icon { commands: Icons.info; s: 24px; fill: Pal.warning; }
+                                        }
+                                        VerticalLayout {
+                                            spacing: 4px;
+                                            Text { text: "Le programme sort de la machine depuis ton zéro actuel"; color: Pal.warning; font-size: 14px; font-weight: 500; wrap: word-wrap; }
+                                            Text { text: root.job-warning; color: Pal.text; font-size: 13px; wrap: word-wrap; }
+                                        }
+                                    }
+                                }
+                                if root.job-suspended: Rectangle {
+                                    x: 8px;
+                                    y: 8px;
+                                    width: parent.width - 16px;
+                                    height: 104px;
+                                    border-radius: 4px;
+                                    background: #2a1d0cf0;
+                                    border-width: 1px;
+                                    border-color: Pal.warning;
+                                    HorizontalLayout {
+                                        padding: 10px;
+                                        spacing: 10px;
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Icon { commands: Icons.tool; s: 28px; fill: Pal.warning; }
+                                        }
+                                        Text {
+                                            text: root.tool-change-text;
+                                            color: Pal.text;
+                                            font-size: 13px;
+                                            wrap: word-wrap;
+                                            vertical-alignment: center;
+                                        }
+                                        Btn {
+                                            width: 150px;
+                                            text: "REPRENDRE";
+                                            icon: Icons.play;
+                                            bg: Pal.success;
+                                            enabled: root.idle;
+                                            clicked => { root.resume-job(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 296px;
+                        spacing: 8px;
+                        Panel {
+                            title: "Usinage";
+                            icon: Icons.job;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Text {
+                                    text: root.job-loaded ? root.loaded-name : "Aucun fichier chargé";
+                                    color: Pal.text;
+                                    font-size: 17px;
+                                    font-weight: 500;
+                                    overflow: elide;
+                                }
+                                Caption { text: root.loaded-info; wrap: word-wrap; font-size: 12px; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Text {
+                                        text: round(root.progress * 100) + " %";
+                                        color: Pal.text;
+                                        font-size: 28px;
+                                        font-weight: 500;
+                                        width: 84px;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 4px;
+                                        Rectangle {
+                                            height: 8px;
+                                            border-radius: 4px;
+                                            background: Pal.btn;
+                                            Rectangle {
+                                                x: 0px;
+                                                width: parent.width * clamp(root.progress, 0, 1);
+                                                border-radius: 4px;
+                                                background: Pal.primary;
+                                            }
+                                        }
+                                        Caption { text: "lignes " + root.progress-lines; font-size: 12px; }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    Stat { label: "Écoulé"; value: root.progress-elapsed; }
+                                    Stat { label: "Restant estimé"; value: root.progress-left; }
+                                }
+                                Rectangle { }
+                                Btn {
+                                    height: 50px;
+                                    text: root.check-mode ? "TESTER (SANS MOUVEMENT)" : "DÉMARRER";
+                                    icon: root.check-mode ? Icons.test : Icons.play;
+                                    size: 16px;
+                                    icon-size: 24px;
+                                    bg: root.check-mode ? Pal.purple : Pal.success;
+                                    enabled: root.job-loaded && root.connected && (root.idle || root.check-mode) && !root.job-running;
+                                    clicked => { root.start-job(); }
+                                }
+                                Btn {
+                                    height: 36px;
+                                    text: "REPRENDRE À UNE LIGNE…";
+                                    size: 12px;
+                                    enabled: root.job-loaded && root.connected && root.idle && !root.job-running && !root.check-mode;
+                                    clicked => { root.edit(30); }
+                                }
+                            }
+                        }
+                        Panel {
+                            title: "Corrections";
+                            icon: Icons.ruler;
+                            vertical-stretch: 0;
+                            VerticalLayout {
+                                padding: 10px;
+                                spacing: 6px;
+                                HorizontalLayout {
+                                    Caption { text: "Avance"; }
+                                    Text { text: root.ov-feed; color: Pal.text; font-size: 17px; font-weight: 500; horizontal-alignment: right; }
+                                }
+                                HorizontalLayout {
+                                    height: 42px;
+                                    spacing: 5px;
+                                    Btn { text: "-10"; enabled: root.connected; clicked => { root.realtime(146); } }
+                                    Btn { text: "-1"; enabled: root.connected; clicked => { root.realtime(148); } }
+                                    Btn { text: "100"; enabled: root.connected; clicked => { root.realtime(144); } }
+                                    Btn { text: "+1"; enabled: root.connected; clicked => { root.realtime(147); } }
+                                    Btn { text: "+10"; enabled: root.connected; clicked => { root.realtime(145); } }
+                                }
+                                HorizontalLayout {
+                                    Caption { text: "Vitesse rapide (G0)"; }
+                                    Text { text: root.ov-rapid; color: Pal.text; font-size: 17px; font-weight: 500; horizontal-alignment: right; }
+                                }
+                                HorizontalLayout {
+                                    height: 42px;
+                                    spacing: 5px;
+                                    Btn { text: "25 %"; enabled: root.connected; clicked => { root.realtime(151); } }
+                                    Btn { text: "50 %"; enabled: root.connected; clicked => { root.realtime(150); } }
+                                    Btn { text: "100 %"; enabled: root.connected; clicked => { root.realtime(149); } }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- Console ----
+                if root.page == 3: VerticalLayout {
+                    padding: 8px;
+                    Panel {
+                        title: "Console";
+                        icon: Icons.console;
+                        VerticalLayout {
+                            padding: 8px;
+                            spacing: 8px;
+                            Rectangle {
+                                border-radius: 4px;
+                                background: #0e0e0e;
+                                ListView {
+                                    for l in root.console: Text {
+                                        text: (l.kind == 1 ? "› " : "  ") + l.text;
+                                        color: l.kind == 1 ? #64b5f6 : l.kind == 2 ? #ff8a80 : #cfcfcf;
+                                        font-size: 14px;
+                                        font-family: "DejaVu Sans Mono";
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 48px;
+                                spacing: 6px;
+                                Btn { horizontal-stretch: 2; text: "SAISIR G-CODE"; icon: Icons.keyboard; bg: Pal.primary; enabled: root.manual; clicked => { root.edit(20); } }
+                                Btn { text: "$$"; enabled: root.manual; clicked => { root.command("$$"); } }
+                                Btn { text: "$#"; enabled: root.manual; clicked => { root.command("$#"); } }
+                                Btn { text: "$G"; enabled: root.manual; clicked => { root.command("$G"); } }
+                                Btn { text: "$I"; enabled: root.manual; clicked => { root.command("$I"); } }
+                                Btn { text: "EFFACER"; icon: Icons.close; clicked => { root.clear-console(); } }
+                            }
+                            if root.macros.length > 0: HorizontalLayout {
+                                height: 48px;
+                                spacing: 6px;
+                                for m[i] in root.macros: Btn {
+                                    text: m;
+                                    icon: Icons.macro;
+                                    bg: #3a2f45;
+                                    enabled: root.can-cmd;
+                                    clicked => { root.run-macro(i); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ---- Machine ----
+                if root.page == 4: HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    Panel {
+                        title: "Connexion";
+                        icon: Icons.usb;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 8px;
+                            Text {
+                                text: root.connected ? "Connecté à " + root.port-name : "Non connecté";
+                                color: Pal.text;
+                                font-size: 17px;
+                                font-weight: 500;
+                            }
+                            Caption { text: "Ports série détectés (115200 bauds)"; }
+                            for p[i] in root.ports: Btn {
+                                height: 46px;
+                                text: p;
+                                icon: Icons.usb;
+                                bg: i == root.selected-port ? Pal.primary : Pal.btn;
+                                clicked => { root.selected-port = i; }
+                            }
+                            HorizontalLayout {
+                                height: 48px;
+                                spacing: 6px;
+                                Btn { text: "ACTUALISER"; icon: Icons.refresh; clicked => { root.refresh-ports(); } }
+                                Btn { text: "CONNECTER"; bg: Pal.success; enabled: root.ports.length > 0 && !root.job-running; clicked => { root.connect(root.selected-port); } }
+                            }
+                            Btn { height: 48px; text: "DÉCONNECTER"; enabled: root.connected && !root.job-running; clicked => { root.disconnect(); } }
+                            Rectangle { }
+                        }
+                    }
+                    VerticalLayout {
+                        spacing: 8px;
+                        Panel {
+                            title: "Repère de travail";
+                            icon: Icons.target;
+                            vertical-stretch: 0;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Caption { text: "Le zéro et le palpage s'appliquent au repère actif."; wrap: word-wrap; height: 20px; }
+                                HorizontalLayout {
+                                    height: 44px;
+                                    spacing: 4px;
+                                    for w in ["G54", "G55", "G56", "G57", "G58", "G59"]: Btn {
+                                        text: w;
+                                        bg: w == root.wcs ? Pal.primary : Pal.btn;
+                                        enabled: root.can-cmd;
+                                        clicked => { root.command(w); }
+                                    }
+                                }
+                            }
+                        }
+                        Panel {
+                            title: "Outils";
+                            icon: Icons.tool;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 8px;
+                                Btn {
+                                    height: 48px;
+                                    text: root.check-mode ? "QUITTER LE MODE TEST" : "MODE TEST ($C)";
+                                    icon: Icons.test;
+                                    bg: root.check-mode ? Pal.purple : Pal.btn;
+                                    enabled: root.connected && !root.job-running && (root.idle || root.check-mode);
+                                    clicked => { root.command("$C"); }
+                                }
+                                Caption { text: "Le mode test exécute le fichier sans bouger pour y détecter les erreurs."; wrap: word-wrap; }
+                                Btn {
+                                    height: 48px;
+                                    text: "RESET DU CONTRÔLEUR";
+                                    icon: Icons.reset;
+                                    enabled: root.connected && !root.job-running;
+                                    clicked => { root.realtime(24); }
+                                }
+                                Rectangle { }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ===== Verrouillage : le contenu ne réagit plus (navigation et barre du haut restent) =====
+    if root.locked: Rectangle {
+        x: 88px;
+        y: 56px;
+        width: root.width - 88px;
+        height: root.height - 56px;
+        TouchArea {
+            clicked => {
+                root.locked-touch();
+            }
+        }
+        Rectangle {
+            width: 380px;
+            height: 38px;
+            x: (parent.width - self.width) / 2;
+            y: parent.height - 50px;
+            border-radius: 19px;
+            background: #000000d0;
+            border-width: 1px;
+            border-color: Pal.warning;
+            HorizontalLayout {
+                alignment: center;
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { commands: Icons.lock; s: 18px; fill: Pal.warning; }
+                }
+                Text { text: "Écran verrouillé pendant l'usinage"; color: Pal.text; font-size: 13px; vertical-alignment: center; }
+            }
+        }
+    }
+
+    // ===== Pavé de saisie (numérique, ou G-code avec lettres) =====
+    if root.keypad-open: Rectangle {
+        background: #000000b0;
+        TouchArea { }
+        Rectangle {
+            width: root.keypad-alpha ? 820px : 420px;
+            height: 540px;
+            border-radius: 4px;
+            background: Pal.surface;
+            clip: true;
+            VerticalLayout {
+                Rectangle {
+                    height: 48px;
+                    background: Pal.header;
+                    vertical-stretch: 0;
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 14px;
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon { commands: root.keypad-alpha ? Icons.keyboard : Icons.edit; s: 20px; fill: Pal.dim; }
+                        }
+                        Text { text: root.keypad-title; color: Pal.text; font-size: 14px; font-weight: 500; vertical-alignment: center; wrap: word-wrap; }
+                    }
+                }
+                VerticalLayout {
+                    padding: 12px;
+                    spacing: 8px;
+                    Rectangle {
+                        height: 60px;
+                        vertical-stretch: 0;
+                        border-radius: 4px;
+                        background: Pal.field;
+                        Rectangle {
+                            y: parent.height - 2px;
+                            height: 2px;
+                            background: Pal.primary;
+                        }
+                        Text {
+                            x: 14px;
+                            width: parent.width - 28px;
+                            text: root.keypad-value + "▏";
+                            color: Pal.text;
+                            font-size: 28px;
+                            font-weight: 500;
+                            horizontal-alignment: root.keypad-alpha ? left : right;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        vertical-stretch: 1;
+                        if root.keypad-alpha: VerticalLayout {
+                            spacing: 6px;
+                            for row in [["G", "M", "X", "Y"], ["Z", "F", "S", "T"], ["P", "L", "I", "J"], ["$", "=", "H", "espace"]]: HorizontalLayout {
+                                spacing: 6px;
+                                for k in row: Btn {
+                                    text: k;
+                                    size: k == "espace" ? 14px : 22px;
+                                    bg: #3a2f45;
+                                    clicked => { root.keypad-key(k == "espace" ? "␣" : k); }
+                                }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            for row in [["7", "8", "9"], ["4", "5", "6"], ["1", "2", "3"], ["-", "0", "."]]: HorizontalLayout {
+                                spacing: 6px;
+                                for k in row: Btn {
+                                    text: k;
+                                    size: 24px;
+                                    clicked => { root.keypad-key(k); }
+                                }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 56px;
+                        vertical-stretch: 0;
+                        spacing: 6px;
+                        Btn { icon: Icons.backspace; icon-size: 24px; clicked => { root.keypad-key("⌫"); } }
+                        Btn { text: "EFFACER"; clicked => { root.keypad-key("C"); } }
+                        Btn { text: "ANNULER"; icon: Icons.close; clicked => { root.keypad-cancel(); } }
+                        Btn { text: "VALIDER"; icon: Icons.check; bg: Pal.primary; clicked => { root.keypad-ok(); } }
+                    }
+                }
+            }
+        }
+    }
+}

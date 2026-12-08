@@ -1,0 +1,146 @@
+//! Réglages persistants (fichier texte clé=valeur) et macros.
+//!
+//! Emplacement : `~/.config/cnc-ecran/` sur le CB1, `config/` à côté du projet sur PC.
+
+use std::path::PathBuf;
+
+/// Valeurs par défaut reprises de CNCjs (widget Probe).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Settings {
+    pub plate: f64,
+    pub depth: f64,
+    pub feed: f64,
+    pub retract: f64,
+    pub spindle: f64,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { plate: 10.0, depth: 10.0, feed: 20.0, retract: 4.0, spindle: 10000.0 }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("CNC_CONFIG_DIR") {
+        return PathBuf::from(d);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/cnc".into());
+        PathBuf::from(home).join(".config/cnc-ecran")
+    }
+    #[cfg(not(target_os = "linux"))]
+    PathBuf::from("config")
+}
+
+/// Nombre court : 15.35 → "15.35", 10.0 → "10"
+pub fn fmt_num(v: f64) -> String {
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+impl Settings {
+    fn path() -> PathBuf {
+        config_dir().join("reglages.txt")
+    }
+
+    pub fn load() -> Self {
+        let mut s = Settings::default();
+        let Ok(text) = std::fs::read_to_string(Self::path()) else { return s };
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let Ok(v) = v.trim().parse::<f64>() else { continue };
+            match k.trim() {
+                "palpage_epaisseur_plaque" => s.plate = v,
+                "palpage_descente_max" => s.depth = v,
+                "palpage_vitesse" => s.feed = v,
+                "palpage_degagement" => s.retract = v,
+                "broche_vitesse" => s.spindle = v,
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(config_dir())?;
+        let text = format!(
+            "# Réglages de l'écran CNC (modifiés depuis l'écran)\n\
+             palpage_epaisseur_plaque = {}\n\
+             palpage_descente_max = {}\n\
+             palpage_vitesse = {}\n\
+             palpage_degagement = {}\n\
+             broche_vitesse = {}\n",
+            fmt_num(self.plate),
+            fmt_num(self.depth),
+            fmt_num(self.feed),
+            fmt_num(self.retract),
+            fmt_num(self.spindle)
+        );
+        std::fs::write(Self::path(), text)
+    }
+
+    /// Séquence de palpage Z, identique au mode « WCS » de CNCjs :
+    /// descente relative jusqu'au contact, le dessus de la plaque devient Z = épaisseur
+    /// dans le repère actif, puis dégagement.
+    pub fn probe_lines(&self) -> Vec<String> {
+        vec![
+            "G21 G91".into(),
+            format!("G38.2 Z-{} F{}", fmt_num(self.depth), fmt_num(self.feed)),
+            "G90".into(),
+            format!("G10 L20 P0 Z{}", fmt_num(self.plate)),
+            "G91".into(),
+            format!("G0 Z{}", fmt_num(self.retract)),
+            "G90".into(),
+        ]
+    }
+}
+
+/// Macros : une par ligne, `Nom | ligne1 ; ligne2 ; ...` (maximum 6 affichées).
+pub fn load_macros() -> Vec<(String, Vec<String>)> {
+    let path = config_dir().join("macros.txt");
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(config_dir());
+        let _ = std::fs::write(
+            &path,
+            "# Macros de l'écran CNC : une par ligne, « Nom | commande ; commande ; ... »\n\
+             # Les lignes commençant par # sont ignorées.\n\
+             Parking | G53 G0 Z0 ; G53 G0 X0 Y0\n\
+             Au-dessus du zéro | G53 G0 Z0 ; G90 G0 X0 Y0 ; G0 Z5\n",
+        );
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| {
+            let (name, cmds) = l.split_once('|')?;
+            let cmds: Vec<String> = cmds.split(';').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+            (!name.trim().is_empty() && !cmds.is_empty()).then(|| (name.trim().to_string(), cmds))
+        })
+        .take(6)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_sequence_like_cncjs() {
+        let s = Settings { plate: 15.35, depth: 10.0, feed: 20.0, retract: 4.0, spindle: 0.0 };
+        assert_eq!(
+            s.probe_lines(),
+            ["G21 G91", "G38.2 Z-10 F20", "G90", "G10 L20 P0 Z15.35", "G91", "G0 Z4", "G90"]
+        );
+    }
+
+    #[test]
+    fn save_and_reload() {
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
+        unsafe { std::env::set_var("CNC_CONFIG_DIR", &dir) };
+        let s = Settings { plate: 15.35, depth: 12.0, feed: 25.0, retract: 3.0, spindle: 12000.0 };
+        s.save().unwrap();
+        assert_eq!(Settings::load(), s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
