@@ -102,7 +102,11 @@ impl Sim {
         }
         while dt > 0.0 {
             let Some(m) = self.moves.front().copied() else { break };
-            let ov = if m.kind == MoveKind::Normal { self.ov_feed as f64 / 100.0 } else { 1.0 };
+            let ov = if m.kind == MoveKind::Normal {
+                self.ov_feed as f64 / 100.0
+            } else {
+                1.0
+            };
             let speed = m.feed * ov / 60.0;
             let d: Vec<f64> = (0..3).map(|i| m.target[i] - self.pos[i]).collect();
             let dist = d.iter().map(|v| v * v).sum::<f64>().sqrt();
@@ -113,8 +117,8 @@ impl Sim {
                 dt -= t;
             } else {
                 let k = dt / t;
-                for i in 0..3 {
-                    self.pos[i] += d[i] * k;
+                for (p, di) in self.pos.iter_mut().zip(d) {
+                    *p += di * k;
                 }
                 dt = 0.0;
             }
@@ -133,7 +137,17 @@ impl Sim {
         };
         let s = format!(
             "<{}|MPos:{:.3},{:.3},{:.3}|FS:{:.0},{:.0}|WCO:{:.3},{:.3},{:.3}|Ov:{},100,{}>",
-            self.state(), p[0], p[1], p[2], f, self.spindle, w[0], w[1], w[2], self.ov_feed, self.ov_spindle
+            self.state(),
+            p[0],
+            p[1],
+            p[2],
+            f,
+            self.spindle,
+            w[0],
+            w[1],
+            w[2],
+            self.ov_feed,
+            self.ov_spindle
         );
         self.say(&s);
     }
@@ -218,7 +232,11 @@ impl Sim {
 
     /// Exécute une ligne et renvoie le code d'erreur éventuel.
     fn exec(&mut self, raw: &str) -> Result<(), u32> {
-        let line: String = raw.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_uppercase();
+        let line: String = raw
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .to_ascii_uppercase();
         if line.is_empty() {
             return Ok(());
         }
@@ -282,7 +300,13 @@ impl Sim {
         for &(c, v) in &w {
             if let Some(i) = axis(c) {
                 has_axis = true;
-                target[i] = if rel { self.planned[i] + v } else if machine { v } else { v + self.wco[i] };
+                target[i] = if rel {
+                    self.planned[i] + v
+                } else if machine {
+                    v
+                } else {
+                    v + self.wco[i]
+                };
             }
         }
         if has_axis && self.check {
@@ -294,7 +318,11 @@ impl Sim {
                 return Err(22);
             }
             let Some(t) = Self::clamp(target) else { return Err(15) };
-            self.moves.push_back(Move { target: t, feed, kind: MoveKind::Normal });
+            self.moves.push_back(Move {
+                target: t,
+                feed,
+                kind: MoveKind::Normal,
+            });
             self.planned = t;
         }
         Ok(())
@@ -314,7 +342,11 @@ impl Sim {
         let mut t = self.planned;
         if target <= contact && contact >= -TRAVEL[2] {
             t[2] = contact;
-            self.moves.push_back(Move { target: t, feed, kind: MoveKind::Normal });
+            self.moves.push_back(Move {
+                target: t,
+                feed,
+                kind: MoveKind::Normal,
+            });
             self.planned = t;
             // Probe bloquant : on termine le mouvement avant de répondre.
             self.pos = t;
@@ -334,13 +366,21 @@ impl Sim {
             "H" => {
                 self.alarm = false;
                 self.moves.clear();
-                self.moves.push_back(Move { target: [0.0; 3], feed: 1500.0, kind: MoveKind::Home });
+                self.moves.push_back(Move {
+                    target: [0.0; 3],
+                    feed: 1500.0,
+                    kind: MoveKind::Home,
+                });
                 self.planned = [0.0; 3];
             }
             "HZ" => {
                 let mut t = self.planned;
                 t[2] = 0.0;
-                self.moves.push_back(Move { target: t, feed: 1000.0, kind: MoveKind::Home });
+                self.moves.push_back(Move {
+                    target: t,
+                    feed: 1000.0,
+                    kind: MoveKind::Home,
+                });
                 self.planned = t;
             }
             "C" => {
@@ -365,14 +405,29 @@ impl Sim {
             }
             "G" => self.say(&format!(
                 "[GC:G{} G54 G17 G21 G{} G94 M5 M9 T0 F{} S{}]",
-                self.motion, if self.absolute { 90 } else { 91 }, self.feed, self.spindle
+                self.motion,
+                if self.absolute { 90 } else { 91 },
+                self.feed,
+                self.spindle
             )),
             "#" => {
                 let w = self.wco;
                 self.say(&format!("[G54:{:.3},{:.3},{:.3}]", w[0], w[1], w[2]));
             }
             "$" => {
-                for s in ["$22=1", "$23=3", "$100=800.000", "$101=800.000", "$102=800.000", "$110=3000.000", "$111=3000.000", "$112=1000.000", "$130=400.000", "$131=400.000", "$132=75.000"] {
+                for s in [
+                    "$22=1",
+                    "$23=3",
+                    "$100=800.000",
+                    "$101=800.000",
+                    "$102=800.000",
+                    "$110=3000.000",
+                    "$111=3000.000",
+                    "$112=1000.000",
+                    "$130=400.000",
+                    "$131=400.000",
+                    "$132=75.000",
+                ] {
                     self.say(s);
                 }
             }
@@ -398,7 +453,11 @@ impl Sim {
                     return Err(22);
                 }
                 let Some(t) = Self::clamp(t) else { return Err(15) };
-                self.moves.push_back(Move { target: t, feed, kind: MoveKind::Jog });
+                self.moves.push_back(Move {
+                    target: t,
+                    feed,
+                    kind: MoveKind::Jog,
+                });
                 self.planned = t;
             }
             _ => {}
@@ -488,9 +547,12 @@ mod tests {
     fn probe_sets_z_zero_on_plate() {
         let mut s = Sim::new();
         drain(&mut s);
-        s.write_all(b"G21G91G38.2Z-40F100
+        s.write_all(
+            b"G21G91G38.2Z-40F100
 G10L20P1Z20
-").unwrap();
+",
+        )
+        .unwrap();
         let out = drain(&mut s);
         assert!(out.contains("[PRB:0.000,0.000,-10.000:1]"), "{out}");
         // contact à -10 machine, dessus de plaque = Z20 pièce

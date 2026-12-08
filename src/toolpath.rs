@@ -33,7 +33,11 @@ impl Toolpath {
     /// Fraction du trajet total parcourue au début du segment `i`.
     pub fn fraction(&self, i: usize) -> f32 {
         let total = self.cum.last().copied().unwrap_or(0.0);
-        if total <= 0.0 { 0.0 } else { self.cum[i.min(self.cum.len() - 1)] / total }
+        if total <= 0.0 {
+            0.0
+        } else {
+            self.cum[i.min(self.cum.len() - 1)] / total
+        }
     }
 
     /// Durée estimée (secondes) du segment `from` jusqu'à la fin.
@@ -68,7 +72,11 @@ impl Toolpath {
                         amax = amax.min(accel[k] / u[k].abs());
                     }
                 }
-                let v = if s.rapid || s.feed <= 0.0 { vmax } else { (s.feed / 60.0).min(vmax) };
+                let v = if s.rapid || s.feed <= 0.0 {
+                    vmax
+                } else {
+                    (s.feed / 60.0).min(vmax)
+                };
                 (u, len, v.max(0.01), amax.max(1.0))
             })
             .collect();
@@ -97,7 +105,11 @@ impl Toolpath {
                 (v - v0) / a + (v - v1) / a + (len - d_acc - d_dec) / v
             } else {
                 let vp = ((2.0 * a * len + v0 * v0 + v1 * v1) / 2.0).sqrt();
-                if vp > v0.max(v1) { (vp - v0) / a + (vp - v1) / a } else { 2.0 * len / (v0 + v1).max(0.01) }
+                if vp > v0.max(v1) {
+                    (vp - v0) / a + (vp - v1) / a
+                } else {
+                    2.0 * len / (v0 + v1).max(0.01)
+                }
             };
             v_in = v1;
         }
@@ -125,7 +137,11 @@ fn dist_to_seg(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
     let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
     let l2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
-    let t = if l2 > 0.0 { ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / l2).clamp(0.0, 1.0) } else { 0.0 };
+    let t = if l2 > 0.0 {
+        ((ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let d = [ap[0] - ab[0] * t, ap[1] - ab[1] * t, ap[2] - ab[2] * t];
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
@@ -140,10 +156,10 @@ fn words(l: &str) -> Vec<(u8, f64)> {
         while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'-' || b[j] == b'+') {
             j += 1;
         }
-        if c.is_ascii_alphabetic() {
-            if let Ok(v) = l[i + 1..j].parse::<f64>() {
-                out.push((c.to_ascii_uppercase(), v));
-            }
+        if c.is_ascii_alphabetic()
+            && let Ok(v) = l[i + 1..j].parse::<f64>()
+        {
+            out.push((c.to_ascii_uppercase(), v));
         }
         i = j.max(i + 1);
     }
@@ -229,7 +245,13 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
         let first = segs.len();
         match m {
             2 | 3 => arc(&mut segs, pos, target, off, r, m == 2, plane, line, feed as f32),
-            _ => segs.push(Seg { a: f3(pos), b: f3(target), rapid: m == 0, line, feed: if m == 0 { 0.0 } else { feed as f32 } }),
+            _ => segs.push(Seg {
+                a: f3(pos),
+                b: f3(target),
+                rapid: m == 0,
+                line,
+                feed: if m == 0 { 0.0 } else { feed as f32 },
+            }),
         }
         for s in &segs[first..] {
             for k in (0..3).filter(|&k| known[k]) {
@@ -247,7 +269,11 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
         acc += ((s.b[0] - s.a[0]).powi(2) + (s.b[1] - s.a[1]).powi(2) + (s.b[2] - s.a[2]).powi(2)).sqrt();
     }
     cum.push(acc);
-    let mut tp = Toolpath { segs, cum, ..Default::default() };
+    let mut tp = Toolpath {
+        segs,
+        cum,
+        ..Default::default()
+    };
     if !tp.segs.is_empty() {
         for k in 0..3 {
             if min[k] > max[k] {
@@ -267,7 +293,17 @@ fn f3(p: [f64; 3]) -> [f32; 3] {
 
 /// Arc G2/G3 découpé en petits segments (même calcul que GRBL, y compris le format R).
 #[allow(clippy::too_many_arguments)]
-fn arc(segs: &mut Vec<Seg>, start: [f64; 3], end: [f64; 3], off: [f64; 3], r: Option<f64>, cw: bool, plane: (usize, usize, usize), line: u32, feed: f32) {
+fn arc(
+    segs: &mut Vec<Seg>,
+    start: [f64; 3],
+    end: [f64; 3],
+    off: [f64; 3],
+    r: Option<f64>,
+    cw: bool,
+    plane: (usize, usize, usize),
+    line: u32,
+    feed: f32,
+) {
     let (a0, a1, lin) = plane;
     let mut o = [off[a0], off[a1]];
     if let Some(mut r) = r {
@@ -276,7 +312,13 @@ fn arc(segs: &mut Vec<Seg>, start: [f64; 3], end: [f64; 3], off: [f64; 3], r: Op
         let d = x.hypot(y);
         let h = 4.0 * r * r - x * x - y * y;
         if d == 0.0 || h < 0.0 {
-            segs.push(Seg { a: f3(start), b: f3(end), rapid: false, line, feed });
+            segs.push(Seg {
+                a: f3(start),
+                b: f3(end),
+                rapid: false,
+                line,
+                feed,
+            });
             return;
         }
         let mut k = -h.sqrt() / d;
@@ -302,7 +344,10 @@ fn arc(segs: &mut Vec<Seg>, start: [f64; 3], end: [f64; 3], off: [f64; 3], r: Op
         sweep += 2.0 * std::f64::consts::PI;
     }
     let radius = ru.hypot(rv);
-    let n = ((sweep.abs() * 36.0 / std::f64::consts::PI).ceil().max((sweep.abs() * radius / 1.0).ceil()) as usize).clamp(1, 720);
+    let n = ((sweep.abs() * 36.0 / std::f64::consts::PI)
+        .ceil()
+        .max((sweep.abs() * radius / 1.0).ceil()) as usize)
+        .clamp(1, 720);
     let ang0 = rv.atan2(ru);
     let mut prev = start;
     for i in 1..=n {
@@ -316,7 +361,13 @@ fn arc(segs: &mut Vec<Seg>, start: [f64; 3], end: [f64; 3], off: [f64; 3], r: Op
             p[a1] = c[1] + radius * a.sin();
             p[lin] = start[lin] + (end[lin] - start[lin]) * t;
         }
-        segs.push(Seg { a: f3(prev), b: f3(p), rapid: false, line, feed });
+        segs.push(Seg {
+            a: f3(prev),
+            b: f3(p),
+            rapid: false,
+            line,
+            feed,
+        });
         prev = p;
     }
 }
@@ -340,7 +391,13 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
-        View { yaw: -30.0, pitch: 55.0, scale: 1.0, center: [0.0; 3], pan: [0.0; 2] }
+        View {
+            yaw: -30.0,
+            pitch: 55.0,
+            scale: 1.0,
+            center: [0.0; 3],
+            pan: [0.0; 2],
+        }
     }
 }
 
@@ -363,7 +420,11 @@ impl View {
 
     /// Cadre l'étendue donnée dans une image `w`×`h` avec l'orientation actuelle.
     pub fn fit(&mut self, min: [f32; 3], max: [f32; 3], w: f32, h: f32) {
-        let c = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0, (min[2] + max[2]) / 2.0];
+        let c = [
+            (min[0] + max[0]) / 2.0,
+            (min[1] + max[1]) / 2.0,
+            (min[2] + max[2]) / 2.0,
+        ];
         let r = self.rot();
         let (mut lo, mut hi) = ((f32::MAX, f32::MAX), (f32::MIN, f32::MIN));
         for i in 0..8 {
@@ -413,9 +474,17 @@ impl Canvas {
     fn new(w: u32, h: u32) -> Self {
         let mut buf = SharedPixelBuffer::<Rgb8Pixel>::new(w, h);
         for p in buf.make_mut_slice() {
-            *p = Rgb8Pixel { r: BG[0], g: BG[1], b: BG[2] };
+            *p = Rgb8Pixel {
+                r: BG[0],
+                g: BG[1],
+                b: BG[2],
+            };
         }
-        Canvas { buf, w: w as i32, h: h as i32 }
+        Canvas {
+            buf,
+            w: w as i32,
+            h: h as i32,
+        }
     }
 
     #[inline]
@@ -426,7 +495,11 @@ impl Canvas {
         let px = &mut self.buf.make_mut_slice()[(y * self.w + x) as usize];
         let a = a.min(1.0);
         let mix = |o: u8, n: u8| (o as f32 + (n as f32 - o as f32) * a) as u8;
-        *px = Rgb8Pixel { r: mix(px.r, c[0]), g: mix(px.g, c[1]), b: mix(px.b, c[2]) };
+        *px = Rgb8Pixel {
+            r: mix(px.r, c[0]),
+            g: mix(px.g, c[1]),
+            b: mix(px.b, c[2]),
+        };
     }
 
     /// Ligne anti-crénelée (algorithme de Wu). `dash` > 0 : pointillés de cette longueur.
@@ -458,7 +531,11 @@ impl Canvas {
             return;
         }
         let mut put = |a: i32, b: i32, v: f32| {
-            if steep { self.plot(b, a, c, v * alpha) } else { self.plot(a, b, c, v * alpha) }
+            if steep {
+                self.plot(b, a, c, v * alpha)
+            } else {
+                self.plot(a, b, c, v * alpha)
+            }
         };
         if xs == xe {
             let y = y0.round() as i32;
@@ -519,7 +596,8 @@ impl Renderer {
             (cx + x * view.scale, cy - y * view.scale)
         };
 
-        let reuse = matches!(&self.base, Some((v, bw, bh, _)) if v == view && *bw == w && *bh == h) && done >= self.painted_done;
+        let reuse = matches!(&self.base, Some((v, bw, bh, _)) if v == view && *bw == w && *bh == h)
+            && done >= self.painted_done;
         if !reuse {
             let mut cv = Canvas::new(w, h);
             // Course machine : cadre au sol et montants.
@@ -567,20 +645,31 @@ impl Renderer {
             self.painted_done = done;
         } else if done > self.painted_done {
             let (_, _, _, buf) = self.base.as_mut().unwrap();
-            let mut cv = Canvas { buf: buf.clone(), w: w as i32, h: h as i32 };
-            for s in scene.path.segs[self.painted_done..done.min(scene.path.segs.len())].iter().filter(|s| !s.rapid) {
+            let mut cv = Canvas {
+                buf: buf.clone(),
+                w: w as i32,
+                h: h as i32,
+            };
+            for s in scene.path.segs[self.painted_done..done.min(scene.path.segs.len())]
+                .iter()
+                .filter(|s| !s.rapid)
+            {
                 cv.line(proj(s.a), proj(s.b), DONE, 1.0, 0);
             }
             *buf = cv.buf;
             self.painted_done = done;
         }
 
-        let mut out = Canvas { buf: self.base.as_ref().unwrap().3.clone(), w: w as i32, h: h as i32 };
+        let mut out = Canvas {
+            buf: self.base.as_ref().unwrap().3.clone(),
+            w: w as i32,
+            h: h as i32,
+        };
         // Segment en cours : usiné jusqu'à la fraise.
-        if let (Some(d), Some(t)) = (scene.done, scene.tool) {
-            if let Some(s) = scene.path.segs.get(d).filter(|s| !s.rapid) {
-                out.line(proj(s.a), proj(t), DONE, 1.0, 0);
-            }
+        if let (Some(d), Some(t)) = (scene.done, scene.tool)
+            && let Some(s) = scene.path.segs.get(d).filter(|s| !s.rapid)
+        {
+            out.line(proj(s.a), proj(t), DONE, 1.0, 0);
         }
         if let Some(t) = scene.tool {
             // Fraise : tige vers le haut (+Z) et pointe.
@@ -591,7 +680,13 @@ impl Renderer {
             if len > 1e-3 {
                 let f = 40.0 / len * (view.pitch * PI / 180.0).sin().max(0.0);
                 for o in [-2.0f32, -1.0, 0.0, 1.0, 2.0] {
-                    out.line((tip.0 + o, tip.1), (tip.0 + o + dx * f, tip.1 + dy * f), [0xee, 0xee, 0xee], 0.9, 0);
+                    out.line(
+                        (tip.0 + o, tip.1),
+                        (tip.0 + o + dx * f, tip.1 + dy * f),
+                        [0xee, 0xee, 0xee],
+                        0.9,
+                        0,
+                    );
                 }
             }
             out.disc(tip.0, tip.1, 6.0, [0xff, 0xff, 0xff]);
@@ -638,7 +733,10 @@ mod tests {
 
     #[test]
     fn bounds_ignore_parked_start() {
-        let l: Vec<String> = ["G0Z5", "G0X10Y10", "G1Z-1F100", "X20"].iter().map(|s| s.to_string()).collect();
+        let l: Vec<String> = ["G0Z5", "G0X10Y10", "G1Z-1F100", "X20"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let t = parse_from(&l, [-200.0, -150.0, 30.0]);
         assert_eq!(t.segs[0].a, [-200.0, -150.0, 30.0]);
         assert_eq!(t.min, [10.0, 10.0, -1.0]);
@@ -664,11 +762,29 @@ mod tests {
     fn skips_machine_moves_and_renders() {
         let t = tp(&["G53G0Z-1", "G10L20P0Z0", "G0X5", "G1Y5F100"]);
         assert_eq!(t.segs.len(), 2);
-        let mut v = View { yaw: 0.0, pitch: 0.0, ..View::default() };
+        let mut v = View {
+            yaw: 0.0,
+            pitch: 0.0,
+            ..View::default()
+        };
         v.fit(t.min, t.max, 200.0, 100.0);
         assert_eq!(t.locate([5.0, 2.0, 0.0], 0, 4), Some(1));
         assert_eq!(t.locate([5.0, 2.0, 0.0], 0, 3), None);
-        let img = Renderer::default().render(&Scene { path: &t, done: Some(2), tool: Some([5.0, 5.0, 0.0]), envelope: None }, &v, 200, 100);
-        assert!(img.as_slice().iter().any(|p| p.r > 200 && p.g < 140 && p.b < 140 && p.g > 30));
+        let img = Renderer::default().render(
+            &Scene {
+                path: &t,
+                done: Some(2),
+                tool: Some([5.0, 5.0, 0.0]),
+                envelope: None,
+            },
+            &v,
+            200,
+            100,
+        );
+        assert!(
+            img.as_slice()
+                .iter()
+                .any(|p| p.r > 200 && p.g < 140 && p.b < 140 && p.g > 30)
+        );
     }
 }

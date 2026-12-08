@@ -16,7 +16,13 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { plate: 10.0, depth: 10.0, feed: 20.0, retract: 4.0, spindle: 10000.0 }
+        Settings {
+            plate: 10.0,
+            depth: 10.0,
+            feed: 20.0,
+            retract: 4.0,
+            spindle: 10000.0,
+        }
     }
 }
 
@@ -46,7 +52,9 @@ impl Settings {
 
     pub fn load() -> Self {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else { return s };
+        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+            return s;
+        };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let Ok(v) = v.trim().parse::<f64>() else { continue };
@@ -109,12 +117,18 @@ pub fn load_macros() -> Vec<(String, Vec<String>)> {
              Au-dessus du zéro | G53 G0 Z0 ; G90 G0 X0 Y0 ; G0 Z5\n",
         );
     }
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
     text.lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .filter_map(|l| {
             let (name, cmds) = l.split_once('|')?;
-            let cmds: Vec<String> = cmds.split(';').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+            let cmds: Vec<String> = cmds
+                .split(';')
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
             (!name.trim().is_empty() && !cmds.is_empty()).then(|| (name.trim().to_string(), cmds))
         })
         .take(6)
@@ -127,10 +141,24 @@ mod tests {
 
     #[test]
     fn probe_sequence_like_cncjs() {
-        let s = Settings { plate: 15.35, depth: 10.0, feed: 20.0, retract: 4.0, spindle: 0.0 };
+        let s = Settings {
+            plate: 15.35,
+            depth: 10.0,
+            feed: 20.0,
+            retract: 4.0,
+            spindle: 0.0,
+        };
         assert_eq!(
             s.probe_lines(),
-            ["G21 G91", "G38.2 Z-10 F20", "G90", "G10 L20 P0 Z15.35", "G91", "G0 Z4", "G90"]
+            [
+                "G21 G91",
+                "G38.2 Z-10 F20",
+                "G90",
+                "G10 L20 P0 Z15.35",
+                "G91",
+                "G0 Z4",
+                "G90"
+            ]
         );
     }
 
@@ -138,7 +166,13 @@ mod tests {
     fn save_and_reload() {
         let dir = std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
         unsafe { std::env::set_var("CNC_CONFIG_DIR", &dir) };
-        let s = Settings { plate: 15.35, depth: 12.0, feed: 25.0, retract: 3.0, spindle: 12000.0 };
+        let s = Settings {
+            plate: 15.35,
+            depth: 12.0,
+            feed: 25.0,
+            retract: 3.0,
+            spindle: 12000.0,
+        };
         s.save().unwrap();
         assert_eq!(Settings::load(), s);
         let _ = std::fs::remove_dir_all(dir);
