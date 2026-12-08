@@ -367,8 +367,12 @@ impl Worker {
 
     fn pump(&mut self) -> io::Result<()> {
         // Lecture
+        // Une commande traitée juste avant (déconnexion, connexion ratée) a pu fermer le port.
+        let Some(port) = self.port.as_mut() else {
+            return Ok(());
+        };
         let mut buf = [0u8; 512];
-        let n = match self.port.as_mut().unwrap().read(&mut buf) {
+        let n = match port.read(&mut buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "port fermé")),
             Ok(n) => n,
             Err(e)
@@ -441,7 +445,9 @@ impl Worker {
             if self.inflight + len > RX_BUFFER && self.inflight > 0 {
                 return Ok(());
             }
-            let p = self.port.as_mut().unwrap();
+            let Some(p) = self.port.as_mut() else {
+                return Ok(());
+            };
             p.write_all(line.as_bytes())?;
             p.write_all(b"\n")?;
             p.flush()?;
@@ -673,5 +679,51 @@ mod tests {
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(!evs.iter().any(|e| matches!(e, Ev::Alarm(_))), "alarme pendant l'arrêt");
         assert!(w.stopping.is_none());
+    }
+
+    /// Attend le premier événement de connexion ou de déconnexion ; `None` si le thread grbl est mort.
+    fn next_link_event(rx: &Receiver<Ev>) -> Option<Ev> {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(2) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(e @ (Ev::Connected(_) | Ev::Disconnected(_))) => return Some(e),
+                Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
+
+    /// Le bouton DÉCONNECTER (écran ou web), puis CONNECTER : le thread grbl doit survivre.
+    #[test]
+    fn reconnect_after_disconnect() {
+        let (tx, rx) = spawn();
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Connected(_))));
+        let _ = tx.send(Cmd::Disconnect);
+        assert!(matches!(next_link_event(&rx), Some(Ev::Disconnected(None))));
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(
+            matches!(next_link_event(&rx), Some(Ev::Connected(_))),
+            "thread grbl arrêté après la déconnexion"
+        );
+    }
+
+    /// Connexion à un port absent alors qu'on est connecté : refus, puis le thread grbl doit survivre.
+    #[test]
+    fn reconnect_after_failed_connect() {
+        let (tx, rx) = spawn();
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Connected(_))));
+        let _ = tx.send(Cmd::Connect("PORT_ABSENT".into()));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Disconnected(None))));
+        assert!(matches!(next_link_event(&rx), Some(Ev::Disconnected(Some(_)))));
+        // Le temps de recliquer : envoyée trop tôt, la commande serait lue avant `pump` et masquerait le bug.
+        thread::sleep(Duration::from_millis(200));
+        let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
+        assert!(
+            matches!(next_link_event(&rx), Some(Ev::Connected(_))),
+            "thread grbl arrêté après l'échec de connexion"
+        );
     }
 }

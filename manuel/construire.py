@@ -105,14 +105,14 @@ P.append(step("1", "Dans ton logiciel de FAO (sur le PC)", """
 <ul>
 <li>Post-processeur <b>GRBL</b>, unités en <b>mm</b>.</li>
 <li>Repère où est <b>l'origine du programme</b> : en général le <b>coin avant gauche, dessus de la pièce</b>. C'est là que tu feras le zéro sur la machine.</li>
-<li>Exporte le fichier : <code>.nc</code>, <code>.gcode</code>, <code>.ngc</code> ou <code>.tap</code>.</li>
+<li>Exporte le fichier : <code>.nc</code>, <code>.gcode</code>, <code>.ngc</code>, <code>.tap</code>, <code>.gc</code> ou <code>.cnc</code>.</li>
 </ul>"""))
-P.append(step("2", "Déposer le fichier sur le CB1 avec CNCjs", """
+P.append(step("2", "Envoyer le fichier sur le CB1 depuis la page web", """
 <ul>
-<li>Sur le PC, ouvre <b>http://adresse-du-cb1:8000</b>.</li>
-<li>Dans le widget <b>Watch Directory</b>, glisse le fichier (pas « Upload G-code », qui ne l'enregistre pas).</li>
-<li>Sur l'écran : <b>Fichiers → ACTUALISER</b>, le fichier apparaît.</li>
-</ul>""" + note("CNCjs sert seulement à <b>déposer</b> les fichiers. Ne connecte pas CNCjs à la machine (bouton <i>Open</i>) : un seul des deux peut utiliser le port USB.")))
+<li>Sur le PC, ouvre <b>http://adresse-du-cb1/</b> dans le navigateur (même réseau, rien à installer).</li>
+<li>Onglet <b>Fichiers</b> : glisse le fichier sur la liste, ou bouton <b>Envoyer…</b>.</li>
+<li>Il apparaît tout seul dans la page <b>Fichiers</b> de l'écran.</li>
+</ul>""" + note("Un fichier du même nom existe déjà ? La page propose de le remplacer. Le programme chargé sur l'écran ne peut être ni remplacé, ni renommé, ni supprimé.")))
 
 # --- 4. Routine
 P.append('<h2 class="chap">4. Usiner : la routine en 8 étapes</h2>')
@@ -145,7 +145,7 @@ P.append(step("5", "Charger le programme",
     fig("09-fichiers", "Page Fichiers.", [(112, 214), (104, 530), (868, 112)]) + legend(
     "Appuie sur le fichier pour le sélectionner.",
     "<b>CHARGER LE FICHIER</b> : l'écran passe sur la page Usinage.",
-    "<b>ACTUALISER</b> si un fichier que tu viens de déposer n'apparaît pas.")))
+    "<b>ACTUALISER</b> si un fichier n'apparaît pas (clé USB branchée à l'instant, par exemple).")))
 P.append(step("6", "Vérifier le parcours avant de lancer",
     fig("10-usinage-charge", "Page Usinage, vue 3D du programme.", [(104, 112), (310, 112), (560, 112), (160, 320), (112, 566), (732, 154), (732, 316)]) + legend(
     "<b>Dessus / 3D / Face</b> : angle de vue.",
@@ -190,9 +190,9 @@ P.append("""<table>
 <tr><td>Pastille <b>Alarme</b> (rouge)</td><td>Lis le message en haut. Souvent : fin de course touché ou arrêt brutal. <b>DÉBLOQUER</b>, puis <b>ORIGINE</b>.</td></tr>
 <tr><td><b>Erreur 15</b> : hors des limites</td><td>Le programme sortirait de la machine. Zéro trop près d'un bord, ou Z0 fait tout en haut alors que le programme remonte (Z+5). Vérifie que le dessin est dans le cadre gris.</td></tr>
 <tr><td>« Palpage : aucun contact »</td><td>Pince mal branchée, ou fraise trop haute (augmente la descente maximale ou approche la fraise).</td></tr>
-<tr><td>L'écran ne se connecte pas</td><td>Câble USB de la CNC ; Machine → ACTUALISER → CONNECTER ; CNCjs ne doit pas être connecté à la machine.</td></tr>
+<tr><td>L'écran ne se connecte pas</td><td>Câble USB de la CNC ; Machine → ACTUALISER → CONNECTER.</td></tr>
 <tr><td>Le dessin sort du cadre gris</td><td>Zéro mal placé, ou origine du programme différente de celle prévue dans la FAO.</td></tr>
-<tr><td>Le fichier n'apparaît pas</td><td>Déposé avec « Watch Directory » dans CNCjs ? Puis Fichiers → ACTUALISER.</td></tr>
+<tr><td>Le fichier n'apparaît pas</td><td>Envoyé depuis la page web (onglet Fichiers) ? Sinon Fichiers → ACTUALISER.</td></tr>
 <tr><td>Le CB1 s'éteint tout seul</td><td>Alimentation : utilise une alimentation 5 V 3 A dédiée, rien d'autre sur le même chargeur.</td></tr>
 </table>""")
 P.append("""<p class="small"><b>Macros</b> : fichier <code>~/.config/cnc-ecran/macros.txt</code> sur le CB1, une par ligne :

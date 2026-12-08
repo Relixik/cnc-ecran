@@ -1,10 +1,14 @@
 mod actions;
+mod files;
 mod grbl;
+mod history;
 mod link;
 mod resume;
 mod settings;
+mod shared;
 mod sim;
 mod toolpath;
+mod web;
 
 slint::include_modules!();
 
@@ -16,14 +20,14 @@ use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
-use actions::{Action, Gate, Goto, Origin, SettingField};
+use actions::{Action, Gate, Goto, JogGuard, Origin, SettingField};
 use grbl::{Kind, Pos};
 use link::{Cmd, Ev, SIM_PORT, rt};
 use settings::{Settings, fmt_num};
+use shared::{SharedRef, Snapshot};
 use toolpath::{Renderer, Scene, Toolpath, View};
 
 const CONSOLE_MAX: usize = 300;
-const GCODE_EXT: &[&str] = &["nc", "gcode", "ngc", "tap", "gc", "cnc"];
 /// Durée max d'un jog continu si le relâchement du doigt n'est jamais reçu.
 const JOG_CONT_SECONDS: f64 = 8.0;
 const JOG_CONT_MAX_MM: f64 = 500.0;
@@ -87,6 +91,25 @@ struct App {
     homing_dir: u32,
     /// Dernière position machine connue.
     mpos: [f32; 3],
+    /// État publié pour l'interface web.
+    shared: SharedRef,
+    /// Change à chaque chargement de programme (le navigateur recharge le parcours).
+    job_id: u64,
+    /// Serveur web absent (port occupé) : rappelé à chaque connexion.
+    web_error: Option<String>,
+    /// Change à chaque chargement seulement : LANCER et la reprise refusent un programme chargé entre-temps.
+    load_id: u64,
+    /// `load_id` à l'ouverture du pavé, pour la reprise à une ligne.
+    keypad_load: u64,
+    files_rev: u64,
+    history_rev: u64,
+    /// Coupe-circuit des déplacements continus lancés depuis le web.
+    jog_guard: JogGuard,
+    /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
+    job_started_at: u64,
+    stop_requested: bool,
+    /// Lignes envoyées à la liaison, `JobStarted` pas encore reçu : compte comme un usinage pour les garde-fous.
+    job_starting: bool,
 }
 
 fn edit_title(target: i32) -> &'static str {
@@ -114,20 +137,6 @@ fn apply_settings(ui: &AppWindow, s: &Settings) {
     ui.set_probe_retract(fmt_num(s.retract).into());
 }
 
-fn gcode_dirs() -> Vec<PathBuf> {
-    if let Ok(d) = std::env::var("CNC_GCODE_DIR") {
-        return vec![PathBuf::from(d)];
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/home/cnc".into());
-        // Clés USB montées automatiquement sous /media
-        vec![PathBuf::from(home).join("gcodes"), PathBuf::from("/media")]
-    }
-    #[cfg(not(target_os = "linux"))]
-    vec![PathBuf::from("gcodes")]
-}
-
 fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
@@ -136,14 +145,45 @@ fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
             if depth > 0 {
                 scan_files(&p, depth - 1, out);
             }
-        } else if p
-            .extension()
-            .and_then(|x| x.to_str())
-            .is_some_and(|x| GCODE_EXT.contains(&x.to_ascii_lowercase().as_str()))
-        {
+        } else if files::is_gcode(&p) {
             out.push(p);
         }
     }
+}
+
+/// Liste de l'écran : tous les G-code des dossiers (3 niveaux), les plus récents d'abord.
+fn refresh_files(ui: &AppWindow, a: &mut App) {
+    let dirs = files::gcode_dirs();
+    let mut files = Vec::new();
+    for d in &dirs {
+        if !d.starts_with("/media") {
+            let _ = std::fs::create_dir_all(d);
+        }
+        scan_files(d, 3, &mut files);
+    }
+    files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    files.reverse();
+    let entries: Vec<FileEntry> = files
+        .iter()
+        .map(|p| FileEntry {
+            name: p.file_name().unwrap_or_default().to_string_lossy().to_string().into(),
+            info: std::fs::metadata(p)
+                .map(|m| human_size(m.len()))
+                .unwrap_or_default()
+                .into(),
+        })
+        .collect();
+    ui.set_files(ModelRc::new(VecModel::from(entries)));
+    ui.set_files_dir(
+        dirs.iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join("  +  ")
+            .into(),
+    );
+    ui.set_selected_file(-1);
+    a.files = files;
+    a.files_rev += 1;
 }
 
 fn human_size(n: u64) -> String {
@@ -401,12 +441,35 @@ fn set_msg(ui: &AppWindow, text: &str, error: bool) {
     ui.set_message_error(error);
 }
 
+/// Message à la connexion : l'usinage interrompu d'abord, puis la panne du serveur web, qui ne doit pas
+/// disparaître derrière « Connecté à … » (la connexion automatique suit le démarrage de près).
+fn connected_msg(
+    pending: Option<&(PathBuf, usize)>,
+    job_loaded: bool,
+    web_error: Option<&str>,
+    port: &str,
+) -> (String, bool) {
+    match (pending, web_error) {
+        (Some((f, l)), _) if !job_loaded => {
+            let name = f.file_name().unwrap_or_default().to_string_lossy();
+            let text = format!(
+                "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
+                l + 1
+            );
+            (text, true)
+        }
+        (_, Some(e)) => (e.to_string(), true),
+        _ => (format!("Connecté à {port}"), false),
+    }
+}
+
 fn gate(ui: &AppWindow, a: &App) -> Gate {
     Gate {
         connected: a.connected,
-        job_running: a.job_running,
+        job_running: a.job_running || a.job_starting,
         job_suspended: ui.get_job_suspended(),
         job_loaded: ui.get_job_loaded(),
+        load_id: a.load_id,
         state: if a.connected {
             grbl::state_kind(&a.state)
         } else {
@@ -414,7 +477,8 @@ fn gate(ui: &AppWindow, a: &App) -> Gate {
         },
         check_mode: ui.get_check_mode(),
         probe_contact: ui.get_probe_contact(),
-        out_of_limits: !a.job_warning.is_empty(),
+        // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
+        out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
     }
 }
 
@@ -428,7 +492,7 @@ fn jog_line(dx: i8, dy: i8, dz: i8, dist: f64, feed: f64) -> String {
     s + &format!(" F{feed:.0}")
 }
 
-/// The screen buttons send raw G-code strings; known ones become actions with their own guard.
+/// Les boutons de l'écran envoient du G-code brut ; ceux qu'on reconnaît deviennent des actions avec leur garde-fou.
 fn screen_command(s: &str) -> Action {
     match s {
         "$H" => Action::Home,
@@ -451,7 +515,7 @@ fn screen_command(s: &str) -> Action {
     }
 }
 
-/// Runs an action from the screen; a refusal is shown in the message bar.
+/// Exécute une action de l'écran ; un refus s'affiche dans la barre de message.
 fn screen_act(ui: &AppWindow, app: &RefCell<App>, action: Action) -> bool {
     let r = perform(ui, &mut app.borrow_mut(), action, Origin::Screen);
     if let Err(e) = &r {
@@ -460,7 +524,7 @@ fn screen_act(ui: &AppWindow, app: &RefCell<App>, action: Action) -> bool {
     r.is_ok()
 }
 
-/// Single path from an action (screen or web) to the serial link: guard, then execute.
+/// Chemin unique d'une action (écran ou web) vers la liaison série : garde-fou, puis exécution.
 fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Result<(), String> {
     actions::check(&action, &gate(ui, a))?;
     let label = actions::label(&action);
@@ -481,9 +545,16 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
         Action::JogStart { dx, dy, dz, feed } => {
             let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
             send(&jog_line(dx, dy, dz, dist, feed));
+            if origin == Origin::Web {
+                a.jog_guard.start(Instant::now());
+            }
         }
-        Action::JogKeep => {}
+        Action::JogKeep => {
+            a.jog_guard.keep(Instant::now());
+            return Ok(());
+        }
         Action::JogStop => {
+            a.jog_guard.stop();
             let _ = tx.send(Cmd::Realtime(rt::JOG_CANCEL));
         }
         Action::Home => send("$H"),
@@ -568,6 +639,8 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             let _ = tx.send(Cmd::Resume);
         }
         Action::Stop => {
+            a.jog_guard.stop();
+            a.stop_requested = a.job_running;
             let _ = tx.send(Cmd::Stop);
         }
         Action::Reset => {
@@ -575,13 +648,18 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
         }
         Action::CheckMode => send("$C"),
         Action::LoadFile { path } => load_file(ui, a, path)?,
-        Action::StartJob => {
+        Action::ReloadResume => {
+            let (path, _) = a.pending_resume.clone().ok_or("Aucun usinage interrompu à reprendre")?;
+            load_file(ui, a, path)?;
+        }
+        Action::StartJob { .. } => {
             if let Some((_, lines)) = &a.job {
                 let _ = tx.send(Cmd::StartJob(lines.clone()));
+                a.job_starting = true;
             }
             a.job_map = (0, 0);
         }
-        Action::ResumeAt { line } => {
+        Action::ResumeAt { line, .. } => {
             let n = line + 1;
             let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0);
             if n < 2 || n > total {
@@ -593,6 +671,7 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             };
             a.job_map = (line, r.preamble);
             let _ = tx.send(Cmd::StartJob(r.lines));
+            a.job_starting = true;
             set_msg(ui, &format!("Reprise à la ligne {n}"), false);
         }
         Action::ResumeToolChange => {
@@ -630,8 +709,41 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
     Ok(())
 }
 
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn record_history(a: &mut App, result: &str, reason: &str, line: Option<usize>) {
+    let r = history::Record {
+        start: a.job_started_at,
+        file: a.job.as_ref().map(|(n, _)| n.clone()).unwrap_or_default(),
+        path: a.job_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        seconds: a.job_start.map(|s| s.elapsed().as_secs()).unwrap_or(0),
+        result: result.into(),
+        reason: reason.into(),
+        line,
+    };
+    if let Err(e) = history::append(&settings::config_dir(), &r) {
+        eprintln!("historique : {e}");
+    }
+    a.history_rev += 1;
+}
+
 fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("Lecture impossible : {e}"))?;
+    // Lu et marqué chargé sous le verrou : un envoi depuis le PC ne peut pas le remplacer entre les deux.
+    let text = {
+        let mut shared = a.shared.lock().ok();
+        let text = files::read_for_load(&path)?;
+        if let Some(s) = shared.as_mut() {
+            s.job_file = Some(path.clone());
+        }
+        text
+    };
+    a.job_id += 1;
+    a.load_id += 1;
     let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     ui.set_loaded_name(name.clone().into());
@@ -653,14 +765,77 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
     a.renderer.invalidate();
     a.path_fit = true;
     a.path_dirty = true;
-    if !a.job_running {
-        a.exec_seg = 0;
-        a.progress = (0, 0);
-        a.job_start = None;
-        a.job_end = None;
-    }
+    a.exec_seg = 0;
+    a.progress = (0, 0);
+    a.job_start = None;
+    a.job_end = None;
     a.job = Some((name, lines));
     Ok(())
+}
+
+/// Copie pour le web de ce que l'écran affiche (positions en nombres, pas en texte).
+fn publish(ui: &AppWindow, a: &App) {
+    let pct = |s: SharedString| s.trim_end_matches('%').parse().unwrap_or(100);
+    let f3 = |v: [f32; 3]| v.map(|x| x as f64);
+    let snap = Snapshot {
+        connected: a.connected,
+        port: ui.get_port_name().into(),
+        ports: a.ports.clone(),
+        state: a.state.clone(),
+        state_label: ui.get_state_text().into(),
+        state_kind: ui.get_state_kind(),
+        wpos: f3(a.wpos.unwrap_or_default()),
+        mpos: f3(a.mpos),
+        wcs: ui.get_wcs().into(),
+        feed: ui.get_feed_text().parse().unwrap_or(0.0),
+        spindle: ui.get_spindle_text().parse().unwrap_or(0.0),
+        spindle_running: ui.get_spindle_running(),
+        ov: [pct(ui.get_ov_feed()), pct(ui.get_ov_rapid()), pct(ui.get_ov_spindle())],
+        probe_contact: ui.get_probe_contact(),
+        check_mode: ui.get_check_mode(),
+        settings: [
+            a.settings.plate,
+            a.settings.depth,
+            a.settings.feed,
+            a.settings.retract,
+            a.settings.spindle,
+        ],
+        macros: a.macros.iter().map(|(n, _)| n.clone()).collect(),
+        rates: a.rates,
+        accel: a.accel,
+        job_name: ui.get_loaded_name().into(),
+        job_info: ui.get_loaded_info().into(),
+        job_loaded: ui.get_job_loaded(),
+        job_running: a.job_running,
+        job_suspended: ui.get_job_suspended(),
+        tool_change_text: ui.get_tool_change_text().into(),
+        job_warning: a.job_warning.clone(),
+        progress: ui.get_progress(),
+        lines_done: sent_lines(a),
+        lines_total: a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0),
+        elapsed: ui.get_progress_elapsed().into(),
+        left: ui.get_progress_left().into(),
+        exec_line: a
+            .tp
+            .segs
+            .get(a.exec_seg)
+            .map_or(a.job.as_ref().map_or(0, |(_, l)| l.len()), |s| s.line as usize),
+        resume_hint: a.resume_hint,
+        resume_file: a
+            .pending_resume
+            .as_ref()
+            .map(|(p, _)| p.file_name().unwrap_or_default().to_string_lossy().to_string()),
+        busy_path: a.job_path.clone(),
+        message: ui.get_message().into(),
+        message_error: ui.get_message_error(),
+        job_id: a.job_id,
+        load_id: a.load_id,
+        files_rev: a.files_rev,
+        history_rev: a.history_rev,
+    };
+    if let Ok(mut s) = a.shared.lock() {
+        s.update(|n| *n = snap);
+    }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -708,6 +883,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let ui = AppWindow::new()?;
     let (tx, rx) = link::spawn();
+    let (web_tx, web_rx) = std::sync::mpsc::channel::<web::WebReq>();
 
     let console = Rc::new(VecModel::<ConsoleLine>::default());
     ui.set_console(ModelRc::from(console.clone()));
@@ -755,9 +931,27 @@ fn main() -> Result<(), slint::PlatformError> {
         travel: [None; 3],
         homing_dir: 0,
         mpos: [0.0; 3],
+        shared: SharedRef::default(),
+        job_id: 0,
+        web_error: None,
+        load_id: 0,
+        keypad_load: 0,
+        files_rev: 0,
+        history_rev: 0,
+        jog_guard: JogGuard::default(),
+        job_started_at: 0,
+        stop_requested: false,
+        job_starting: false,
     }));
     {
-        let a = app.borrow();
+        let mut a = app.borrow_mut();
+        let port = web::port();
+        if let Err(e) = web::spawn(port, a.shared.clone(), web_tx) {
+            eprintln!("serveur web : {e}");
+            let text = format!("Interface web indisponible : port {port} occupé");
+            set_msg(&ui, &text, true);
+            a.web_error = Some(text);
+        }
         if let Some((p, l)) = &a.pending_resume {
             let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
             ui.set_message(
@@ -855,6 +1049,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 _ => String::new(),
             };
             a.keypad_target = target;
+            a.keypad_load = a.load_id;
             a.keypad_value = current.clone();
             a.keypad_fresh = true;
             ui.set_keypad_title(edit_title(target).into());
@@ -895,14 +1090,15 @@ fn main() -> Result<(), slint::PlatformError> {
         let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move || {
             let ui = weak.unwrap();
-            let (target, text) = {
+            let (target, text, load) = {
                 let a = app.borrow();
-                (a.keypad_target, a.keypad_value.trim().to_string())
+                (a.keypad_target, a.keypad_value.trim().to_string(), a.keypad_load)
             };
             let action = match target {
                 20 => Action::Mdi { line: text },
                 30 => Action::ResumeAt {
                     line: text.parse::<usize>().unwrap_or(0).saturating_sub(1),
+                    load,
                 },
                 _ => {
                     let Ok(value) = text.parse::<f64>() else {
@@ -1048,44 +1244,11 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     // --- Fichiers ---
-    let refresh_files = {
+    refresh_files(&ui, &mut app.borrow_mut());
+    ui.on_refresh_files({
         let (app, weak) = (app.clone(), ui.as_weak());
-        move || {
-            let ui = weak.unwrap();
-            let dirs = gcode_dirs();
-            let mut files = Vec::new();
-            for d in &dirs {
-                if !d.starts_with("/media") {
-                    let _ = std::fs::create_dir_all(d);
-                }
-                scan_files(d, 3, &mut files);
-            }
-            files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-            files.reverse();
-            let entries: Vec<FileEntry> = files
-                .iter()
-                .map(|p| FileEntry {
-                    name: p.file_name().unwrap_or_default().to_string_lossy().to_string().into(),
-                    info: std::fs::metadata(p)
-                        .map(|m| human_size(m.len()))
-                        .unwrap_or_default()
-                        .into(),
-                })
-                .collect();
-            ui.set_files(ModelRc::new(VecModel::from(entries)));
-            ui.set_files_dir(
-                dirs.iter()
-                    .map(|d| d.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("  +  ")
-                    .into(),
-            );
-            ui.set_selected_file(-1);
-            app.borrow_mut().files = files;
-        }
-    };
-    refresh_files();
-    ui.on_refresh_files(refresh_files);
+        move || refresh_files(&weak.unwrap(), &mut app.borrow_mut())
+    });
 
     ui.on_load_file({
         let (app, act) = (app.clone(), act.clone());
@@ -1097,9 +1260,10 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     ui.on_start_job({
-        let act = act.clone();
+        let (app, act) = (app.clone(), act.clone());
         move || {
-            act(Action::StartJob);
+            let load = app.borrow().load_id;
+            act(Action::StartJob { load });
         }
     });
 
@@ -1164,24 +1328,37 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
 
+            let files_dirty = a.shared.lock().map(|mut s| std::mem::take(&mut s.files_dirty)).unwrap_or(false);
+            if files_dirty {
+                refresh_files(&ui, &mut a);
+            }
+            // Demandes du navigateur : mêmes garde-fous que l'écran.
+            while let Ok(r) = web_rx.try_recv() {
+                let res = perform(&ui, &mut a, r.action, Origin::Web).map(|()| a.load_id);
+                let _ = r.reply.send(res);
+            }
+
+            if a.jog_guard.expired(Instant::now()) {
+                let _ = a.tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+                set_msg(&ui, "Déplacement arrêté : le navigateur ne répond plus", true);
+            }
+
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     Ev::Connected(p) => {
                         a.connected = true;
                         ui.set_connected(true);
                         ui.set_port_name(p.clone().into());
-                        match (&a.pending_resume, &a.job) {
-                            (Some((f, l)), None) => {
-                                let name = f.file_name().unwrap_or_default().to_string_lossy().to_string();
-                                set_msg(&ui, &format!("Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.", l + 1), true);
-                            }
-                            _ => set_msg(&ui, &format!("Connecté à {p}"), false),
-                        }
+                        let (text, error) =
+                            connected_msg(a.pending_resume.as_ref(), a.job.is_some(), a.web_error.as_deref(), &p);
+                        set_msg(&ui, &text, error);
                         let _ = a.tx.send(Cmd::Send("$G".into()));
                         let _ = a.tx.send(Cmd::Send("$$".into()));
                     }
                     Ev::Disconnected(why) => {
                         a.connected = false;
+                        a.job_starting = false;
+                        a.jog_guard.stop();
                         a.wpos = None;
                         a.has_wco = false;
                         a.path_dirty = true;
@@ -1267,6 +1444,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             }
                         }
                         let kind = if out { 1 } else if text.starts_with("Erreur") || text.starts_with("Alarme") { 2 } else { 0 };
+                        if let Ok(mut s) = a.shared.lock() {
+                            s.push_console(text.clone(), kind as u8);
+                        }
                         a.console.push(ConsoleLine { text: text.into(), kind });
                         if a.console.row_count() > CONSOLE_MAX {
                             a.console.remove(0);
@@ -1280,6 +1460,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     Ev::JobStarted(total) => {
                         a.job_running = true;
+                        a.job_starting = false;
+                        a.stop_requested = false;
+                        a.job_started_at = unix_now();
+                        a.job_id += 1;
                         a.job_start = Some(Instant::now());
                         a.job_end = None;
                         a.progress = (0, total);
@@ -1323,6 +1507,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_job_running(false);
                         let t = a.job_start.map(|s| fmt_duration(s.elapsed())).unwrap_or_default();
                         set_msg(&ui, &format!("Usinage terminé en {t}"), false);
+                        record_history(&mut a, "terminé", "", None);
                     }
                     Ev::JobAborted(why) => {
                         a.job_running = false;
@@ -1331,11 +1516,14 @@ fn main() -> Result<(), slint::PlatformError> {
                         a.resume_hint = Some(line);
                         if let Some(p) = a.job_path.clone() {
                             save_resume(&p, line);
+                            a.pending_resume = Some((p, line));
                         }
                         ui.set_job_suspended(false);
                         a.job_end = Some(Instant::now());
                         ui.set_job_running(false);
                         set_msg(&ui, &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1), true);
+                        let result = if a.stop_requested { "arrêté" } else { "interrompu" };
+                        record_history(&mut a, result, &why, Some(line + 1));
                     }
                 }
             }
@@ -1398,6 +1586,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if ui.get_page() == 2 {
                 render_path(&ui, &mut a);
             }
+            publish(&ui, &a);
 
             // Branchement à chaud : connexion automatique à l'unique port USB détecté.
             if !a.connected && a.auto_connect && a.last_scan.elapsed() > Duration::from_secs(3) {
@@ -1427,4 +1616,64 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     ui.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_keeps_the_web_server_error_visible() {
+        let msg = "Interface web indisponible : port 80 occupé";
+        let web = Some(msg);
+        assert_eq!(connected_msg(None, false, web, "COM3"), (msg.to_string(), true));
+        assert_eq!(
+            connected_msg(None, false, None, "COM3"),
+            ("Connecté à COM3".to_string(), false)
+        );
+        let pending = (PathBuf::from("/g/boite.nc"), 41);
+        let (text, error) = connected_msg(Some(&pending), false, web, "COM3");
+        assert!(
+            text.starts_with("Usinage de boite.nc interrompu à la ligne 42") && error,
+            "{text}"
+        );
+    }
+
+    /// Chaque bouton de l'écran doit tomber sur l'action qui porte son garde-fou : un texte de `main.slint`
+    /// non reconnu deviendrait `Mdi`, permis pendant un déplacement.
+    #[test]
+    fn screen_buttons_map_to_guarded_actions() {
+        let slint = include_str!("../ui/main.slint");
+        let quoted = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
+        let mut commands = Vec::new();
+        for (i, l) in slint.lines().enumerate() {
+            let Some(arg) = l
+                .split("root.command(")
+                .nth(1)
+                .and_then(|r| r.rsplit_once(')'))
+                .map(|(a, _)| a)
+            else {
+                continue;
+            };
+            if arg.contains("a.name") {
+                commands.extend(["X", "Y", "Z"].map(|a| arg.replace("\" + a.name + \"", a).replace('"', "")));
+            } else if arg.contains('"') {
+                commands.extend(quoted(arg));
+            } else {
+                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus.
+                let list = slint
+                    .lines()
+                    .take(i)
+                    .filter(|f| f.contains(&format!("for {arg} in [")))
+                    .last();
+                commands.extend(quoted(list.expect("valeurs de la boucle")));
+            }
+        }
+        assert!(commands.len() > 15, "{commands:?}");
+        for c in &commands {
+            if let Action::Mdi { .. } = screen_command(c) {
+                assert!(["$$", "$#", "$G", "$I"].contains(&c.as_str()), "{c:?} devient Mdi");
+            }
+        }
+    }
 }

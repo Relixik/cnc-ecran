@@ -1,0 +1,154 @@
+//! State published by the UI thread for the web threads: a snapshot of what the screen shows,
+//! the console tail, and the path of the loaded program.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde::Serialize;
+
+const CONSOLE_KEEP: usize = 500;
+
+#[derive(Clone, Default, PartialEq, Serialize)]
+pub struct Snapshot {
+    pub connected: bool,
+    pub port: String,
+    pub ports: Vec<String>,
+    pub state: String,
+    pub state_label: String,
+    pub state_kind: i32,
+    pub wpos: [f64; 3],
+    pub mpos: [f64; 3],
+    pub wcs: String,
+    pub feed: f64,
+    pub spindle: f64,
+    pub spindle_running: bool,
+    /// Feed, rapid, spindle overrides (%).
+    pub ov: [u32; 3],
+    pub probe_contact: bool,
+    pub check_mode: bool,
+    /// Probe plate, max depth, probe feed, retract (mm, mm/min), spindle speed (rpm).
+    pub settings: [f64; 5],
+    pub macros: Vec<String>,
+    /// Max rates ($110-$112, mm/min) and accelerations ($120-$122, mm/s²) read from GRBL: the browser's file
+    /// durations use them, like the screen's estimate.
+    pub rates: [f32; 3],
+    pub accel: [f32; 3],
+    pub job_name: String,
+    pub job_info: String,
+    pub job_loaded: bool,
+    pub job_running: bool,
+    pub job_suspended: bool,
+    pub tool_change_text: String,
+    pub job_warning: String,
+    pub progress: f32,
+    pub lines_done: usize,
+    pub lines_total: usize,
+    pub elapsed: String,
+    pub left: String,
+    /// Cleaned-line index (as `grbl::clean_gcode_line` keeps them) being executed; the browser draws
+    /// every move of earlier lines as done.
+    pub exec_line: usize,
+    pub resume_hint: Option<usize>,
+    /// Name of the last interrupted program (`reload_resume` loads it again), until a job ends normally.
+    pub resume_file: Option<String>,
+    /// Loaded program (what LANCER machines): the web refuses to delete, rename or overwrite it.
+    pub busy_path: Option<PathBuf>,
+    pub message: String,
+    pub message_error: bool,
+    /// Changes on every program load, so the browser reloads the toolpath.
+    pub job_id: u64,
+    /// Changes on program loads only; the browser sends it back with `start_job` and `resume_at`.
+    pub load_id: u64,
+    /// Changes when the G-code folder changes, so the browser reloads the file list.
+    pub files_rev: u64,
+    pub history_rev: u64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct ConsoleLine {
+    pub seq: u64,
+    pub text: String,
+    /// 0 received, 1 sent, 2 error.
+    pub kind: u8,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    pub snap: Snapshot,
+    pub version: u64,
+    console: VecDeque<ConsoleLine>,
+    next_seq: u64,
+    /// Loaded program, sent as is: the browser parses it, the CB1 does not.
+    pub job_file: Option<PathBuf>,
+    /// Set by the web after a file change: the UI thread refreshes the screen's file list.
+    pub files_dirty: bool,
+}
+
+pub type SharedRef = Arc<Mutex<Shared>>;
+
+impl Shared {
+    pub fn update(&mut self, f: impl FnOnce(&mut Snapshot)) {
+        let before = self.snap.clone();
+        f(&mut self.snap);
+        if self.snap != before {
+            self.version += 1;
+        }
+    }
+
+    pub fn push_console(&mut self, text: String, kind: u8) {
+        self.next_seq += 1;
+        self.console.push_back(ConsoleLine {
+            seq: self.next_seq,
+            text,
+            kind,
+        });
+        if self.console.len() > CONSOLE_KEEP {
+            self.console.pop_front();
+        }
+    }
+
+    pub fn console_since(&self, seq: u64) -> Vec<ConsoleLine> {
+        self.console.iter().filter(|l| l.seq > seq).cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_keeps_500_and_numbers_lines() {
+        let mut s = Shared::default();
+        for i in 0..600 {
+            s.push_console(format!("l{i}"), 0);
+        }
+        let all = s.console_since(0);
+        assert_eq!(all.len(), 500);
+        assert_eq!(all[0].text, "l100");
+        assert_eq!(s.console_since(all[498].seq).len(), 1);
+    }
+
+    #[test]
+    fn snapshot_carries_the_machine_rates_for_file_durations() {
+        let snap = Snapshot {
+            rates: [5000.0, 5000.0, 800.0],
+            accel: [200.0, 200.0, 50.0],
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["rates"], serde_json::json!([5000.0, 5000.0, 800.0]));
+        assert_eq!(json["accel"], serde_json::json!([200.0, 200.0, 50.0]));
+    }
+
+    #[test]
+    fn version_moves_only_on_change() {
+        let mut s = Shared::default();
+        s.update(|n| n.state = "Idle".into());
+        let v = s.version;
+        s.update(|n| n.state = "Idle".into());
+        assert_eq!(s.version, v);
+        s.update(|n| n.state = "Run".into());
+        assert_eq!(s.version, v + 1);
+    }
+}

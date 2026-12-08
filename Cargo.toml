@@ -8,6 +8,7 @@ description = "Interface tactile pour piloter une CNC GRBL (Genmitsu 4040-PRO MA
 serialport = { version = "4.10", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tiny_http = "0.12"
 
 # Sur le CB1 : dessin direct via DRM/KMS + tactile via libinput, sans serveur X.
 [target.'cfg(target_os = "linux")'.dependencies]

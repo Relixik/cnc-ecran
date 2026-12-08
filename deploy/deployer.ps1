@@ -34,6 +34,8 @@ S install -m 644 /tmp/60-cnc-ecran-tty0.rules /etc/udev/rules.d/60-cnc-ecran-tty
 S udevadm control --reload
 S udevadm trigger --subsystem-match=tty
 S systemctl daemon-reload
+# L'interface web de l'écran remplace CNCjs (qui bloquerait aussi le port série).
+S systemctl disable --now cncjs.service
 S systemctl enable cnc-ecran.service
 S systemctl restart cnc-ecran.service
 sleep 2; systemctl is-active cnc-ecran

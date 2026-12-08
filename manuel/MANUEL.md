@@ -88,16 +88,17 @@ Dans ton logiciel de FAO (Fusion, Carbide Create, Easel, Vectric…) :
 1. Post-processeur **GRBL**, unités en **mm**.
 2. Note où se trouve **l'origine du programme** (souvent le **coin avant gauche, dessus
    de la pièce**). C'est là que tu feras le zéro sur la machine.
-3. Exporte le fichier (`.nc`, `.gcode`, `.ngc` ou `.tap`).
+3. Exporte le fichier (`.nc`, `.gcode`, `.ngc`, `.tap`, `.gc` ou `.cnc`).
 
 **Envoyer le fichier sur le CB1** :
 
-1. Ouvre `http://adresse-du-cb1:8000` (CNCjs) sur ton PC.
-2. Widget **Watch Directory** → glisse le fichier (pas « Upload G-code »).
-3. Sur l'écran : **Fichiers** → **ACTUALISER** → il apparaît.
+1. Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau).
+2. Onglet **Fichiers** → glisse le fichier sur la liste (ou bouton **Envoyer…**).
+3. Il apparaît tout seul dans **Fichiers** sur l'écran.
 
-> CNCjs ne sert qu'à **déposer les fichiers**. Ne clique pas sur *Open* dans CNCjs :
-> il ne peut pas utiliser le port USB en même temps que l'écran.
+> Un fichier du même nom existe déjà ? La page propose de le remplacer. Le programme
+> chargé sur l'écran ne peut être ni remplacé, ni renommé, ni supprimé. Détails de la
+> page web : section 8.
 
 ---
 
@@ -223,7 +224,7 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 | Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. **DÉBLOQUER**, puis **ORIGINE**. |
 | **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
-| L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER** ; CNCjs ne doit pas avoir ouvert le port. |
+| L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER**. |
 | Le dessin sort du cadre gris | Mauvais zéro, ou origine du programme différente de celle prévue en FAO. |
 | Le CB1 s'éteint tout seul | Alimentation : utiliser une alimentation 5 V 3 A dédiée. |
 
@@ -244,3 +245,32 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 5. **Fichiers** → **CHARGER** → vérifier la vue 3D (dans le cadre, bonne profondeur)
 6. Broche ON → **DÉMARRER**
 7. Fin → broche OFF → **Z EN HAUT**
+
+---
+
+## 8. Depuis le PC : la page web
+
+Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau). Rien à installer.
+
+- **Fichiers** : glisse tes fichiers G-code sur la liste pour les envoyer. Dossiers,
+  renommer, supprimer, télécharger, trier par date, taille, dimensions ou durée.
+  **Aperçu** montre le parcours en 3D ; **Charger** le prépare sur l'écran, comme
+  depuis l'onglet Fichiers de l'écran. L'onglet **Clé USB** apparaît quand une clé est
+  branchée sur le CB1 (lecture seule : **Copier dans gcodes**).
+- **Suivi** : état, positions, progression, temps restant, vue 3D avec la fraise,
+  console et caméra.
+- **Pilotage** : tout ce que fait l'écran (déplacements, zéros, palpage, origine,
+  broche, macros, lancement, reprise à une ligne, corrections, saisie G-code).
+  Au clavier, souris posée sur le pavé de déplacement : flèches pour X et Y, Page↑ /
+  Page↓ pour Z. Ailleurs dans la page, ces touches font seulement défiler.
+- **Historique** : chaque usinage avec sa durée et sa fin. Un usinage interrompu peut
+  être rechargé et repris à la ligne enregistrée.
+
+Qui a la main ? Les deux, comme Mainsail et KlipperScreen pour une imprimante 3D.
+C'est l'état de la machine qui décide : pendant un usinage, seuls PAUSE, REPRISE, STOP
+et les corrections sont acceptés, d'où qu'ils viennent. Chaque action venue du PC
+s'affiche sur l'écran (« Depuis le PC : … ») pour la personne devant la machine.
+L'écran verrouillé ne bloque pas le PC.
+
+Sécurité : en déplacement continu depuis le PC, si le navigateur se ferme ou perd le
+Wi-Fi, la machine s'arrête en moins d'une seconde.

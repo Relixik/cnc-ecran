@@ -24,15 +24,42 @@ Sur le CB1 : fichiers G-code dans `~/gcodes` (et clés USB sous `/media`).
 Port série détecté automatiquement (`/dev/ttyUSB*`, `/dev/ttyACM*`, 115200 bauds) ;
 `CNC_PORT=/dev/ttyUSB0` pour forcer, `CNC_GCODE_DIR=...` pour un autre dossier.
 
-**Attention :** CNCjs tourne aussi sur le CB1. Un port série ne peut être ouvert
-que par un seul programme : l'écran ou CNCjs, pas les deux en même temps.
+## Interface web
+
+Le programme de l'écran sert aussi une page web, sans rien installer d'autre :
+
+- sur le CB1 : `http://adresse-du-cb1/` (port 80) ;
+- sur le PC : `http://localhost:8000/` pendant `cargo run` ;
+- `CNC_WEB_PORT=...` pour un autre port. Port occupé : l'écran démarre quand même et l'indique.
+
+Fichiers (envoi par glisser-déposer, dossiers, tri, aperçu 3D, clé USB en lecture
+seule), suivi en direct, caméra (`ustreamer`, port 8080), pilotage complet et
+historique des usinages. Pas de mot de passe : réservé au réseau local.
+
+L'écran et la page pilotent la même connexion GRBL avec les mêmes garde-fous
+(`src/actions.rs`) : c'est l'état de la machine qui décide, PAUSE et STOP sont
+toujours acceptés. Une action venue du PC s'affiche sur l'écran (« Depuis le PC : … »).
+
+### Retrait de CNCjs
+
+`deploy\deployer.ps1` arrête et désactive le service `cncjs` (il bloquerait le port
+série). Une fois la page web validée, le supprimer à la main sur le CB1 :
+
+    sudo systemctl disable --now cncjs
+    sudo npm uninstall -g cncjs
+    sudo apt remove nodejs
 
 ## Organisation
 
 - `src/grbl.rs` : analyse du protocole GRBL 1.1 (états, alarmes, erreurs en français)
 - `src/link.rs` : thread de liaison série, envoi par comptage de caractères, arrêt sûr
 - `src/sim.rs`  : simulateur GRBL pour développer sans machine
-- `src/main.rs` : branchement interface ↔ liaison
+- `src/main.rs` : branchement interface ↔ liaison, `perform()` exécute toutes les actions
+- `src/actions.rs` : actions et garde-fous communs à l'écran et au web
+- `src/shared.rs` : état publié pour le web
+- `src/web.rs` : serveur HTTP (tiny_http), SSE, routes ; page dans `web/`
+- `src/files.rs` : dossiers G-code vus du web ; aperçu, dimensions et durées calculés par le navigateur (`web/gcode.js`)
+- `src/history.rs` : historique des usinages (`historique.csv`)
 - `ui/main.slint` : interface
 
 ## Sécurité
@@ -42,3 +69,5 @@ que par un seul programme : l'écran ou CNCjs, pas les deux en même temps.
 - Toute erreur GRBL pendant un usinage arrête l'usinage.
 - Jog continu : distance limitée à 8 s de mouvement si le relâchement du doigt
   n'est pas reçu ; relâcher envoie l'annulation de jog (0x85).
+- Jog continu depuis le web : le navigateur le renouvelle toutes les 250 ms ; sans
+  nouvelle pendant 500 ms (onglet fermé, Wi-Fi coupé), l'annulation est envoyée.

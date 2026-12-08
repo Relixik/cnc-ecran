@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CNC</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+  <span class="brand">CNC</span>
+  <span id="state" class="pill">Déconnecté</span>
+  <select id="ports" title="Port série"></select>
+  <button id="connect" class="ok">CONNECTER</button>
+  <button id="disconnect">DÉCONNECTER</button>
+  <span id="message" class="message"></span>
+  <span class="spacer"></span>
+  <button id="pause" data-icon="pause">PAUSE</button>
+  <button id="resume" data-icon="play">REPRISE</button>
+  <button id="stop" class="danger big" data-icon="stop">STOP</button>
+</header>
+<div id="lost" class="banner" hidden>Connexion perdue avec la machine : nouvel essai en cours…</div>
+
+<main>
+  <aside class="col left">
+    <section class="panel">
+      <h2>Positions <small id="wcs"></small></h2>
+      <div id="axes"></div>
+      <div class="kv"><span>Avance</span><b id="feed">0</b><span>mm/min</span></div>
+      <div class="kv"><span>Broche</span><b id="spindle">0</b><span>tr/min</span></div>
+    </section>
+    <div id="controls"></div>
+  </aside>
+
+  <section class="col center">
+    <section class="panel job">
+      <h2>Usinage <small id="job-name">aucun programme</small></h2>
+      <div id="job-info" class="dim"></div>
+      <div id="job-warning" class="warning" hidden></div>
+      <div id="tool-change" class="info" hidden></div>
+      <div class="row view-bar"><span id="view-title" class="dim">Parcours</span><span class="spacer"></span><span id="view-presets"></span></div>
+      <div id="view" class="view"><canvas></canvas></div>
+      <div class="progress"><div id="bar"></div></div>
+      <div class="row dim">
+        <span id="pct">0 %</span><span id="lines">-</span>
+        <span>écoulé <b id="elapsed">-</b></span><span>reste <b id="left">-</b></span>
+      </div>
+      <div class="row dim">
+        <span>avance <b id="ov-feed">100 %</b></span>
+        <span>rapide <b id="ov-rapid">100 %</b></span>
+        <span>broche <b id="ov-spindle">100 %</b></span>
+      </div>
+      <div id="job-actions" class="row"></div>
+    </section>
+    <section class="panel tabs">
+      <nav id="tabs"></nav>
+      <div id="tab-body"></div>
+    </section>
+  </section>
+
+  <aside class="col right">
+    <section class="panel">
+      <h2>Caméra</h2>
+      <div class="camera"><img id="camera" alt="Caméra"><span id="camera-off" hidden>Caméra indisponible</span></div>
+    </section>
+    <section class="panel console">
+      <h2>Console</h2>
+      <div id="console"></div>
+      <div id="mdi"></div>
+    </section>
+  </aside>
+</main>
+<div id="toast" hidden></div>
+<script src="/icons.js"></script>
+<script src="/gcode.js"></script>
+<script src="/view3d.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
