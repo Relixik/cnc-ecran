@@ -169,20 +169,7 @@ pub fn spawn() -> (Sender<Cmd>, Receiver<Ev>) {
     let (ev_tx, ev_rx) = mpsc::channel();
     thread::Builder::new()
         .name("grbl".into())
-        .spawn(move || {
-            let mut w = Worker {
-                ev: ev_tx,
-                port: None,
-                rx: Vec::new(),
-                pending: VecDeque::new(),
-                inflight: 0,
-                user_q: VecDeque::new(),
-                job: None,
-                last_poll: Instant::now(),
-                stopping: None,
-            };
-            w.run(cmd_rx);
-        })
+        .spawn(move || Worker::new(ev_tx).run(cmd_rx))
         .expect("thread grbl");
     (cmd_tx, ev_rx)
 }
@@ -211,6 +198,20 @@ pub fn list_ports() -> Vec<String> {
 }
 
 impl Worker {
+    fn new(ev: Sender<Ev>) -> Self {
+        Worker {
+            ev,
+            port: None,
+            rx: Vec::new(),
+            pending: VecDeque::new(),
+            inflight: 0,
+            user_q: VecDeque::new(),
+            job: None,
+            last_poll: Instant::now(),
+            stopping: None,
+        }
+    }
+
     fn emit(&self, e: Ev) {
         let _ = self.ev.send(e);
     }
@@ -566,22 +567,90 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures;
+    use crate::sim::{SimLogRef, SimOptions};
 
     fn worker() -> (Worker, Receiver<Ev>) {
         let (tx, rx) = mpsc::channel();
-        let mut w = Worker {
-            ev: tx,
-            port: None,
-            rx: Vec::new(),
-            pending: VecDeque::new(),
-            inflight: 0,
-            user_q: VecDeque::new(),
-            job: None,
-            last_poll: Instant::now(),
-            stopping: None,
-        };
+        let mut w = Worker::new(tx);
         w.open(SIM_PORT);
         (w, rx)
+    }
+
+    /// Surface of the stock, in machine Z; the work zero is set on it at X100 Y100 by `sim_worker`.
+    const STOCK_TOP: f64 = -40.0;
+
+    /// Worker on a simulator built with `opts`, work zero set on the stock; the test reads the simulator's log.
+    fn sim_worker(opts: SimOptions) -> (Worker, Receiver<Ev>, SimLogRef) {
+        let (tx, rx) = mpsc::channel();
+        let log = SimLogRef::default();
+        let mut w = Worker::new(tx);
+        w.port = Some(Box::new(Sim::with(opts, Some(log.clone()))));
+        w.write_rt(b'\n');
+        run_for(&mut w, Duration::from_millis(50));
+        w.handle_cmd(Cmd::Send(format!("G53G0X100Y100Z{STOCK_TOP}")));
+        w.handle_cmd(Cmd::Send("G10L20P1X0Y0Z0".into()));
+        run_for(&mut w, Duration::from_millis(100));
+        *log.lock().unwrap() = Default::default();
+        rx.try_iter().for_each(drop);
+        (w, rx, log)
+    }
+
+    fn fast() -> SimOptions {
+        SimOptions {
+            speed: 1000.0,
+            surface: Box::new(|_, _| STOCK_TOP),
+            ..Default::default()
+        }
+    }
+
+    /// Runs until the job ends (done or aborted) and returns every event.
+    fn run_job(w: &mut Worker, rx: &Receiver<Ev>, limit: Duration) -> Vec<Ev> {
+        let t = Instant::now();
+        let mut evs = Vec::new();
+        while t.elapsed() < limit {
+            w.pump().unwrap();
+            evs.extend(rx.try_iter());
+            if evs.iter().any(|e| matches!(e, Ev::JobDone | Ev::JobAborted(_))) {
+                break;
+            }
+        }
+        evs
+    }
+
+    fn aborts(evs: &[Ev]) -> Vec<&str> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Ev::JobAborted(m) => Some(m.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Real-size files through the link: every line reaches GRBL once, in order, without overflowing its
+    /// 128-byte receive buffer.
+    #[test]
+    fn real_files_stream_without_loss_or_overflow() {
+        for (name, text) in [
+            ("isolation", fixtures::pcb_isolation()),
+            ("perçage", fixtures::drilling()),
+            ("détourage", fixtures::contour()),
+        ] {
+            let (mut w, rx, log) = sim_worker(fast());
+            let lines = fixtures::cleaned(&text);
+            w.handle_cmd(Cmd::StartJob(lines.clone()));
+            let evs = run_job(&mut w, &rx, Duration::from_secs(30));
+            let done = evs.iter().any(|e| matches!(e, Ev::JobDone));
+            assert!(done, "{name} : usinage non terminé {:?}", aborts(&evs));
+            let l = log.lock().unwrap();
+            assert_eq!(l.lines, lines, "{name} : lignes perdues, doublées ou modifiées");
+            assert!(
+                !l.overflow && l.max_rx <= 127,
+                "{name} : tampon dépassé ({} octets)",
+                l.max_rx
+            );
+            assert!(l.max_rx > 100, "{name} : tampon sous-utilisé ({} octets)", l.max_rx);
+        }
     }
 
     fn run_for(w: &mut Worker, d: Duration) {

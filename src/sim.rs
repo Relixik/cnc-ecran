@@ -1,14 +1,79 @@
 //! Simulateur GRBL 1.1 minimal, pour développer l'interface sans machine.
 //! Il se comporte comme un port série : on lui écrit des octets, il répond.
+//!
+//! Comme la vraie carte : tampon de réception de 128 octets (127 utilisables), lignes de 79 caractères au plus,
+//! WCO et Ov seulement dans un rapport sur dix, `Pn:P` quand la sonde touche, palpage sur une surface donnée,
+//! codes non supportés refusés (`error:20`). Les tests lisent ce qu'il a reçu et exécuté dans un `SimLog`.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PLANNER: usize = 15;
 const RAPID: f64 = 3000.0;
 /// Course de la 4040-PRO MAX (mm), espace machine négatif comme GRBL.
 const TRAVEL: [f64; 3] = [400.0, 400.0, 75.0];
+/// Tampon circulaire de 128 octets : une case reste toujours vide.
+const RX_USABLE: usize = 127;
+/// `LINE_BUFFER_SIZE` de GRBL (80) moins la fin de ligne.
+const LINE_MAX: usize = 79;
+/// GRBL n'ajoute WCO et Ov qu'à certains rapports.
+const WCO_EVERY: u32 = 10;
+const OV_EVERY: u32 = 10;
+const WELCOME: &str = "Grbl 1.1h ['$' for help]";
+
+/// Codes G (×10) et M acceptés par GRBL 1.1.
+const G_CODES: &[i32] = &[
+    0, 10, 20, 30, 40, 100, 170, 180, 190, 200, 210, 280, 281, 300, 301, 382, 383, 384, 385, 400, 431, 490, 530, 540,
+    550, 560, 570, 580, 590, 610, 800, 900, 910, 911, 920, 921, 930, 940,
+];
+const M_CODES: &[i32] = &[0, 1, 2, 3, 4, 5, 7, 8, 9, 30, 56];
+
+/// Hauteur de la surface palpée (Z machine) selon X et Y machine.
+pub type Surface = Box<dyn Fn(f64, f64) -> f64 + Send>;
+
+pub struct SimOptions {
+    /// Démarrage de la carte (chargeur d'amorçage) : octets reçus perdus, puis message d'accueil.
+    pub boot: Duration,
+    /// Accélération du temps (1 = temps réel).
+    pub speed: f64,
+    pub surface: Surface,
+}
+
+impl Default for SimOptions {
+    fn default() -> Self {
+        SimOptions {
+            boot: Duration::ZERO,
+            speed: 1.0,
+            surface: Box::new(|_, _| -10.0),
+        }
+    }
+}
+
+/// Mouvement exécuté : cible machine, avance (mm/min), rapide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimMove {
+    pub target: [f64; 3],
+    pub feed: f64,
+    pub rapid: bool,
+}
+
+/// Ce que le simulateur a reçu et fait, lu par les tests.
+#[derive(Default, Debug)]
+pub struct SimLog {
+    /// Lignes reçues complètes, dans l'ordre (hors commandes temps réel).
+    pub lines: Vec<String>,
+    pub moves: Vec<SimMove>,
+    /// Occupation maximale du tampon de réception (octets).
+    pub max_rx: usize,
+    /// Un octet est arrivé tampon plein : GRBL l'aurait perdu.
+    pub overflow: bool,
+    /// Carte figée : plus aucune réponse.
+    pub frozen: bool,
+}
+
+pub type SimLogRef = Arc<Mutex<SimLog>>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum MoveKind {
@@ -28,6 +93,8 @@ pub struct Sim {
     out: VecDeque<u8>,
     inp: Vec<u8>,
     lines: VecDeque<String>,
+    /// Octets occupés dans le tampon de réception.
+    rx: usize,
     pos: [f64; 3],
     planned: [f64; 3],
     wco: [f64; 3],
@@ -36,20 +103,33 @@ pub struct Sim {
     alarm: bool,
     check: bool,
     absolute: bool,
-    motion: u8,
+    inches: bool,
+    /// Mode de mouvement modal, G×10 (0, 10, 20, 30, 382…).
+    motion: i32,
     feed: f64,
     spindle: f64,
     ov_feed: u32,
     ov_spindle: u32,
+    wco_count: u32,
+    ov_count: u32,
     last: Instant,
+    boot_until: Option<Instant>,
+    speed: f64,
+    surface: Surface,
+    log: Option<SimLogRef>,
 }
 
 impl Sim {
     pub fn new() -> Self {
+        Self::with(SimOptions::default(), None)
+    }
+
+    pub fn with(opts: SimOptions, log: Option<SimLogRef>) -> Self {
         let mut s = Sim {
             out: VecDeque::new(),
             inp: Vec::new(),
             lines: VecDeque::new(),
+            rx: 0,
             pos: [0.0; 3],
             planned: [0.0; 3],
             wco: [0.0; 3],
@@ -58,21 +138,64 @@ impl Sim {
             alarm: false,
             check: false,
             absolute: true,
+            inches: false,
             motion: 0,
             feed: 0.0,
             spindle: 0.0,
             ov_feed: 100,
             ov_spindle: 100,
+            wco_count: 0,
+            ov_count: 0,
             last: Instant::now(),
+            boot_until: None,
+            speed: opts.speed,
+            surface: opts.surface,
+            log,
         };
-        s.say("");
-        s.say("Grbl 1.1h ['$' for help]");
+        if opts.boot.is_zero() {
+            s.welcome();
+        } else {
+            s.boot_until = Some(Instant::now() + opts.boot);
+        }
         s
+    }
+
+    fn welcome(&mut self) {
+        self.say("");
+        self.say(WELCOME);
+    }
+
+    fn record(&self, f: impl FnOnce(&mut SimLog)) {
+        if let Some(mut l) = self.log.as_ref().and_then(|l| l.lock().ok()) {
+            f(&mut l);
+        }
+    }
+
+    fn frozen(&self) -> bool {
+        self.log.as_ref().and_then(|l| l.lock().ok()).is_some_and(|l| l.frozen)
+    }
+
+    /// Vrai tant que la carte démarre ; envoie le message d'accueil à la fin du démarrage.
+    fn booting(&mut self) -> bool {
+        match self.boot_until {
+            Some(t) if Instant::now() < t => true,
+            Some(_) => {
+                self.boot_until = None;
+                self.last = Instant::now();
+                self.welcome();
+                false
+            }
+            None => false,
+        }
     }
 
     fn say(&mut self, s: &str) {
         self.out.extend(s.as_bytes());
         self.out.extend(b"\r\n");
+    }
+
+    fn touching(&self) -> bool {
+        self.pos[2] <= (self.surface)(self.pos[0], self.pos[1]) + 1e-9
     }
 
     fn state(&self) -> &'static str {
@@ -95,7 +218,7 @@ impl Sim {
 
     fn advance(&mut self) {
         let now = Instant::now();
-        let mut dt = (now - self.last).as_secs_f64();
+        let mut dt = (now - self.last).as_secs_f64() * self.speed;
         self.last = now;
         if self.hold {
             return;
@@ -130,25 +253,34 @@ impl Sim {
 
     fn status(&mut self) {
         let p = self.pos;
-        let w = self.wco;
         let f = match self.moves.front() {
             Some(m) if !self.hold => m.feed,
             _ => 0.0,
         };
-        let s = format!(
-            "<{}|MPos:{:.3},{:.3},{:.3}|FS:{:.0},{:.0}|WCO:{:.3},{:.3},{:.3}|Ov:{},100,{}>",
+        let mut s = format!(
+            "<{}|MPos:{:.3},{:.3},{:.3}|FS:{:.0},{:.0}",
             self.state(),
             p[0],
             p[1],
             p[2],
             f,
-            self.spindle,
-            w[0],
-            w[1],
-            w[2],
-            self.ov_feed,
-            self.ov_spindle
+            self.spindle
         );
+        if self.touching() {
+            s += "|Pn:P";
+        }
+        if self.wco_count == 0 {
+            let w = self.wco;
+            s += &format!("|WCO:{:.3},{:.3},{:.3}", w[0], w[1], w[2]);
+            self.wco_count = WCO_EVERY;
+        } else if self.ov_count == 0 {
+            s += &format!("|Ov:{},100,{}", self.ov_feed, self.ov_spindle);
+            self.ov_count = OV_EVERY;
+        } else {
+            self.ov_count -= 1;
+        }
+        self.wco_count = self.wco_count.saturating_sub(1);
+        s.push('>');
         self.say(&s);
     }
 
@@ -157,14 +289,20 @@ impl Sim {
         self.moves.clear();
         self.lines.clear();
         self.inp.clear();
+        self.rx = 0;
         self.hold = false;
+        self.check = false;
         self.planned = self.pos;
         self.spindle = 0.0;
+        self.absolute = true;
+        self.inches = false;
+        self.motion = 0;
+        self.wco_count = 0;
+        self.ov_count = 0;
         if was_moving {
             self.alarm = true;
         }
-        self.say("");
-        self.say("Grbl 1.1h ['$' for help]");
+        self.welcome();
         if was_moving {
             self.say("ALARM:3");
         }
@@ -192,9 +330,30 @@ impl Sim {
             0x99 => self.ov_spindle = 100,
             0x9A => self.ov_spindle = (self.ov_spindle + 10).min(200),
             0x9B => self.ov_spindle = self.ov_spindle.saturating_sub(10).max(10),
+            // GRBL ignore les autres octets étendus.
+            b if b >= 0x80 => {}
             _ => return false,
         }
+        if (0x90..=0x9D).contains(&b) {
+            self.ov_count = 0;
+        }
         true
+    }
+
+    /// Retire espaces et commentaires comme GRBL, en majuscules.
+    fn strip(raw: &str) -> String {
+        let mut out = String::new();
+        let mut paren = false;
+        for c in raw.chars() {
+            match c {
+                '(' => paren = true,
+                ')' => paren = false,
+                ';' if !paren => break,
+                _ if paren || c.is_whitespace() => {}
+                c => out.push(c.to_ascii_uppercase()),
+            }
+        }
+        out
     }
 
     fn words(line: &str) -> Vec<(char, f64)> {
@@ -203,17 +362,13 @@ impl Sim {
         let mut i = 0;
         while i < b.len() {
             let c = b[i];
-            if c.is_ascii_alphabetic() {
-                let mut j = i + 1;
-                while j < b.len() && (b[j].is_ascii_digit() || b[j] == '.' || b[j] == '-' || b[j] == '+') {
-                    j += 1;
-                }
-                let v: String = b[i + 1..j].iter().collect();
-                out.push((c, v.parse().unwrap_or(f64::NAN)));
-                i = j;
-            } else {
-                i += 1;
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_digit() || b[j] == '.' || b[j] == '-' || b[j] == '+') {
+                j += 1;
             }
+            let v: String = b[i + 1..j].iter().collect();
+            out.push((c, v.parse().unwrap_or(f64::NAN)));
+            i = j;
         }
         out
     }
@@ -230,15 +385,23 @@ impl Sim {
         Some(t)
     }
 
+    fn axis(c: char) -> Option<usize> {
+        match c {
+            'X' => Some(0),
+            'Y' => Some(1),
+            'Z' => Some(2),
+            _ => None,
+        }
+    }
+
     /// Exécute une ligne et renvoie le code d'erreur éventuel.
     fn exec(&mut self, raw: &str) -> Result<(), u32> {
-        let line: String = raw
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect::<String>()
-            .to_ascii_uppercase();
+        let line = Self::strip(raw);
         if line.is_empty() {
             return Ok(());
+        }
+        if line.len() > LINE_MAX {
+            return Err(11);
         }
         if let Some(rest) = line.strip_prefix('$') {
             return self.dollar(rest);
@@ -247,59 +410,66 @@ impl Sim {
             return Err(9);
         }
         let w = Self::words(&line);
+        for &(c, v) in &w {
+            if !"GMXYZFSTPLNIJKR".contains(c) {
+                return Err(if c.is_ascii_alphabetic() { 20 } else { 1 });
+            }
+            if v.is_nan() {
+                return Err(2);
+            }
+            let code = (v * 10.0).round() as i32;
+            if (c == 'G' && !G_CODES.contains(&code))
+                || (c == 'M' && (code % 10 != 0 || !M_CODES.contains(&(code / 10))))
+            {
+                return Err(20);
+            }
+        }
+        let gs: Vec<i32> = w
+            .iter()
+            .filter(|&&(c, _)| c == 'G')
+            .map(|&(_, v)| (v * 10.0).round() as i32)
+            .collect();
         let mut target = self.planned;
         let mut has_axis = false;
-        let mut g10 = false;
-        let mut rel = !self.absolute;
-        // G53 : coordonnées machine pour cette ligne
-        let machine = w.iter().any(|&(c, v)| c == 'G' && v as i32 == 53);
-        for &(c, v) in &w {
-            match (c, v as i32) {
-                ('G', 0) => self.motion = 0,
-                ('G', 1) | ('G', 2) | ('G', 3) => self.motion = 1,
-                ('G', 90) => {
-                    self.absolute = true;
-                    rel = false;
-                }
-                ('G', 91) => {
-                    self.absolute = false;
-                    rel = true;
-                }
-                ('G', 10) => g10 = true,
-                ('G', 38) => return self.probe(&w, rel),
-                ('G', 28) => {
+        for &g in &gs {
+            match g {
+                0 | 10 | 20 | 30 | 382 | 383 | 384 | 385 | 800 => self.motion = g,
+                900 => self.absolute = true,
+                910 => self.absolute = false,
+                200 => self.inches = true,
+                210 => self.inches = false,
+                280 => {
                     target = [0.0; 3];
                     has_axis = true;
                 }
-                ('M', 3) | ('M', 4) => {}
-                ('M', 5) => self.spindle = 0.0,
                 _ => {}
             }
-            if c == 'F' {
-                self.feed = v;
-            }
-            if c == 'S' {
-                self.spindle = v;
+        }
+        let scale = if self.inches { 25.4 } else { 1.0 };
+        for &(c, v) in &w {
+            match (c, (v * 10.0).round() as i32) {
+                ('M', 50) => self.spindle = 0.0,
+                ('F', _) => self.feed = v * scale,
+                ('S', _) => self.spindle = v,
+                _ => {}
             }
         }
-        let axis = |c: char| match c {
-            'X' => Some(0),
-            'Y' => Some(1),
-            'Z' => Some(2),
-            _ => None,
-        };
-        if g10 {
-            // G10 L20 P1 X.. : la position actuelle devient la valeur donnée.
+        // G10 L20 et G92 : la position actuelle devient la valeur donnée.
+        if gs.contains(&100) || gs.contains(&920) {
             for &(c, v) in &w {
-                if let Some(i) = axis(c) {
-                    self.wco[i] = self.planned[i] - v;
+                if let Some(i) = Self::axis(c) {
+                    self.wco[i] = self.planned[i] - v * scale;
                 }
             }
+            self.wco_count = 0;
             return Ok(());
         }
+        let machine = gs.contains(&530);
+        let rel = !self.absolute;
         for &(c, v) in &w {
-            if let Some(i) = axis(c) {
+            if let Some(i) = Self::axis(c) {
                 has_axis = true;
+                let v = v * scale;
                 target[i] = if rel {
                     self.planned[i] + v
                 } else if machine {
@@ -309,56 +479,80 @@ impl Sim {
                 };
             }
         }
-        if has_axis && self.check {
+        if !has_axis || self.motion == 800 {
             return Ok(());
         }
-        if has_axis {
-            let feed = if self.motion == 0 { RAPID } else { self.feed };
-            if feed <= 0.0 {
-                return Err(22);
-            }
-            let Some(t) = Self::clamp(target) else { return Err(15) };
-            self.moves.push_back(Move {
+        if (382..=385).contains(&self.motion) {
+            return self.probe(target[2]);
+        }
+        if self.check {
+            return Ok(());
+        }
+        let feed = if self.motion == 0 { RAPID } else { self.feed };
+        if feed <= 0.0 {
+            return Err(22);
+        }
+        let Some(t) = Self::clamp(target) else { return Err(15) };
+        self.moves.push_back(Move {
+            target: t,
+            feed,
+            kind: MoveKind::Normal,
+        });
+        self.record(|l| {
+            l.moves.push(SimMove {
                 target: t,
                 feed,
-                kind: MoveKind::Normal,
-            });
-            self.planned = t;
-        }
+                rapid: self.motion == 0,
+            })
+        });
+        self.planned = t;
         Ok(())
     }
 
-    fn probe(&mut self, w: &[(char, f64)], rel: bool) -> Result<(), u32> {
-        let (mut feed, mut z) = (self.feed, None);
-        for &(c, v) in w {
-            match c {
-                'F' => feed = v,
-                'Z' => z = Some(if rel { self.planned[2] + v } else { v + self.wco[2] }),
-                _ => {}
-            }
+    /// Palpage vers le bas (G38.2 / G38.3) jusqu'à `target` (Z machine) ; G38.4/5 ne sont pas simulés.
+    fn probe(&mut self, target: f64) -> Result<(), u32> {
+        if self.motion >= 384 {
+            return Err(20);
         }
-        let Some(target) = z else { return Err(26) };
-        let contact = self.planned[2] - 10.0;
-        let mut t = self.planned;
-        if target <= contact && contact >= -TRAVEL[2] {
-            t[2] = contact;
-            self.moves.push_back(Move {
+        if self.feed <= 0.0 {
+            return Err(22);
+        }
+        // GRBL termine d'abord les mouvements en attente ; le simulateur y saute directement.
+        self.pos = self.planned;
+        self.moves.clear();
+        if self.check {
+            return Ok(());
+        }
+        if self.touching() {
+            self.alarm = true;
+            self.say("ALARM:4");
+            return Ok(());
+        }
+        let surface = (self.surface)(self.pos[0], self.pos[1]);
+        let found = target <= surface;
+        self.pos[2] = if found { surface } else { target };
+        self.planned = self.pos;
+        let feed = self.feed;
+        let t = self.pos;
+        self.record(|l| {
+            l.moves.push(SimMove {
                 target: t,
                 feed,
-                kind: MoveKind::Normal,
-            });
-            self.planned = t;
-            // Probe bloquant : on termine le mouvement avant de répondre.
-            self.pos = t;
-            self.moves.clear();
-            self.say(&format!("[PRB:{:.3},{:.3},{:.3}:1]", t[0], t[1], t[2]));
-            Ok(())
-        } else {
+                rapid: false,
+            })
+        });
+        if !found && self.motion == 382 {
             self.alarm = true;
-            self.moves.clear();
             self.say("ALARM:5");
-            Err(9)
         }
+        self.say(&format!(
+            "[PRB:{:.3},{:.3},{:.3}:{}]",
+            t[0],
+            t[1],
+            t[2],
+            u8::from(found)
+        ));
+        Ok(())
     }
 
     fn dollar(&mut self, rest: &str) -> Result<(), u32> {
@@ -386,7 +580,6 @@ impl Sim {
             "C" => {
                 if self.check {
                     // Sortie du mode test : GRBL fait un reset
-                    self.check = false;
                     self.say("[MSG:Disabled]");
                     self.say("ok");
                     self.reset();
@@ -404,8 +597,9 @@ impl Sim {
                 self.say("[OPT:V,15,128]");
             }
             "G" => self.say(&format!(
-                "[GC:G{} G54 G17 G21 G{} G94 M5 M9 T0 F{} S{}]",
-                self.motion,
+                "[GC:G{} G54 G17 G{} G{} G94 M5 M9 T0 F{} S{}]",
+                self.motion as f64 / 10.0,
+                if self.inches { 20 } else { 21 },
                 if self.absolute { 90 } else { 91 },
                 self.feed,
                 self.spindle
@@ -416,6 +610,9 @@ impl Sim {
             }
             "$" => {
                 for s in [
+                    "$10=1",
+                    "$20=0",
+                    "$21=0",
                     "$22=1",
                     "$23=3",
                     "$100=800.000",
@@ -468,7 +665,12 @@ impl Sim {
     fn process_lines(&mut self) {
         while self.moves.len() < PLANNER {
             let Some(l) = self.lines.pop_front() else { break };
-            match self.exec(&l) {
+            self.rx = self.rx.saturating_sub(l.len() + 1);
+            let text = l.trim().to_string();
+            if !text.is_empty() {
+                self.record(|log| log.lines.push(text.clone()));
+            }
+            match self.exec(&text) {
                 Ok(()) => self.say("ok"),
                 Err(u32::MAX) => {}
                 Err(n) => self.say(&format!("error:{n}")),
@@ -479,6 +681,10 @@ impl Sim {
 
 impl Read for Sim {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.frozen() || self.booting() {
+            std::thread::sleep(Duration::from_millis(10));
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         self.advance();
         self.process_lines();
         if self.out.is_empty() {
@@ -495,16 +701,26 @@ impl Read for Sim {
 
 impl Write for Sim {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.frozen() || self.booting() {
+            return Ok(buf.len());
+        }
         self.advance();
         for &b in buf {
             if self.realtime(b) {
                 continue;
             }
+            if self.rx >= RX_USABLE {
+                self.record(|l| l.overflow = true);
+                continue;
+            }
+            self.rx += 1;
+            let rx = self.rx;
+            self.record(|l| l.max_rx = l.max_rx.max(rx));
             if b == b'\n' {
-                let l = String::from_utf8_lossy(&self.inp).trim().to_string();
+                let l = String::from_utf8_lossy(&self.inp).to_string();
                 self.inp.clear();
                 self.lines.push_back(l);
-            } else if b != b'\r' {
+            } else {
                 self.inp.push(b);
             }
         }
@@ -526,6 +742,13 @@ mod tests {
             out.push_str(&String::from_utf8_lossy(&buf[..n]));
         }
         out
+    }
+
+    fn logged(opts: SimOptions) -> (Sim, SimLogRef) {
+        let log = SimLogRef::default();
+        let mut s = Sim::with(opts, Some(log.clone()));
+        drain(&mut s);
+        (s, log)
     }
 
     #[test]
@@ -567,5 +790,86 @@ G10L20P1Z20
         assert!(drain(&mut s).contains("error:15"));
         s.write_all(b"G0Z5\n").unwrap();
         assert!(drain(&mut s).contains("error:15"));
+    }
+
+    /// Plus de 127 octets non lus : GRBL perd les suivants, le journal le signale.
+    #[test]
+    fn rx_buffer_overflow_is_detected() {
+        let (mut s, log) = logged(SimOptions::default());
+        // Planification pleine : les lignes restent dans le tampon de réception.
+        for i in 0..PLANNER {
+            s.write_all(format!("G1X{}F10\n", i + 1).as_bytes()).unwrap();
+            drain(&mut s);
+        }
+        s.write_all(&[b'G'; RX_USABLE]).unwrap();
+        assert!(!log.lock().unwrap().overflow);
+        s.write_all(b"\n").unwrap();
+        let l = log.lock().unwrap();
+        assert!(l.overflow);
+        assert_eq!(l.max_rx, RX_USABLE);
+    }
+
+    #[test]
+    fn grbl_limits_and_unsupported_codes() {
+        let mut s = Sim::new();
+        drain(&mut s);
+        let long = format!("G1X1{}F100\n", "0".repeat(80));
+        s.write_all(long.as_bytes()).unwrap();
+        assert!(drain(&mut s).contains("error:11"));
+        for (line, code) in [("M6T2\n", "error:20"), ("G41X1\n", "error:20"), ("G1X\n", "error:2")] {
+            s.write_all(line.as_bytes()).unwrap();
+            assert!(drain(&mut s).contains(code), "{line}");
+        }
+        s.write_all(b"G0 Z-1 (commentaire) ; fin\n").unwrap();
+        assert!(drain(&mut s).contains("ok"));
+    }
+
+    /// Octets envoyés pendant le démarrage perdus, puis message d'accueil.
+    #[test]
+    fn boot_drops_bytes_then_welcomes() {
+        let (mut s, log) = logged(SimOptions {
+            boot: Duration::from_millis(100),
+            ..Default::default()
+        });
+        s.write_all(b"$$\n?").unwrap();
+        assert_eq!(drain(&mut s), "");
+        std::thread::sleep(Duration::from_millis(120));
+        let out = drain(&mut s);
+        assert!(out.contains("Grbl 1.1h") && !out.contains("$130"), "{out}");
+        assert!(log.lock().unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn wco_and_ov_are_periodic() {
+        let mut s = Sim::new();
+        drain(&mut s);
+        let reports: Vec<String> = (0..12)
+            .map(|_| {
+                s.write_all(b"?").unwrap();
+                drain(&mut s)
+            })
+            .collect();
+        assert!(reports[0].contains("WCO:") && !reports[1].contains("WCO:"));
+        assert!(reports[1].contains("Ov:"));
+        assert_eq!(reports.iter().filter(|r| r.contains("WCO:")).count(), 2);
+    }
+
+    /// Palpage sur un plan incliné : le contact dépend de X ; sonde déjà en contact : alarme 4.
+    #[test]
+    fn probe_follows_the_surface() {
+        let (mut s, _) = logged(SimOptions {
+            surface: Box::new(|x, _| -10.0 + 0.01 * x),
+            ..Default::default()
+        });
+        s.write_all(b"G0X50\nG91G38.2Z-30F50\n").unwrap();
+        let out = drain(&mut s);
+        assert!(out.contains("[PRB:50.000,0.000,-9.500:1]"), "{out}");
+        s.write_all(b"?").unwrap();
+        assert!(drain(&mut s).contains("Pn:P"));
+        s.write_all(b"G38.2Z-1F50\n").unwrap();
+        assert!(drain(&mut s).contains("ALARM:4"));
+        s.write_all(b"$X\nG90G0Z-1\nG91G38.2Z-2F50\n").unwrap();
+        let out = drain(&mut s);
+        assert!(out.contains("ALARM:5") && out.contains(":0]"), "{out}");
     }
 }

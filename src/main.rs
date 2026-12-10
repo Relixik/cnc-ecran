@@ -1,5 +1,7 @@
 mod actions;
 mod files;
+#[cfg(test)]
+mod fixtures;
 mod grbl;
 mod history;
 mod link;
