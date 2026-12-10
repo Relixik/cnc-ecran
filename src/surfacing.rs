@@ -1,0 +1,204 @@
+//! Surfacing program: flattens the top of a part, row after row along X, in passes down to the depth.
+//!
+//! Origin X0 Y0 at the front left corner of the zone, Z0 on the highest point of the part. The tool centre
+//! sweeps the whole zone and goes past each X end by its radius plus 1 mm, so it plunges outside the part.
+
+use crate::settings::fmt_num;
+
+/// Above this, a pass is plunged at this feed (mm/min).
+const PLUNGE_MAX: f64 = 300.0;
+const SAFE_Z: f64 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Surfacing {
+    /// Zone (mm).
+    pub x: f64,
+    pub y: f64,
+    /// Tool diameter (mm).
+    pub tool: f64,
+    /// Overlap between rows, % of the diameter.
+    pub overlap: f64,
+    /// Total depth and depth per pass (mm).
+    pub depth: f64,
+    pub pass: f64,
+    /// Cutting feed (mm/min).
+    pub feed: f64,
+    /// Spindle speed sent with M3 (the router's dial sets the real speed).
+    pub spindle: f64,
+}
+
+impl Surfacing {
+    fn check(&self) -> Result<(), String> {
+        let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && (lo..=hi).contains(&v);
+        if !ok(self.x, 1.0, 400.0) || !ok(self.y, 1.0, 400.0) {
+            return Err("Zone de 1 à 400 mm de côté".into());
+        }
+        if !ok(self.tool, 1.0, 50.0) {
+            return Err("Diamètre de fraise de 1 à 50 mm".into());
+        }
+        if !ok(self.overlap, 10.0, 90.0) {
+            return Err("Recouvrement de 10 à 90 %".into());
+        }
+        if !ok(self.depth, 0.05, 20.0) || !ok(self.pass, 0.05, 5.0) {
+            return Err("Profondeur de 0,05 à 20 mm, passes de 0,05 à 5 mm".into());
+        }
+        if !ok(self.feed, 50.0, 5000.0) {
+            return Err("Avance de 50 à 5000 mm/min".into());
+        }
+        Ok(())
+    }
+
+    /// Y of each row, evenly spaced, at most the allowed step apart.
+    fn rows(&self) -> Vec<f64> {
+        let step = self.tool * (1.0 - self.overlap / 100.0);
+        let n = (self.y / step).ceil() as usize + 1;
+        (0..n).map(|r| self.y * r as f64 / (n - 1) as f64).collect()
+    }
+
+    fn passes(&self) -> Vec<f64> {
+        let n = (self.depth / self.pass - 1e-9).ceil().max(1.0) as usize;
+        (1..=n).map(|k| -(k as f64 * self.pass).min(self.depth)).collect()
+    }
+
+    pub fn program(&self) -> Result<Vec<String>, String> {
+        self.check()?;
+        let lead = self.tool / 2.0 + 1.0;
+        let (x0, x1) = (-lead, self.x + lead);
+        let plunge = (self.feed / 3.0).min(PLUNGE_MAX);
+        let passes = self.passes();
+        let n = |v: f64| fmt_num(v);
+        let mut out = vec![
+            format!(
+                "(Surfacage {} x {} mm, fraise {} mm, recouvrement {} %)",
+                n(self.x),
+                n(self.y),
+                n(self.tool),
+                n(self.overlap)
+            ),
+            format!(
+                "(Profondeur {} mm en {} passes, avance {} mm/min)",
+                n(self.depth),
+                passes.len(),
+                n(self.feed)
+            ),
+            "(Origine : coin avant gauche, Z0 : point le plus haut de la piece)".into(),
+            "G21 G90 G17".into(),
+            format!("G0 Z{}", n(SAFE_Z)),
+            format!("M3 S{}", n(self.spindle)),
+            "G4 P3".into(),
+        ];
+        for z in passes {
+            out.push(format!("G0 X{} Y0", n(x0)));
+            out.push(format!("G1 Z{} F{}", n(z), n(plunge)));
+            for (r, y) in self.rows().into_iter().enumerate() {
+                if r > 0 {
+                    out.push(format!("G1 Y{} F{}", n(y), n(self.feed)));
+                }
+                let x = if r % 2 == 0 { x1 } else { x0 };
+                out.push(format!("G1 X{} F{}", n(x), n(self.feed)));
+            }
+            out.push(format!("G0 Z{}", n(SAFE_Z)));
+        }
+        out.extend(["M5".into(), "G0 X0 Y0".into()]);
+        Ok(out)
+    }
+
+    /// Cutting length (mm) and duration (s), approaches left out.
+    pub fn estimate(&self) -> (f64, f64) {
+        let rows = self.rows().len() as f64;
+        let len = (self.x + self.tool + 2.0) * rows + self.y;
+        let total = len * self.passes().len() as f64;
+        (total, total / self.feed * 60.0)
+    }
+
+    pub fn file_name(&self) -> String {
+        let n = |v: f64| fmt_num(v).replace('.', "_");
+        format!("surfacage-{}x{}.nc", n(self.x), n(self.y))
+    }
+
+    /// One line for the screen and the web.
+    pub fn summary(&self) -> String {
+        if let Err(e) = self.check() {
+            return e;
+        }
+        let (_, secs) = self.estimate();
+        let plural = |n: usize| if n > 1 { "s" } else { "" };
+        let (rows, passes) = (self.rows().len(), self.passes().len());
+        format!(
+            "{rows} rangée{} × {passes} passe{}  ·  ≈ {} min  ·  fichier {}",
+            plural(rows),
+            plural(passes),
+            (secs / 60.0).ceil(),
+            self.file_name()
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gcode::Tracker;
+
+    fn job() -> Surfacing {
+        Surfacing {
+            x: 100.0,
+            y: 50.0,
+            tool: 20.0,
+            overlap: 40.0,
+            depth: 1.2,
+            pass: 0.5,
+            feed: 1200.0,
+            spindle: 10000.0,
+        }
+    }
+
+    #[test]
+    fn rows_cover_the_zone_and_passes_reach_the_depth() {
+        let s = job();
+        let rows = s.rows();
+        assert_eq!(rows.first(), Some(&0.0));
+        assert_eq!(rows.last(), Some(&50.0));
+        assert!(rows.windows(2).all(|w| w[1] - w[0] <= 12.0 + 1e-9), "{rows:?}");
+        assert_eq!(s.passes(), [-0.5, -1.0, -1.2]);
+        assert_eq!(Surfacing { depth: 1.0, ..s }.passes(), [-0.5, -1.0]);
+    }
+
+    #[test]
+    fn program_plunges_outside_and_sweeps_past_both_ends() {
+        let s = job();
+        let prog = s.program().unwrap();
+        let lines: Vec<String> = prog.iter().filter_map(|l| crate::grbl::clean_gcode_line(l)).collect();
+        assert!(lines.iter().all(|l| l.len() <= crate::grbl::LINE_MAX));
+        let mut t = Tracker::new([0.0, 0.0, 0.0]);
+        let moves: Vec<_> = lines.iter().filter_map(|l| t.step(l)).collect();
+        for m in moves.iter().filter(|m| m.to[2] < m.from[2] && m.to[2] < 0.0) {
+            assert_eq!(m.to[0], -11.0, "plunge outside the part: {m:?}");
+        }
+        let cut: Vec<_> = moves.iter().filter(|m| m.from[2] < 0.0 && m.to[2] < 0.0).collect();
+        let xs = cut.iter().map(|m| m.to[0]);
+        assert_eq!(xs.clone().fold(f64::MAX, f64::min), -11.0);
+        assert_eq!(xs.fold(f64::MIN, f64::max), 111.0);
+        assert_eq!(moves.iter().map(|m| m.to[2]).fold(f64::MAX, f64::min), -1.2);
+        assert_eq!(lines.last().map(String::as_str), Some("G0X0Y0"));
+        assert!(lines.iter().any(|l| l == "M3S10000"));
+    }
+
+    #[test]
+    fn bad_values_are_refused_and_named() {
+        assert!(
+            Surfacing { tool: 0.0, ..job() }
+                .program()
+                .unwrap_err()
+                .contains("fraise")
+        );
+        assert!(Surfacing { overlap: 95.0, ..job() }.program().is_err());
+        assert!(Surfacing { x: 500.0, ..job() }.summary().contains("400"));
+        assert_eq!(job().file_name(), "surfacage-100x50.nc");
+        assert_eq!(Surfacing { x: 80.5, ..job() }.file_name(), "surfacage-80_5x50.nc");
+        assert!(
+            job().summary().starts_with("6 rangées × 3 passes"),
+            "{}",
+            job().summary()
+        );
+    }
+}

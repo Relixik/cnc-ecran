@@ -153,6 +153,8 @@ function render(s) {
   $("job-name").textContent = s.job_name || "aucun programme";
   $("job-info").textContent = s.job_info;
   $("job-info").title = s.job_bounds;
+  $("level-badge").hidden = !s.level.badge;
+  $("level-badge").textContent = s.level.badge;
   $("job-warning").hidden = !s.job_warning;
   $("job-warning").textContent = s.job_warning;
   $("tool-change").hidden = !s.job_suspended;
@@ -804,6 +806,89 @@ function macrosPanel() {
   return box;
 }
 
+/** Numeric setting input: sent on change, refreshed from the snapshot unless being typed in. */
+function settingInput(field, get) {
+  const input = document.createElement("input");
+  input.inputMode = "decimal";
+  input.onchange = () => {
+    const v = num(input.value);
+    if (input.value.trim() === "" || Number.isNaN(v)) {
+      toast("Valeur invalide");
+      input.value = get(snap);
+      return;
+    }
+    act({ action: "set_setting", field, value: v });
+  };
+  renderHooks.push((s) => document.activeElement !== input && (input.value = get(s)));
+  return input;
+}
+
+/** PCB autoleveling: same actions and guards as the screen's Palpage › Autonivelage PCB view. */
+function levelPanel() {
+  const form = document.createElement("div");
+  form.className = "probe";
+  for (const [field, label, get] of [["grid_step", "Pas de la grille", (s) => s.level.step], ["grid_margin", "Marge autour de la coupe", (s) => s.level.margin]]) {
+    form.append(Object.assign(document.createElement("span"), { textContent: label }), settingInput(field, get), Object.assign(document.createElement("span"), { textContent: "mm" }));
+  }
+  const zone = textOf("hint");
+  const run = textOf("label");
+  const map = textOf("map-state");
+  const flat = textOf("hint pre");
+  const probing = (s) => can.cmd(s) && !s.job_running && s.job_loaded && !s.probe_contact && !s.check_mode;
+  const toggle = button("", () => ({ action: "set_leveling", on: !snap.level.on }), (s) => !s.job_running && (s.level.on || [1, 2].includes(s.level.map_kind)));
+  renderHooks.push((s) => {
+    zone.textContent = s.level.zone;
+    run.textContent = s.level.run;
+    map.textContent = s.level.map;
+    map.className = `map-state k${s.level.map_kind}`;
+    flat.textContent = s.level.flat || "Planéité pas encore mesurée.";
+    toggle.textContent = s.level.on ? "Autonivelage actif" : "Autonivelage inactif";
+    toggle.className = s.level.on ? "ok" : "";
+  });
+  return foldPanel(
+    "Autonivelage PCB",
+    form,
+    zone,
+    rowOf(
+      button("Palper la grille", () => ({ action: "probe_grid", load: snap.load_id }), probing, "primary", "probe"),
+      button("Contrôle de planéité", () => ({ action: "check_flatness", load: snap.load_id }), probing),
+    ),
+    run,
+    textOf("label", "Carte de hauteurs"),
+    map,
+    rowOf(toggle, button("Effacer la carte", confirmed("Effacer la carte de hauteurs ?", { action: "clear_map" }), (s) => !s.job_running && s.level.map_kind !== 0)),
+    flat,
+    textOf("hint", "Pince sur le cuivre. La grille refait le zéro Z au premier point (coin avant gauche de la zone). Après un changement d'outil, palpe Z à la plaque n'importe où sur le PCB."),
+  );
+}
+
+/** Surfacing program generator: same settings and action as the screen's Surfaçage page. */
+function surfacingPanel() {
+  const fields = [
+    ["surf_x", "Longueur de la zone (X)", "mm"],
+    ["surf_y", "Largeur de la zone (Y)", "mm"],
+    ["surf_tool", "Diamètre de la fraise", "mm"],
+    ["surf_overlap", "Recouvrement des rangées", "%"],
+    ["surf_depth", "Profondeur totale", "mm"],
+    ["surf_pass", "Profondeur par passe", "mm"],
+    ["surf_feed", "Avance", "mm/min"],
+  ];
+  const form = document.createElement("div");
+  form.className = "probe";
+  fields.forEach(([field, label, unit], i) => {
+    form.append(Object.assign(document.createElement("span"), { textContent: label }), settingInput(field, (s) => s.surfacing[i]), Object.assign(document.createElement("span"), { textContent: unit }));
+  });
+  const info = textOf("hint");
+  renderHooks.push((s) => (info.textContent = s.surfacing_info));
+  return foldPanel(
+    "Surfaçage",
+    form,
+    info,
+    rowOf(button("Créer et charger le programme", { action: "surfacing" }, (s) => !s.job_running, "primary", "job")),
+    textOf("hint", "Origine X0 Y0 au coin avant gauche de la zone, Z0 sur le point le plus haut de la pièce. Pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."),
+  );
+}
+
 function setupControls() {
   const c = $("controls");
   const pad = document.createElement("div");
@@ -903,6 +988,8 @@ function setupControls() {
     ),
   );
 
+  c.appendChild(levelPanel());
+  c.appendChild(surfacingPanel());
   c.appendChild(
     foldPanel(
       "Broche",

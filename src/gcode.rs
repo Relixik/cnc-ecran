@@ -123,9 +123,132 @@ impl Modal {
     }
 }
 
+/// Non-modal codes whose axis words are not a move in work coordinates: G10, G28, G30, G53, G92.
+pub fn non_modal_axes(w: &[(u8, f64)]) -> Option<i32> {
+    w.iter()
+        .filter(|&&(c, _)| c == b'G')
+        .map(|&(_, v)| code(v))
+        .find(|n| matches!(n, 100 | 280 | 281 | 300 | 301 | 530 | 920..=923))
+}
+
+/// A move of the program, in mm and work coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Move {
+    pub from: [f64; 3],
+    pub to: [f64; 3],
+    /// Motion mode × 10 (0, 10, 20, 30, 382…).
+    pub motion: i32,
+}
+
+/// Follows the programmed position through G20/G21, G90/G91 and missing axis words.
+#[derive(Clone, Debug)]
+pub struct Tracker {
+    pub modal: Modal,
+    /// Programmed position, mm, work coordinates.
+    pub pos: [f64; 3],
+}
+
+impl Tracker {
+    pub fn new(start: [f64; 3]) -> Self {
+        Tracker {
+            modal: Modal::default(),
+            pos: start,
+        }
+    }
+
+    /// Applies a cleaned line; returns the move it makes, if any. Lines with G10/G28/G30/G53/G92 move nothing
+    /// here (see `non_modal_axes`).
+    pub fn step(&mut self, line: &str) -> Option<Move> {
+        let w = words(line);
+        self.modal.apply(line);
+        if non_modal_axes(&w).is_some() || self.modal.motion == 800 {
+            return None;
+        }
+        let scale = if self.modal.inches { 25.4 } else { 1.0 };
+        let from = self.pos;
+        let mut to = from;
+        let mut moved = false;
+        for &(c, v) in &w {
+            let k = match c {
+                b'X' => 0,
+                b'Y' => 1,
+                b'Z' => 2,
+                _ => continue,
+            };
+            to[k] = if self.modal.absolute {
+                v * scale
+            } else {
+                to[k] + v * scale
+            };
+            moved = true;
+        }
+        if !moved {
+            return None;
+        }
+        self.pos = to;
+        Some(Move {
+            from,
+            to,
+            motion: self.modal.motion,
+        })
+    }
+}
+
+/// X/Y bounds (min, max) of the cutting moves (below Z0) of a program, in mm.
+pub fn cut_bounds(lines: &[String]) -> Option<([f64; 2], [f64; 2])> {
+    let mut t = Tracker::new([0.0; 3]);
+    let mut b: Option<([f64; 2], [f64; 2])> = None;
+    for l in lines {
+        let Some(m) = t.step(l) else { continue };
+        if !(matches!(m.motion, 0 | 10 | 20 | 30) && (m.from[2] < 0.0 || m.to[2] < 0.0)) {
+            continue;
+        }
+        for p in [m.from, m.to] {
+            let (lo, hi) = b.get_or_insert(([p[0], p[1]], [p[0], p[1]]));
+            for k in 0..2 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+    }
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_follows_units_relative_moves_and_missing_words() {
+        let mut t = Tracker::new([0.0; 3]);
+        assert_eq!(t.step("G21G90"), None);
+        let m = t.step("G0X10Y5").unwrap();
+        assert_eq!((m.from, m.to, m.motion), ([0.0; 3], [10.0, 5.0, 0.0], 0));
+        assert_eq!(t.step("G1Z-1F100").unwrap().to, [10.0, 5.0, -1.0]);
+        t.step("G91");
+        assert_eq!(t.step("X2").unwrap().to, [12.0, 5.0, -1.0]);
+        t.step("G90G20");
+        assert_eq!(t.step("Y1").unwrap().to, [12.0, 25.4, -1.0]);
+        assert_eq!(t.step("G53G0Z0"), None, "machine coordinates");
+        assert_eq!(t.step("G92X0"), None);
+        assert_eq!(t.pos, [12.0, 25.4, -1.0]);
+    }
+
+    #[test]
+    fn cut_bounds_keep_only_moves_below_zero() {
+        let l = lines(&[
+            "G0Z5",
+            "G0X-20Y-20",
+            "X10Y10",
+            "G1Z-0.1",
+            "X30",
+            "Y20",
+            "G0Z5",
+            "X90Y90",
+        ]);
+        assert_eq!(cut_bounds(&l), Some(([10.0, 10.0], [30.0, 20.0])));
+        assert_eq!(cut_bounds(&lines(&["G0Z5", "X10"])), None);
+    }
 
     fn lines(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()

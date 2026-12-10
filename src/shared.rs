@@ -74,6 +74,28 @@ pub struct Snapshot {
     /// Changes when the G-code folder changes, so the browser reloads the file list.
     pub files_rev: u64,
     pub history_rev: u64,
+    /// Surfacing settings: X, Y, tool, overlap (%), depth, pass (mm), feed (mm/min), and what they give.
+    pub surfacing: [f64; 7],
+    pub surfacing_info: String,
+    pub level: LevelSnap,
+}
+
+/// PCB autoleveling panel, as the screen shows it.
+#[derive(Clone, Default, PartialEq, Serialize)]
+pub struct LevelSnap {
+    /// Grid over the loaded program (size, points, duration), or why there is none.
+    pub zone: String,
+    pub map: String,
+    /// 0 no map, 1 usable, 2 usable but warped, 3 not usable (other X/Y origin).
+    pub map_kind: i32,
+    pub on: bool,
+    /// Probing progress, empty when none runs.
+    pub run: String,
+    pub flat: String,
+    /// Shown with the job while the correction is on.
+    pub badge: String,
+    pub step: f64,
+    pub margin: f64,
 }
 
 #[derive(Clone, Serialize)]

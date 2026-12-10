@@ -34,6 +34,15 @@ pub enum SettingField {
     Feed,
     Retract,
     Spindle,
+    GridStep,
+    GridMargin,
+    SurfX,
+    SurfY,
+    SurfTool,
+    SurfOverlap,
+    SurfDepth,
+    SurfPass,
+    SurfFeed,
 }
 
 #[derive(Clone, PartialEq, Debug, Deserialize)]
@@ -117,6 +126,20 @@ pub enum Action {
         load: u64,
     },
     ResumeToolChange,
+    /// PCB autoleveling: probes the grid over the cutting zone of the loaded program (`load` as for `StartJob`).
+    ProbeGrid {
+        load: u64,
+    },
+    /// Probes the four corners and the centre of the zone, without touching the zero or the map.
+    CheckFlatness {
+        load: u64,
+    },
+    SetLeveling {
+        on: bool,
+    },
+    ClearMap,
+    /// Writes the surfacing program of the current settings into the G-code folder and loads it.
+    Surfacing,
     SetSetting {
         field: SettingField,
         value: f64,
@@ -222,6 +245,7 @@ pub const DURING_TOOL_CHANGE: &str =
     "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y)";
 pub const NOT_HOMED: &str =
     "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
+pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
 
@@ -305,6 +329,18 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         StartJob { .. } => ok(g.connected && (idle || g.check_mode) && !g.job_running),
         ResumeAt { .. } => ok(g.connected && idle && !g.job_running && !g.check_mode),
         ResumeToolChange => ok(g.job_suspended && idle),
+        ProbeGrid { .. } | CheckFlatness { .. } if !g.job_loaded => Err(NO_PCB.into()),
+        ProbeGrid { load } | CheckFlatness { load } if *load != g.load_id => {
+            Err("Le programme chargé a changé : vérifie-le avant de palper".into())
+        }
+        ProbeGrid { .. } | CheckFlatness { .. } if g.probe_contact => {
+            Err("La sonde touche déjà : vérifie la pince".into())
+        }
+        ProbeGrid { .. } | CheckFlatness { .. } if g.check_mode => {
+            Err("Impossible en mode test : GRBL ne palpe pas".into())
+        }
+        ProbeGrid { .. } | CheckFlatness { .. } => ok(g.connected && idle && !g.job_running),
+        SetLeveling { .. } | ClearMap | Surfacing => ok(!g.job_running),
         SetSetting { .. } => Ok(()),
         SetMacros { macros } => macros_refusal(macros).map_or(Ok(()), Err),
     }
@@ -364,6 +400,12 @@ pub fn label(action: &Action) -> String {
         StartJob { .. } => "lancement de l'usinage".into(),
         ResumeAt { line, .. } => format!("reprise à la ligne {}", line + 1),
         ResumeToolChange => "reprise après changement d'outil".into(),
+        ProbeGrid { .. } => "palpage de la grille".into(),
+        CheckFlatness { .. } => "contrôle de planéité".into(),
+        SetLeveling { on: true } => "autonivelage activé".into(),
+        SetLeveling { on: false } => "autonivelage désactivé".into(),
+        ClearMap => "carte de hauteurs effacée".into(),
+        Surfacing => "programme de surfaçage créé".into(),
         SetSetting { .. } => "réglage modifié".into(),
     }
 }
@@ -725,5 +767,55 @@ mod tests {
         );
         let comment = format!("G0 Z5 ({})", "x".repeat(100));
         assert!(check(&Action::Mdi { line: comment }, &idle()).is_ok());
+    }
+
+    #[test]
+    fn check_grid_probing_needs_the_program_an_idle_machine_and_an_open_probe() {
+        let grid = Action::ProbeGrid { load: 0 };
+        assert!(check(&grid, &idle()).is_ok());
+        assert!(check(&Action::CheckFlatness { load: 0 }, &idle()).is_ok());
+        let unloaded = Gate {
+            job_loaded: false,
+            ..idle()
+        };
+        assert_eq!(check(&grid, &unloaded).unwrap_err(), NO_PCB);
+        assert!(
+            check(&Action::ProbeGrid { load: 3 }, &idle())
+                .unwrap_err()
+                .contains("a changé")
+        );
+        let touching = Gate {
+            probe_contact: true,
+            ..idle()
+        };
+        assert!(check(&grid, &touching).unwrap_err().contains("touche déjà"));
+        assert!(
+            check(
+                &grid,
+                &Gate {
+                    check_mode: true,
+                    ..idle()
+                }
+            )
+            .is_err()
+        );
+        assert!(check(&grid, &running()).is_err());
+        let suspended = Gate {
+            job_suspended: true,
+            ..running()
+        };
+        assert!(
+            check(
+                &grid,
+                &Gate {
+                    state: Kind::Idle,
+                    ..suspended
+                }
+            )
+            .is_err(),
+            "pas pendant un M6"
+        );
+        assert!(check(&Action::SetLeveling { on: true }, &running()).is_err());
+        assert!(check(&Action::ClearMap, &idle()).is_ok());
     }
 }
