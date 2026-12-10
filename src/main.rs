@@ -2,6 +2,7 @@ mod actions;
 mod files;
 #[cfg(test)]
 mod fixtures;
+mod gcode;
 mod grbl;
 mod history;
 mod link;
@@ -26,7 +27,7 @@ use slint::{Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use actions::{Action, Gate, Goto, JogGuard, Origin, SettingField};
 use grbl::{Kind, Pos};
-use link::{Cmd, Ev, SIM_PORT, rt};
+use link::{Cmd, Ev, JobLines, SIM_PORT, rt};
 use settings::{Settings, fmt_num};
 use shared::{SharedRef, Snapshot};
 use toolpath::{Renderer, Scene, Toolpath, View};
@@ -859,7 +860,7 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
         }
         Action::StartJob { .. } => {
             if let Some((_, lines)) = &a.job {
-                let _ = tx.send(Cmd::StartJob(lines.clone()));
+                let _ = tx.send(Cmd::StartJob(lines.clone().into()));
                 a.job_starting = true;
             }
             a.job_map = (0, 0);
@@ -875,7 +876,11 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
                 return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
             };
             a.job_map = (line, r.preamble);
-            let _ = tx.send(Cmd::StartJob(r.lines));
+            let _ = tx.send(Cmd::StartJob(JobLines {
+                lines: r.lines,
+                first: line,
+                preamble: r.preamble,
+            }));
             a.job_starting = true;
             set_msg(ui, &format!("Reprise à la ligne {n}"), false);
         }
@@ -1799,8 +1804,6 @@ fn main() -> Result<(), slint::PlatformError> {
                         let (text, error) =
                             connected_msg(a.pending_resume.as_ref(), a.job.is_some(), a.web_error.as_deref(), &p);
                         set_msg(&ui, &text, error);
-                        let _ = a.tx.send(Cmd::Send("$G".into()));
-                        let _ = a.tx.send(Cmd::Send("$$".into()));
                     }
                     Ev::Disconnected(why) => {
                         a.connected = false;

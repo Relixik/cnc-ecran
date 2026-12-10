@@ -212,18 +212,41 @@ pub fn alarm_text(n: u32) -> String {
 pub fn error_text(n: u32) -> String {
     let t = match n {
         1 => "lettre de commande attendue",
-        2 => "valeur numérique invalide",
+        2 => "valeur numérique invalide ou absente",
         3 => "commande $ non reconnue par ce firmware (ex. $HZ si l'origine axe par axe n'est pas compilée)",
         4 => "valeur négative interdite",
         5 => "prise d'origine non activée ($22)",
+        6 => "impulsion de pas trop courte (3 µs minimum)",
+        7 => "lecture de l'EEPROM impossible : réglages remis par défaut",
         8 => "commande refusée : la machine n'est pas au repos",
         9 => "verrouillé par une alarme : faire l'origine ou débloquer",
+        10 => "limites logicielles impossibles sans prise d'origine",
+        11 => "ligne trop longue (79 caractères au maximum)",
+        12 => "réglage refusé : vitesse de pas trop élevée",
+        13 => "porte de sécurité ouverte",
+        14 => "information ou ligne de démarrage trop longue",
         15 => "déplacement hors des limites de la machine",
         16 => "commande de déplacement invalide",
+        17 => "mode laser impossible sans sortie PWM",
         20 => "commande G-code non supportée",
+        21 => "deux commandes du même groupe sur une ligne",
         22 => "vitesse d'avance F non définie",
-        24 => "deux commandes du même groupe sur une ligne",
+        23 => "valeur entière attendue",
+        24 => "deux commandes qui utilisent les axes sur une ligne",
+        25 => "mot répété sur la ligne",
+        26 => "aucun axe donné alors que la commande en demande",
+        27 => "numéro de ligne N invalide",
+        28 => "valeur obligatoire manquante",
+        29 => "repère G59.x non supporté",
+        30 => "G53 n'est permis qu'avec G0 ou G1",
+        31 => "axe donné sans commande qui l'utilise",
+        32 => "arc sans axe dans le plan choisi",
         33 => "cible du mouvement invalide",
+        34 => "arc : rayon impossible",
+        35 => "arc : décalage I/J/K manquant dans le plan",
+        36 => "mots inutilisés sur la ligne",
+        37 => "correction de longueur d'outil : axe invalide",
+        38 => "numéro d'outil trop grand",
         _ => "",
     };
     if t.is_empty() {
@@ -284,5 +307,17 @@ mod tests {
         assert_eq!(clean_gcode_line("(entete) g0 z5 (fin)").as_deref(), Some("G0Z5"));
         assert_eq!(clean_gcode_line("   ; rien"), None);
         assert_eq!(clean_gcode_line("%"), None);
+    }
+
+    /// Every GRBL 1.1 error (1 to 38, 18 and 19 unused) and alarm (1 to 9) has a French explanation.
+    #[test]
+    fn every_grbl_code_is_explained() {
+        for n in (1..=38).filter(|n| ![18, 19].contains(n)) {
+            assert!(error_text(n).contains(" : "), "error:{n}");
+        }
+        for n in 1..=9 {
+            assert!(alarm_text(n).contains(" : "), "ALARM:{n}");
+        }
+        assert!(error_text(24).contains("axes"), "{}", error_text(24));
     }
 }
