@@ -114,6 +114,8 @@ pub struct Sim {
     ov_count: u32,
     last: Instant,
     boot_until: Option<Instant>,
+    /// `?` reçu pendant une prise d'origine : GRBL n'y répond qu'à la fin.
+    status_pending: bool,
     speed: f64,
     surface: Surface,
     log: Option<SimLogRef>,
@@ -148,6 +150,7 @@ impl Sim {
             ov_count: 0,
             last: Instant::now(),
             boot_until: None,
+            status_pending: false,
             speed: opts.speed,
             surface: opts.surface,
             log,
@@ -192,6 +195,10 @@ impl Sim {
     fn say(&mut self, s: &str) {
         self.out.extend(s.as_bytes());
         self.out.extend(b"\r\n");
+    }
+
+    fn homing(&self) -> bool {
+        self.moves.front().is_some_and(|m| m.kind == MoveKind::Home)
     }
 
     fn touching(&self) -> bool {
@@ -310,6 +317,7 @@ impl Sim {
 
     fn realtime(&mut self, b: u8) -> bool {
         match b {
+            b'?' if self.homing() => self.status_pending = true,
             b'?' => self.status(),
             b'!' => {
                 if !self.moves.is_empty() {
@@ -687,6 +695,10 @@ impl Read for Sim {
         }
         self.advance();
         self.process_lines();
+        if self.status_pending && !self.homing() {
+            self.status_pending = false;
+            self.status();
+        }
         if self.out.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
             return Err(io::ErrorKind::TimedOut.into());

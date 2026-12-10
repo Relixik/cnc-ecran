@@ -130,6 +130,18 @@ pub fn parse_line(raw: &str) -> Line {
     Line::Other(s.to_string())
 }
 
+/// Caractères utiles par ligne : `LINE_BUFFER_SIZE` de GRBL (80) moins la fin de ligne.
+pub const LINE_MAX: usize = 79;
+
+/// Première ligne trop longue pour GRBL une fois nettoyée : (numéro dans le fichier, longueur).
+pub fn too_long_line(text: &str) -> Option<(usize, usize)> {
+    text.lines().enumerate().find_map(|(i, l)| {
+        clean_gcode_line(l)
+            .filter(|c| c.len() > LINE_MAX)
+            .map(|c| (i + 1, c.len()))
+    })
+}
+
 /// Retire commentaires et espaces d'une ligne de G-code. Renvoie None si la ligne est vide.
 pub fn clean_gcode_line(line: &str) -> Option<String> {
     let mut out = String::with_capacity(line.len());
@@ -319,5 +331,13 @@ mod tests {
             assert!(alarm_text(n).contains(" : "), "ALARM:{n}");
         }
         assert!(error_text(24).contains("axes"), "{}", error_text(24));
+    }
+
+    #[test]
+    fn too_long_lines_are_found_with_their_file_line() {
+        let ok = format!("(long commentaire {})\nG1 X1 Y2 F100", "x".repeat(100));
+        assert_eq!(too_long_line(&ok), None);
+        let bad = format!("G21\n\nG1 X{} F100", "1".repeat(80));
+        assert_eq!(too_long_line(&bad), Some((3, 87)));
     }
 }

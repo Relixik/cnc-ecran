@@ -33,6 +33,8 @@ use shared::{SharedRef, Snapshot};
 use toolpath::{Renderer, Scene, Toolpath, View};
 
 const CONSOLE_MAX: usize = 300;
+const NO_HOMING_NOTICE: &str =
+    "Usinage lancé sans contrôle de course : la prise d'origine est désactivée ($22=0). Surveille la machine.";
 /// Durée max d'un jog continu si le relâchement du doigt n'est jamais reçu.
 const JOG_CONT_SECONDS: f64 = 8.0;
 const JOG_CONT_MAX_MM: f64 = 500.0;
@@ -124,6 +126,23 @@ struct App {
     probe: Option<(Instant, Result<f64, String>)>,
     /// Réglages GRBL lus avec `$$` (numéro → valeur), affichés en lecture sur la page Machine.
     grbl_settings: std::collections::BTreeMap<u32, String>,
+    /// Axes dont la prise d'origine a été faite depuis la connexion : sans elle, les cotes machine (G53, course)
+    /// ne veulent rien dire.
+    homed: [bool; 3],
+    /// Message d'accueil reçu, premier état pas encore lu : une carte qui démarre en alarme a perdu sa position.
+    after_boot: bool,
+}
+
+/// Ce que l'écran sait de la course machine, en repère pièce.
+#[derive(Debug, PartialEq)]
+enum Travel {
+    /// Course ($130-$132), prise d'origine ($22) ou décalage pièce pas encore reçus.
+    Unknown,
+    /// Prise d'origine active mais pas faite depuis la connexion.
+    NotHomed,
+    /// Prise d'origine désactivée ($22=0) : les cotes machine dépendent de la position à l'allumage.
+    NoHoming,
+    Known([f32; 3], [f32; 3]),
 }
 
 /// Bornes acceptées pour un réglage (affichées sur le pavé, vérifiées à l'enregistrement).
@@ -438,9 +457,17 @@ fn render_path(ui: &AppWindow, a: &mut App) {
 /// Course machine en repère pièce. GRBL standard : cotes machine de -course à 0.
 /// Avec l'origine forcée à 0 (cas probable de la 4040-PRO MAX), les axes dont l'origine
 /// est côté négatif ($23) vont de 0 à +course. Déduit du signe de la position machine.
-fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
-    match (a.connected && a.has_wco, a.travel) {
-        (true, [Some(tx), Some(ty), Some(tz)]) => {
+fn travel(a: &App) -> Travel {
+    let homing = a.grbl_settings.get(&22).map(|v| v.trim() != "0");
+    let [Some(tx), Some(ty), Some(tz)] = a.travel else {
+        return Travel::Unknown;
+    };
+    match homing {
+        _ if !a.has_wco => Travel::Unknown,
+        None => Travel::Unknown,
+        Some(false) => Travel::NoHoming,
+        Some(true) if a.homed != [true; 3] => Travel::NotHomed,
+        Some(true) => {
             let o = [a.wco.x as f32, a.wco.y as f32, a.wco.z as f32];
             let t = [tx, ty, tz];
             let mut lo = [0.0f32; 3];
@@ -458,21 +485,43 @@ fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
                 lo[k] = l - o[k];
                 hi[k] = h - o[k];
             }
-            Some((lo, hi))
+            Travel::Known(lo, hi)
         }
+    }
+}
+
+/// Course machine en repère pièce, quand elle est connue (cadre gris de la vue).
+fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
+    match (a.connected, travel(a)) {
+        (true, Travel::Known(lo, hi)) => Some((lo, hi)),
         _ => None,
     }
 }
 
-/// Explication en clair si le programme chargé sort de la course depuis le zéro actuel.
+/// Explication en clair quand le programme chargé ne peut pas être lancé depuis le zéro actuel : il sort de la
+/// course, ou la course n'est pas connue. Vide si rien n'empêche le lancement.
 fn limits_problem(a: &App) -> String {
-    let Some((lo, hi)) = envelope(a) else {
+    let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
+    match a.connected {
+        true => limits_text(&travel(a), bounds),
+        false => String::new(),
+    }
+}
+
+fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>) -> String {
+    let Some((min, max)) = bounds else {
         return String::new();
     };
-    if a.tp.is_empty() {
-        return String::new();
-    }
-    let (min, max) = (a.tp.min, a.tp.max);
+    let (lo, hi) = match travel {
+        Travel::Unknown => {
+            return "Course machine pas encore lue ($130 à $132, $22) : contrôle des limites impossible. Attends quelques secondes après la connexion.".into();
+        }
+        Travel::NotHomed => {
+            return "Prise d'origine pas faite : impossible de vérifier que le programme reste dans la course. Fais l'origine (page Machine) avant de lancer.".into();
+        }
+        Travel::NoHoming => return String::new(),
+        Travel::Known(lo, hi) => (lo, hi),
+    };
     let mut out = Vec::new();
     let tol = 0.01;
     if max[2] > hi[2] + tol {
@@ -634,6 +683,7 @@ fn gate(ui: &AppWindow, a: &App) -> Gate {
         probe_contact: ui.get_probe_contact(),
         // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
         out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
+        homed: a.homed,
     }
 }
 
@@ -831,6 +881,10 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             if name.is_some_and(|n| n != *known) {
                 return Err("La liste des macros a changé : vérifie avant de relancer".into());
             }
+            let g = gate(ui, a);
+            if let Some(e) = cmds.iter().find_map(|c| actions::line_refusal(c, &g)) {
+                return Err(format!("Macro {known} : {e}"));
+            }
             for c in cmds {
                 send(c);
             }
@@ -864,6 +918,9 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
                 a.job_starting = true;
             }
             a.job_map = (0, 0);
+            if travel(a) == Travel::NoHoming {
+                set_msg(ui, NO_HOMING_NOTICE, true);
+            }
         }
         Action::ResumeAt { line, .. } => {
             let n = line + 1;
@@ -871,7 +928,12 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             if n < 2 || n > total {
                 return Err(format!("Ligne à choisir entre 2 et {total}"));
             }
-            let r = a.job.as_ref().and_then(|(_, lines)| resume::build(lines, &a.tp, line));
+            // Sans prise d'origine, G53 ne désigne pas le haut de la course : on remonte au plus haut du programme.
+            let raise = (!a.homed[2]).then(|| a.tp.max[2].max(a.wpos.map_or(f32::MIN, |w| w[2])));
+            let r = a
+                .job
+                .as_ref()
+                .and_then(|(_, lines)| resume::build(lines, &a.tp, line, raise));
             let Some(r) = r else {
                 return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
             };
@@ -882,7 +944,10 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
                 preamble: r.preamble,
             }));
             a.job_starting = true;
-            set_msg(ui, &format!("Reprise à la ligne {n}"), false);
+            match travel(a) {
+                Travel::NoHoming => set_msg(ui, NO_HOMING_NOTICE, true),
+                _ => set_msg(ui, &format!("Reprise à la ligne {n}"), false),
+            }
         }
         Action::ResumeToolChange => {
             let _ = tx.send(Cmd::ResumeJob);
@@ -1062,6 +1127,12 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
     let text = {
         let mut shared = a.shared.lock().ok();
         let text = files::read_for_load(&path)?;
+        if let Some((n, len)) = grbl::too_long_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier trop longue pour GRBL : {len} caractères utiles, {} au maximum",
+                grbl::LINE_MAX
+            ));
+        }
         if let Some(s) = shared.as_mut() {
             s.job_file = Some(path.clone());
         }
@@ -1291,6 +1362,8 @@ fn main() -> Result<(), slint::PlatformError> {
         history: Vec::new(),
         probe: None,
         grbl_settings: std::collections::BTreeMap::new(),
+        homed: [false; 3],
+        after_boot: false,
     }));
     {
         let mut a = app.borrow_mut();
@@ -1807,6 +1880,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                     Ev::Disconnected(why) => {
                         a.connected = false;
+                        a.homed = [false; 3];
                         a.job_starting = false;
                         a.jog_guard.stop();
                         a.wpos = None;
@@ -1822,6 +1896,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     Ev::Status(st) => {
+                        if std::mem::take(&mut a.after_boot) && st.state.starts_with("Alarm") {
+                            a.homed = [false; 3];
+                        }
                         if let Some(w) = st.wco {
                             a.wco = w;
                             a.has_wco = true;
@@ -1861,6 +1938,9 @@ fn main() -> Result<(), slint::PlatformError> {
                         a.state = st.state;
                     }
                     Ev::Console { text, out } => {
+                        if !out && text.starts_with("Grbl ") {
+                            a.after_boot = true;
+                        }
                         if let Some(gc) = text.strip_prefix("[GC:") {
                             let words: Vec<&str> = gc.trim_end_matches(']').split_whitespace().collect();
                             if let Some(w) = words.iter().find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(w)) {
@@ -1911,6 +1991,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     Ev::Alarm(n) => {
+                        // Sauf échec de palpage, une alarme fait perdre la position.
+                        if !matches!(n, 4 | 5) {
+                            a.homed = [false; 3];
+                        }
                         // 4 et 5 : échecs de palpage (sonde déjà en contact, ou rien touché sur la descente).
                         if n == 4 || n == 5 {
                             let why = if n == 4 {
@@ -1951,6 +2035,15 @@ fn main() -> Result<(), slint::PlatformError> {
                         set_msg(&ui, "Usinage en cours", false);
                     }
                     Ev::JobProgress { acked, total } => a.progress = (acked, total),
+                    Ev::Homed { z_only } => {
+                        if z_only {
+                            a.homed[2] = true;
+                        } else {
+                            a.homed = [true; 3];
+                        }
+                        a.renderer.invalidate();
+                        a.path_dirty = true;
+                    }
                     Ev::ToolChange { tool, line } => {
                         let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
                         ui.set_job_suspended(true);
@@ -2202,5 +2295,20 @@ mod tests {
                 assert!(["$$", "$#", "$G", "$I"].contains(&c.as_str()), "{c:?} devient Mdi");
             }
         }
+    }
+
+    /// The limits check blocks a start when it cannot be done, except when homing is off ($22=0), where it is
+    /// impossible for good: a notice is shown at start instead.
+    #[test]
+    fn limits_check_blocks_when_the_travel_is_unknown() {
+        let prog = Some(([0.0, 0.0, -1.0], [50.0, 40.0, 5.0]));
+        assert!(limits_text(&Travel::Unknown, prog).contains("pas encore lue"));
+        assert!(limits_text(&Travel::NotHomed, prog).contains("Prise d'origine pas faite"));
+        assert_eq!(limits_text(&Travel::NoHoming, prog), "");
+        assert_eq!(limits_text(&Travel::Unknown, None), "", "aucun programme chargé");
+        let inside = Travel::Known([-100.0, -100.0, -30.0], [300.0, 300.0, 20.0]);
+        assert_eq!(limits_text(&inside, prog), "");
+        let low = Travel::Known([-100.0, -100.0, -0.5], [300.0, 300.0, 20.0]);
+        assert!(limits_text(&low, prog).starts_with("Z : le programme descend"));
     }
 }

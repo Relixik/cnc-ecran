@@ -112,6 +112,9 @@ Dans ton logiciel de FAO (Fusion, Carbide Create, Easel, Vectric…) :
 3. La pastille repasse à **Prêt**.
 
 > À faire **à chaque allumage**. Sans prise d'origine, la machine ne sait pas où elle est.
+> L'écran refuse **DÉMARRER**, la reprise à une ligne et **Z EN HAUT** tant qu'elle n'a pas
+> été faite depuis la connexion. Après une alarme ou un débranchement USB, refais-la : tes
+> zéros pièce sont conservés.
 >
 > Sur ta 4040-PRO MAX, l'origine est **à l'avant gauche, en haut** (à confirmer avec `$$`).
 > Après la prise d'origine, les coordonnées machine sont donc : X et Y à 0, qui **augmentent**
@@ -177,8 +180,10 @@ Page **Tableau** :
 4. Avant de lancer, remonte la fraise de quelques mm au-dessus de la pièce (Z+).
 
 **Facultatif — mode test** : **Machine** → **MODE TEST ($C)**, puis **TESTER** dans
-Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour en sortir :
-**Machine** → **RESET DU CONTRÔLEUR**, puis **CONFIRMER LE RESET** dans les 4 secondes.
+Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs ; le test se termine
+par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en sortir :
+**Machine** → **RESET DU CONTRÔLEUR**, puis **CONFIRMER LE RESET** dans les 4 secondes
+(le reset est grisé tant que la machine bouge : utilise alors **STOP**).
 
 ### Étape 6 — Lancer
 
@@ -207,7 +212,11 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 3. **Palpage** → refais le **zéro Z** avec la plaque (la nouvelle fraise n'a pas la même longueur).
    **Ne refais pas le zéro X/Y.**
 4. Retire la plaque, puis **Usinage** → **REPRENDRE** (la broche est relancée si
-   l'écran la commande ; sinon, rallume-la à la main avant).
+   l'écran la commande ; sinon, rallume-la à la main avant). L'écran remet d'abord l'état
+   du programme (G0/G1, avance, G90…) que le palpage a modifié.
+
+> Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y et les
+> commandes `$` : ils décaleraient la suite de l'usinage.
 
 ### Étape 8 — Fin
 
@@ -225,7 +234,7 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 | ZÉRO XYZ | `G10 L20 P0 X0 Y0 Z0` | Idem pour les 3 axes |
 | ALLER À X0 Y0 | `G90 G0 X0 Y0` | Revient au-dessus du zéro pièce (**remonte Z avant !**) |
 | ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
-| Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine |
+| Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine (après la prise d'origine seulement) |
 | PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
 | MARCHE / ARRÊT | `M3` / `M5` | Broche (si la carte la commande) |
 
@@ -237,6 +246,10 @@ Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs. Pour e
 |---|---|
 | Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. **DÉBLOQUER**, puis **PRISE D'ORIGINE**. |
 | **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
+| Avertissement orange « Prise d'origine pas faite » | **PRISE D'ORIGINE** (barre du haut). Tes zéros pièce sont conservés. |
+| Avertissement orange « Course machine pas encore lue » | Attends quelques secondes après la connexion ; si ça reste : **Machine → ACTUALISER → CONNECTER**. |
+| « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
+| « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER**. |
 | Le dessin sort du cadre gris | Mauvais zéro, ou origine du programme différente de celle prévue en FAO. |

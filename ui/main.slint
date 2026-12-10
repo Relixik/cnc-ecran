@@ -1767,7 +1767,8 @@ export component AppWindow inherits Window {
                                     height: 48px;
                                     text: root.reset-armed ? "CONFIRMER LE RESET" : "RESET DU CONTRÔLEUR";
                                     icon: Icons.reset;
-                                    enabled: root.connected && !root.job-running;
+                                    // Pas pendant un mouvement : la position serait perdue (STOP le fait proprement).
+                                    enabled: root.connected && !root.job-running && root.state-kind != 2 && root.state-kind != 5;
                                     bg: root.reset-armed ? Pal.error : Pal.surface;
                                     fg: root.reset-armed ? white : Pal.error;
                                     border-width: 1px;

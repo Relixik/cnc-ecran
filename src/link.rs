@@ -17,6 +17,8 @@ use crate::sim::Sim;
 /// Taille du buffer de réception de GRBL (128) moins une marge.
 const RX_BUFFER: usize = 127;
 const POLL_EVERY: Duration = Duration::from_millis(200);
+/// Sans aucune réponse de GRBL pendant ce temps, la liaison est déclarée perdue.
+const SILENCE_LIMIT: Duration = Duration::from_secs(3);
 pub const BAUD: u32 = 115_200;
 pub const SIM_PORT: &str = "Simulateur";
 
@@ -74,6 +76,10 @@ pub enum Ev {
     JobResumed,
     JobDone,
     JobAborted(String),
+    /// Prise d'origine réussie : tous les axes, ou Z seul (`$HZ`).
+    Homed {
+        z_only: bool,
+    },
 }
 
 /// Lignes d'un usinage. Une reprise envoie d'abord `preamble` lignes ajoutées, puis le programme à partir de
@@ -165,6 +171,12 @@ struct Worker {
     stopping: Option<Instant>,
     /// Réglages `$$` reçus depuis l'ouverture du port.
     config_seen: bool,
+    /// Texte des lignes manuelles en attente de réponse, dans l'ordre de `pending`.
+    user_sent: VecDeque<String>,
+    /// Dernier octet reçu de GRBL, et surveillance active (après le premier rapport d'état).
+    last_rx: Instant,
+    watched: bool,
+    silence_limit: Duration,
 }
 
 pub fn spawn() -> (Sender<Cmd>, Receiver<Ev>) {
@@ -213,6 +225,10 @@ impl Worker {
             last_poll: Instant::now(),
             stopping: None,
             config_seen: false,
+            user_sent: VecDeque::new(),
+            last_rx: Instant::now(),
+            watched: false,
+            silence_limit: SILENCE_LIMIT,
         }
     }
 
@@ -349,6 +365,8 @@ impl Worker {
         self.user_q.clear();
         self.stopping = None;
         self.config_seen = false;
+        self.user_sent.clear();
+        self.watched = false;
     }
 
     fn write_rt(&mut self, b: u8) {
@@ -410,6 +428,18 @@ impl Worker {
             }
             Err(e) => return Err(e),
         };
+        if n > 0 {
+            self.last_rx = Instant::now();
+        }
+        // GRBL ne traite pas les `?` pendant une prise d'origine, qui peut durer plus de 30 s.
+        let homing = self.user_sent.iter().any(|l| l.starts_with("$H"));
+        if self.watched && !homing && self.last_rx.elapsed() > self.silence_limit {
+            let secs = self.silence_limit.as_secs_f32();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("GRBL ne répond plus depuis {secs:.0} s"),
+            ));
+        }
         self.rx.extend_from_slice(&buf[..n]);
         while let Some(i) = self.rx.iter().position(|&b| b == b'\n') {
             let raw: Vec<u8> = self.rx.drain(..=i).collect();
@@ -480,6 +510,7 @@ impl Worker {
             match origin {
                 Origin::User => {
                     self.user_q.pop_front();
+                    self.user_sent.push_back(line.clone());
                     self.emit(Ev::Console { text: line, out: true });
                 }
                 Origin::Job => self.job.as_mut().unwrap().next += 1,
@@ -493,6 +524,12 @@ impl Worker {
         };
         self.inflight = self.inflight.saturating_sub(len);
         if origin != Origin::Job {
+            let text = self.user_sent.pop_front();
+            if err.is_none()
+                && let Some(t @ ("$H" | "$HZ")) = text.as_deref()
+            {
+                self.emit(Ev::Homed { z_only: t == "$HZ" });
+            }
             return;
         }
         let Some(job) = self.job.as_mut() else { return };
@@ -550,6 +587,7 @@ impl Worker {
                 });
             }
             Line::Status(st) => {
+                self.watched = true;
                 self.stop_progress(&st.state);
                 // GRBL en mode test répond « Check », jamais « Idle ».
                 let check = st.state == "Check";
@@ -582,8 +620,10 @@ impl Worker {
                     self.emit(Ev::JobAborted("le contrôleur a redémarré".into()));
                 }
                 self.pending.clear();
+                self.user_sent.clear();
                 self.inflight = 0;
                 self.stopping = None;
+                self.watched = false;
                 self.emit(Ev::Console { text: w, out: false });
                 self.request_config();
             }
@@ -911,5 +951,43 @@ mod tests {
         let evs = run_job(&mut w, &rx, Duration::from_secs(5));
         let why = aborts(&evs);
         assert!(why.first().is_some_and(|m| m.contains("ligne 12 ")), "{why:?}");
+    }
+
+    /// A board that stops answering while the USB port stays open: the link is declared lost.
+    #[test]
+    fn silent_grbl_closes_the_link() {
+        let (mut w, _rx, log) = sim_worker(fast());
+        w.silence_limit = Duration::from_millis(300);
+        // Watching starts with the first status report.
+        run_for(&mut w, Duration::from_millis(300));
+        assert!(w.watched);
+        log.lock().unwrap().frozen = true;
+        let t = Instant::now();
+        let err = loop {
+            if let Err(e) = w.pump() {
+                break e;
+            }
+            assert!(t.elapsed() < Duration::from_secs(2), "GRBL muet non détecté");
+        };
+        assert!(err.to_string().contains("ne répond plus"), "{err}");
+    }
+
+    /// GRBL does not answer `?` while homing: a long homing cycle is not taken for a dead board, and its end is
+    /// reported.
+    #[test]
+    fn homing_silence_is_not_a_lost_link() {
+        let (mut w, rx, _) = sim_worker(SimOptions {
+            speed: 10.0,
+            ..Default::default()
+        });
+        w.silence_limit = Duration::from_millis(300);
+        w.handle_cmd(Cmd::Send("$H".into()));
+        let t = Instant::now();
+        let mut homed = false;
+        while t.elapsed() < Duration::from_secs(2) && !homed {
+            w.pump().expect("liaison coupée pendant la prise d'origine");
+            homed = rx.try_iter().any(|e| matches!(e, Ev::Homed { z_only: false }));
+        }
+        assert!(homed);
     }
 }
