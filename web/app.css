@@ -193,3 +193,11 @@ details.fold[open] summary { margin-bottom: 8px; }
   #tab-body { max-height: 60vh; }
   #console { height: 300px; flex: none; }
 }
+
+/* PCB autoleveling */
+.level-badge { color: #a5d6a7; font-weight: 500; margin-top: 4px; }
+.map-state { white-space: pre-line; padding: 8px; border-left: 4px solid var(--faint); background: var(--field); border-radius: 4px; }
+.map-state.k1 { border-left-color: var(--success); }
+.map-state.k2 { border-left-color: var(--warning); }
+.map-state.k3 { border-left-color: var(--error); }
+.pre { white-space: pre-line; }

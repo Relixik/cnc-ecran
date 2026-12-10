@@ -210,7 +210,8 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 1. L'usinage se met en attente, la broche est coupée, un bandeau orange s'affiche.
 2. **Tableau** → **Z EN HAUT**, change la fraise.
 3. **Palpage** → refais le **zéro Z** avec la plaque (la nouvelle fraise n'a pas la même longueur).
-   **Ne refais pas le zéro X/Y.**
+   **Ne refais pas le zéro X/Y.** Avec l'autonivelage actif, pose la plaque n'importe où
+   sur le PCB : l'écran tient compte de la carte (voir section 9).
 4. Retire la plaque, puis **Usinage** → **REPRENDRE** (la broche est relancée si
    l'écran la commande ; sinon, rallume-la à la main avant). L'écran remet d'abord l'état
    du programme (G0/G1, avance, G90…) que le palpage a modifié.
@@ -251,6 +252,9 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
+| « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
+| « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |
+| « Autonivelage impossible, ligne N … arc (G2/G3) » | Le programme contient des arcs : exporte-le en lignes droites (FlatCAM le fait par défaut). |
 | L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER**. |
 | Le dessin sort du cadre gris | Mauvais zéro, ou origine du programme différente de celle prévue en FAO. |
 | Le CB1 s'éteint tout seul | Alimentation : utiliser une alimentation 5 V 3 A dédiée. |
@@ -298,7 +302,7 @@ Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau). Rien à
   grille de 10 mm et la course de la machine en pointillés, console et caméra.
   Le nom du programme chargé est en titre du panneau Usinage ; survole ses dimensions
   pour voir les bornes X, Y, Z. Un bouton grisé explique pourquoi quand on le survole.
-- **Panneaux repliables** : Palpage Z, Broche, Macros, Machine et Caméra se replient
+- **Panneaux repliables** : Palpage Z, Autonivelage PCB, Broche, Macros, Machine et Caméra se replient
   d'un clic sur leur titre ; le navigateur s'en souvient.
 - **Pilotage** : tout ce que fait l'écran (déplacements, zéros, palpage, origine,
   broche, macros, lancement, reprise à une ligne, corrections, saisie G-code).
@@ -322,3 +326,67 @@ L'écran verrouillé ne bloque pas le PC.
 
 Sécurité : en déplacement continu depuis le PC, si le navigateur se ferme ou perd le
 Wi-Fi, la machine s'arrête en moins d'une seconde.
+
+---
+
+## 9. Autonivelage des PCB
+
+Une plaque de circuit imprimé n'est jamais parfaitement plane : un voile de 0,1 mm suffit
+pour que l'isolation (0,1 mm de profondeur) coupe trop profond d'un côté et pas du tout de
+l'autre. L'autonivelage mesure la surface du cuivre sur une grille de points, puis corrige
+le Z du programme pendant l'usinage. **Réservé au PCB** : la fraise touche le cuivre
+directement, sans plaque. Pour le bois ou le plastique, on surface la pièce à la place.
+
+### Préparer
+
+1. PCB bridé à plat, programme d'isolation chargé (**Fichiers → CHARGER**).
+2. **PRISE D'ORIGINE**, **ZÉRO XY** au coin du PCB, puis **zéro Z approximatif** à la plaque
+   comme d'habitude.
+3. Pince sur le **cuivre** du PCB. Page **Palpage → AUTONIVELAGE PCB ›** : le voyant
+   **CONTACT** doit s'allumer quand tu touches le cuivre avec la fraise.
+
+### Palper la grille
+
+1. Règle le **pas de la grille** (5 mm par défaut, de 3 à 10) et la **marge** autour de la
+   zone de coupe (0,5 mm). L'écran affiche la zone, le nombre de points et la durée.
+2. **PALPER LA GRILLE**, main près de l'arrêt d'urgence. La machine :
+   - va au premier point (coin avant gauche de la zone) et y refait le **zéro Z sur le
+     cuivre** ;
+   - palpe chaque point deux fois (rapide puis lent), en serpentin ;
+   - remonte à Z5 à la fin.
+3. Message « Carte prête » : la carte affiche ses hauteurs et l'écart. Au-delà de
+   **0,15 mm**, elle est en orange : vérifie que le PCB est bien bridé.
+4. **AUTONIVELAGE INACTIF** → appuie : il passe à **AUTONIVELAGE ACTIF** (vert). La page
+   Usinage le rappelle en vert sous le nom du programme.
+5. Retire la pince, puis **DÉMARRER** comme d'habitude.
+
+Ce que fait la correction : chaque point du programme **sous Z1** est monté ou descendu de
+la hauteur du cuivre à cet endroit, et les longues lignes sont découpées là où la surface
+n'est pas plane. Les déplacements au-dessus de Z1 (les `G0 Z2` entre deux coupes) ne
+changent pas. Avec une carte plate, le programme envoyé est identique au fichier.
+
+La carte reste valable pour **tous les programmes de la même plaque** (isolation, perçage,
+détourage) tant que tu ne refais pas le zéro X/Y. Elle est gardée à l'extinction ; on la
+réactive à la main après un redémarrage.
+
+### Changement d'outil
+
+Ne refais **pas** la grille : **Palpage** → plaque posée **n'importe où sur le PCB** →
+**LANCER LE PALPAGE Z**. L'écran règle le zéro en tenant compte de la hauteur du cuivre
+sous la plaque. Même chose pour **ZÉRO Z** au Tableau. Hors du PCB, ces deux boutons sont
+refusés tant qu'une carte existe.
+
+### Contrôle de planéité
+
+**CONTRÔLE DE PLANÉITÉ** palpe les 4 coins et le centre de la zone, sans changer ni le
+zéro ni la carte, et affiche la hauteur de chaque point par rapport au premier. Utile pour
+vérifier le bridage avant de lancer une grille.
+
+### Limites
+
+- Pas d'arcs (G2/G3) dans le programme, ni de G92, G53, G28 ou palpage : l'écran refuse
+  de lancer et donne la ligne.
+- Un STOP, une alarme ou une coupure pendant la grille : pas de carte, et le zéro Z a pu
+  changer. Refais-le avant d'usiner.
+- Hors de la zone palpée, l'écran utilise la hauteur du bord le plus proche et le signale
+  au lancement.
