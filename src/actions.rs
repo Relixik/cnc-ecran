@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::grbl::Kind;
+use crate::gcode::{code, words};
+use crate::grbl::{Kind, LINE_MAX, clean_gcode_line};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Origin {
@@ -155,6 +156,9 @@ fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
         if m.commands.iter().any(|c| c.contains(';') || forbidden_char(c)) {
             return Some(format!("{name} : {FORBIDDEN_CHAR}, ni ;"));
         }
+        if m.commands.iter().any(|c| c.trim().len() > LINE_MAX) {
+            return Some(format!("{name} : commande de plus de {LINE_MAX} caractères"));
+        }
     }
     None
 }
@@ -172,6 +176,8 @@ pub struct Gate {
     pub check_mode: bool,
     pub probe_contact: bool,
     pub out_of_limits: bool,
+    /// Axes dont la prise d'origine est faite (X, Y, Z).
+    pub homed: [bool; 3],
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -211,7 +217,47 @@ impl JogGuard {
     }
 }
 
-pub const OUT_OF_LIMITS: &str = "Programme hors des limites : voir l'avertissement orange";
+pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine)";
+pub const DURING_TOOL_CHANGE: &str =
+    "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y)";
+pub const NOT_HOMED: &str =
+    "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
+pub const RESET_WHILE_MOVING: &str =
+    "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
+
+/// Sets the X or Y work origin (G10, G92), which would shift the rest of a suspended job.
+fn sets_xy_origin(w: &[(u8, f64)]) -> bool {
+    w.iter().any(|&(c, v)| c == b'G' && matches!(code(v), 100 | 920..=929))
+        && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y'))
+}
+
+/// Moves an axis in machine coordinates (G53) before that axis was homed.
+fn g53_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
+    w.iter().any(|&(c, v)| c == b'G' && code(v) == 530)
+        && w.iter()
+            .any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z') && !homed[(c - b'X') as usize])
+}
+
+/// Why a manual G-code line (MDI or macro) is refused in this state.
+pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
+    if forbidden_char(line) {
+        return Some(FORBIDDEN_CHAR.into());
+    }
+    let clean = clean_gcode_line(line).unwrap_or_default();
+    if clean.len() > LINE_MAX {
+        return Some(format!(
+            "Commande trop longue pour GRBL ({LINE_MAX} caractères utiles au maximum)"
+        ));
+    }
+    let w = words(&clean);
+    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w)) {
+        return Some(DURING_TOOL_CHANGE.into());
+    }
+    if g53_unhomed(&w, g.homed) {
+        return Some(NOT_HOMED.into());
+    }
+    None
+}
 
 pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
     use Action::*;
@@ -229,18 +275,23 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
     let ok = |cond: bool| if cond { Ok(()) } else { busy() };
     match action {
         Connect { .. } => ok(!g.job_running),
+        Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         Disconnect | Reset => ok(g.connected && !g.job_running),
         Jog { .. } | JogStart { .. } => ok(manual && matches!(g.state, Kind::Idle | Kind::Moving)),
         JogKeep | JogStop | Stop => ok(g.connected),
         Override { byte } if !(0x90..=0x9D).contains(byte) => Err("Commande temps réel refusée".into()),
         Override { .. } => ok(g.connected),
         // GRBL accepts homing in alarm; the screen offers $HZ in that state.
+        Home | HomeZ if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
         Home | HomeZ => ok(manual && matches!(g.state, Kind::Idle | Kind::Alarm)),
         Unlock => ok(manual && g.state == Kind::Alarm),
+        Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),
+        SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
+        Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
         Probe => ok(manual && idle),
-        Mdi { line } if forbidden_char(line) => Err(FORBIDDEN_CHAR.into()),
+        Mdi { line } if let Some(e) = line_refusal(line, g) => Err(e),
         SpindleOff | Mdi { .. } => ok(manual),
         Pause | Resume => ok(g.connected),
         CheckMode => ok(g.connected && !g.job_running && (idle || g.check_mode)),
@@ -479,7 +530,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert!(e.contains("hors des limites"));
+        assert_eq!(e, OUT_OF_LIMITS);
     }
 
     #[test]
@@ -595,5 +646,84 @@ mod tests {
                 feed: 500.0
             }
         );
+    }
+
+    #[test]
+    fn check_reset_refused_while_moving() {
+        for state in [Kind::Run, Kind::Moving] {
+            let g = Gate { state, ..idle() };
+            assert_eq!(check(&Action::Reset, &g).unwrap_err(), RESET_WHILE_MOVING);
+        }
+        for state in [Kind::Idle, Kind::Alarm, Kind::Hold] {
+            assert!(check(&Action::Reset, &Gate { state, ..idle() }).is_ok(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn check_tool_change_keeps_the_xy_origin_and_refuses_dollar_commands() {
+        let g = Gate {
+            job_suspended: true,
+            ..running()
+        };
+        let g = Gate { state: Kind::Idle, ..g };
+        let mdi = |l: &str| check(&Action::Mdi { line: l.into() }, &g);
+        for bad in ["$H", "$RST=#", "$C", "G10 L20 P0 X0", "G92 Y5", "g10l2p1x0"] {
+            assert_eq!(mdi(bad).unwrap_err(), DURING_TOOL_CHANGE, "{bad}");
+        }
+        for good in ["G10 L20 P0 Z0", "G0 Z10", "G91 G0 Z5"] {
+            assert!(mdi(good).is_ok(), "{good}");
+        }
+        for a in [
+            Action::Home,
+            Action::HomeZ,
+            Action::Zero {
+                x: true,
+                y: false,
+                z: false,
+            },
+            Action::SetWork { axis: 'y', value: 0.0 },
+        ] {
+            assert_eq!(check(&a, &g).unwrap_err(), DURING_TOOL_CHANGE, "{a:?}");
+        }
+        assert!(
+            check(
+                &Action::Zero {
+                    x: false,
+                    y: false,
+                    z: true
+                },
+                &g
+            )
+            .is_ok()
+        );
+        assert!(check(&Action::SetWork { axis: 'Z', value: 10.0 }, &g).is_ok());
+        assert!(check(&Action::Probe, &g).is_ok());
+    }
+
+    #[test]
+    fn check_machine_coordinates_need_homing() {
+        let ztop = Action::Goto { to: Goto::ZTop };
+        assert_eq!(check(&ztop, &idle()).unwrap_err(), NOT_HOMED);
+        let z_homed = Gate {
+            homed: [false, false, true],
+            ..idle()
+        };
+        assert!(check(&ztop, &z_homed).is_ok());
+        let mdi = |l: &str, g: &Gate| check(&Action::Mdi { line: l.into() }, g);
+        assert!(mdi("G53 G0 Z0", &z_homed).is_ok());
+        assert_eq!(mdi("G53 G0 X0 Y0", &z_homed).unwrap_err(), NOT_HOMED);
+        assert!(mdi("G0 X0 Y0", &idle()).is_ok());
+    }
+
+    #[test]
+    fn check_mdi_refuses_lines_grbl_cannot_hold() {
+        let long = format!("G1 X{} F100", "1".repeat(80));
+        assert!(
+            check(&Action::Mdi { line: long }, &idle())
+                .unwrap_err()
+                .contains("trop longue")
+        );
+        let comment = format!("G0 Z5 ({})", "x".repeat(100));
+        assert!(check(&Action::Mdi { line: comment }, &idle()).is_ok());
     }
 }

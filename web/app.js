@@ -54,7 +54,7 @@ function whyDisabled(s) {
   if (s.state_kind === KIND.alarm) return "Alarme : déverrouille ($X) d'abord";
   if (s.state_kind !== KIND.idle) return `Machine occupée (${s.state_label})`;
   if (!s.job_loaded) return "Aucun programme chargé";
-  if (s.job_warning) return "Le programme sort de la course de la machine";
+  if (s.job_warning) return "Contrôle de course : voir l'avertissement orange";
   return "Indisponible pour le moment";
 }
 function applyRule(el, ok, s) {
@@ -261,7 +261,7 @@ function setupHeader() {
   guard($("link"), (s) => !s.job_running && (s.connected || s.ports.length > 0)).onclick = () =>
     act(snap.connected ? { action: "disconnect" } : { action: "connect", port: $("ports").value });
   guard($("unlock"), (s) => can.manual(s) && s.state_kind === KIND.alarm).onclick = () => act({ action: "unlock" });
-  guard($("reset"), (s) => s.connected && !s.job_running).onclick = () =>
+  guard($("reset"), (s) => s.connected && !s.job_running && ![KIND.run, KIND.moving].includes(s.state_kind)).onclick = () =>
     confirm("Réinitialiser le contrôleur GRBL ?\nUn mouvement en cours s'arrête net.") && act({ action: "reset" });
   guard($("stop"), (s) => s.connected).onclick = () => act({ action: "stop" });
   $("stop").title = "Arrêt immédiat (touche Échap pendant un usinage ou un déplacement)";

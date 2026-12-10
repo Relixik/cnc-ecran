@@ -9,12 +9,16 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::gcode::Modal;
 use crate::grbl::{self, Line, Status};
+use crate::settings::fmt_num;
 use crate::sim::Sim;
 
 /// Taille du buffer de réception de GRBL (128) moins une marge.
 const RX_BUFFER: usize = 127;
 const POLL_EVERY: Duration = Duration::from_millis(200);
+/// Sans aucune réponse de GRBL pendant ce temps, la liaison est déclarée perdue.
+const SILENCE_LIMIT: Duration = Duration::from_secs(3);
 pub const BAUD: u32 = 115_200;
 pub const SIM_PORT: &str = "Simulateur";
 
@@ -40,7 +44,7 @@ pub enum Cmd {
     Send(String),
     /// Octet temps réel (non compté dans le buffer)
     Realtime(u8),
-    StartJob(Vec<String>),
+    StartJob(JobLines),
     /// Reprise après un changement d'outil.
     ResumeJob,
     Pause,
@@ -72,6 +76,28 @@ pub enum Ev {
     JobResumed,
     JobDone,
     JobAborted(String),
+    /// Prise d'origine réussie : tous les axes, ou Z seul (`$HZ`).
+    Homed {
+        z_only: bool,
+    },
+}
+
+/// Lignes d'un usinage. Une reprise envoie d'abord `preamble` lignes ajoutées, puis le programme à partir de
+/// sa ligne `first` (index à partir de 0).
+pub struct JobLines {
+    pub lines: Vec<String>,
+    pub first: usize,
+    pub preamble: usize,
+}
+
+impl From<Vec<String>> for JobLines {
+    fn from(lines: Vec<String>) -> Self {
+        JobLines {
+            lines,
+            first: 0,
+            preamble: 0,
+        }
+    }
 }
 
 trait Port: Read + Write + Send {}
@@ -85,6 +111,8 @@ enum Origin {
 
 struct Job {
     lines: Vec<String>,
+    first: usize,
+    preamble: usize,
     next: usize,
     acked: usize,
     /// Toutes les lignes sont acquittées ; GRBL termine les mouvements de sa file.
@@ -93,9 +121,13 @@ struct Job {
     tool_wait: bool,
     /// Suspendu pour changement d'outil : commandes manuelles autorisées.
     suspended: bool,
-    /// Dernier état broche programmé (M3/M4 + S), pour la relancer à la reprise.
-    spindle: Option<(u8, f64)>,
-    last_s: f64,
+}
+
+impl Job {
+    /// Numéro (à partir de 1) dans le programme de la ligne `idx` envoyée ; `None` dans le préambule d'une reprise.
+    fn program_line(&self, idx: usize) -> Option<usize> {
+        (idx >= self.preamble).then(|| self.first + idx - self.preamble + 1)
+    }
 }
 
 /// Retire les mots M6/M06 d'une ligne nettoyée. Renvoie (ligne restante, outil T).
@@ -125,31 +157,6 @@ pub fn strip_m6(line: &str) -> Option<(String, Option<u32>)> {
     found.then_some((out, tool))
 }
 
-fn track_spindle(job: &mut Job, line: &str) {
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        let mut j = i + 1;
-        while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'-') {
-            j += 1;
-        }
-        let v: f64 = line[i + 1..j].parse().unwrap_or(-1.0);
-        match (c, v as i32) {
-            (b'S', _) if v >= 0.0 => {
-                job.last_s = v;
-                if let Some((_, s)) = job.spindle.as_mut() {
-                    *s = v;
-                }
-            }
-            (b'M', 3) | (b'M', 4) => job.spindle = Some((v as u8, job.last_s)),
-            (b'M', 5) | (b'M', 2) | (b'M', 30) => job.spindle = None,
-            _ => {}
-        }
-        i = j;
-    }
-}
-
 struct Worker {
     ev: Sender<Ev>,
     port: Option<Box<dyn Port>>,
@@ -162,6 +169,14 @@ struct Worker {
     last_poll: Instant,
     /// Arrêt en cours : on a envoyé « ! » et on attend l'arrêt complet avant le reset.
     stopping: Option<Instant>,
+    /// Réglages `$$` reçus depuis l'ouverture du port.
+    config_seen: bool,
+    /// Texte des lignes manuelles en attente de réponse, dans l'ordre de `pending`.
+    user_sent: VecDeque<String>,
+    /// Dernier octet reçu de GRBL, et surveillance active (après le premier rapport d'état).
+    last_rx: Instant,
+    watched: bool,
+    silence_limit: Duration,
 }
 
 pub fn spawn() -> (Sender<Cmd>, Receiver<Ev>) {
@@ -169,20 +184,7 @@ pub fn spawn() -> (Sender<Cmd>, Receiver<Ev>) {
     let (ev_tx, ev_rx) = mpsc::channel();
     thread::Builder::new()
         .name("grbl".into())
-        .spawn(move || {
-            let mut w = Worker {
-                ev: ev_tx,
-                port: None,
-                rx: Vec::new(),
-                pending: VecDeque::new(),
-                inflight: 0,
-                user_q: VecDeque::new(),
-                job: None,
-                last_poll: Instant::now(),
-                stopping: None,
-            };
-            w.run(cmd_rx);
-        })
+        .spawn(move || Worker::new(ev_tx).run(cmd_rx))
         .expect("thread grbl");
     (cmd_tx, ev_rx)
 }
@@ -211,6 +213,36 @@ pub fn list_ports() -> Vec<String> {
 }
 
 impl Worker {
+    fn new(ev: Sender<Ev>) -> Self {
+        Worker {
+            ev,
+            port: None,
+            rx: Vec::new(),
+            pending: VecDeque::new(),
+            inflight: 0,
+            user_q: VecDeque::new(),
+            job: None,
+            last_poll: Instant::now(),
+            stopping: None,
+            config_seen: false,
+            user_sent: VecDeque::new(),
+            last_rx: Instant::now(),
+            watched: false,
+            silence_limit: SILENCE_LIMIT,
+        }
+    }
+
+    /// Relit l'état modal, et les réglages tant qu'ils n'ont pas été reçus : une carte qui redémarre perd ce
+    /// qu'on lui a envoyé avant son message d'accueil.
+    fn request_config(&mut self) {
+        let wanted: &[&str] = if self.config_seen { &["$G"] } else { &["$G", "$$"] };
+        for q in wanted {
+            if !self.user_q.iter().any(|l| l == q) {
+                self.user_q.push_back(q.to_string());
+            }
+        }
+    }
+
     fn emit(&self, e: Ev) {
         let _ = self.ev.send(e);
     }
@@ -253,27 +285,31 @@ impl Worker {
             Cmd::ResumeJob => {
                 if let Some(j) = self.job.as_mut().filter(|j| j.suspended) {
                     j.suspended = false;
-                    // La broche a été coupée pour le changement : on la relance.
-                    if let Some((m, s)) = j.spindle {
-                        self.user_q.push_back(format!("M{m}S{s}"));
+                    // Le palpage ou une commande manuelle a pu changer l'état modal (G0, F, G91…) : on remet
+                    // celui du programme, puis la broche coupée pour le changement.
+                    let modal = Modal::after(&j.lines[..j.next]);
+                    self.user_q.push_back(modal.restore_line());
+                    if modal.spindle != 50 {
+                        let speed = modal.speed.map(|s| format!("S{}", fmt_num(s))).unwrap_or_default();
+                        self.user_q.push_back(format!("M{}{speed}", modal.spindle / 10));
                         self.user_q.push_back("G4P3".into());
                     }
                     self.emit(Ev::JobResumed);
                 }
             }
             Cmd::Realtime(b) => self.write_rt(b),
-            Cmd::StartJob(lines) => {
+            Cmd::StartJob(JobLines { lines, first, preamble }) => {
                 if self.job.is_none() && !lines.is_empty() {
                     let n = lines.len();
                     self.job = Some(Job {
                         lines,
+                        first,
+                        preamble,
                         next: 0,
                         acked: 0,
                         draining: false,
                         tool_wait: false,
                         suspended: false,
-                        spindle: None,
-                        last_s: 0.0,
                     });
                     self.emit(Ev::JobStarted(n));
                 }
@@ -306,6 +342,7 @@ impl Worker {
                 // Ligne vide pour resynchroniser, puis premier état.
                 self.write_rt(b'\n');
                 self.write_rt(rt::STATUS);
+                self.request_config();
             }
             Err(e) => self.emit(Ev::Disconnected(Some(e))),
         }
@@ -327,6 +364,9 @@ impl Worker {
         self.inflight = 0;
         self.user_q.clear();
         self.stopping = None;
+        self.config_seen = false;
+        self.user_sent.clear();
+        self.watched = false;
     }
 
     fn write_rt(&mut self, b: u8) {
@@ -354,8 +394,11 @@ impl Worker {
     fn stop_progress(&mut self, state: &str) {
         let Some(t) = self.stopping else { return };
         let settled = t.elapsed() >= Duration::from_millis(150);
-        let safe =
-            state == "Hold:0" || state.starts_with("Alarm") || (state == "Idle" && self.pending.is_empty() && settled);
+        // En mode test, rien ne bouge.
+        let safe = state == "Hold:0"
+            || state == "Check"
+            || state.starts_with("Alarm")
+            || (state == "Idle" && self.pending.is_empty() && settled);
         if safe {
             self.stopping = None;
             self.write_rt(rt::RESET);
@@ -385,6 +428,18 @@ impl Worker {
             }
             Err(e) => return Err(e),
         };
+        if n > 0 {
+            self.last_rx = Instant::now();
+        }
+        // GRBL ne traite pas les `?` pendant une prise d'origine, qui peut durer plus de 30 s.
+        let homing = self.user_sent.iter().any(|l| l.starts_with("$H"));
+        if self.watched && !homing && self.last_rx.elapsed() > self.silence_limit {
+            let secs = self.silence_limit.as_secs_f32();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("GRBL ne répond plus depuis {secs:.0} s"),
+            ));
+        }
         self.rx.extend_from_slice(&buf[..n]);
         while let Some(i) = self.rx.iter().position(|&b| b == b'\n') {
             let raw: Vec<u8> = self.rx.drain(..=i).collect();
@@ -435,7 +490,6 @@ impl Worker {
                     }
                     continue;
                 }
-                track_spindle(j, &line);
                 (line, Origin::Job, j.next)
             } else {
                 return Ok(());
@@ -456,6 +510,7 @@ impl Worker {
             match origin {
                 Origin::User => {
                     self.user_q.pop_front();
+                    self.user_sent.push_back(line.clone());
                     self.emit(Ev::Console { text: line, out: true });
                 }
                 Origin::Job => self.job.as_mut().unwrap().next += 1,
@@ -469,13 +524,23 @@ impl Worker {
         };
         self.inflight = self.inflight.saturating_sub(len);
         if origin != Origin::Job {
+            let text = self.user_sent.pop_front();
+            if err.is_none()
+                && let Some(t @ ("$H" | "$HZ")) = text.as_deref()
+            {
+                self.emit(Ev::Homed { z_only: t == "$HZ" });
+            }
             return;
         }
         let Some(job) = self.job.as_mut() else { return };
         job.acked += 1;
         if let Some(code) = err {
             let line = job.lines.get(idx).cloned().unwrap_or_default();
-            let msg = format!("ligne {} « {} » : {}", idx + 1, line, grbl::error_text(code));
+            let at = match job.program_line(idx) {
+                Some(n) => format!("ligne {n}"),
+                None => "préambule de reprise".into(),
+            };
+            let msg = format!("{at} « {line} » : {}", grbl::error_text(code));
             // Par sécurité, on arrête tout sur une erreur pendant l'usinage.
             self.job = None;
             self.emit(Ev::JobAborted(msg));
@@ -522,17 +587,26 @@ impl Worker {
                 });
             }
             Line::Status(st) => {
+                self.watched = true;
                 self.stop_progress(&st.state);
-                let idle = st.state == "Idle" && self.pending.is_empty();
-                if idle && self.job.as_ref().is_some_and(|j| j.tool_wait) {
-                    let j = self.job.as_mut().unwrap();
-                    j.tool_wait = false;
-                    j.suspended = true;
-                    let line = j.next;
-                    // La ligne M6 (sans M6) sera envoyée à la reprise ; on lit son T.
-                    let tool = strip_m6(&format!("{}M6", j.lines[line])).and_then(|(_, t)| t);
+                // GRBL en mode test répond « Check », jamais « Idle ».
+                let check = st.state == "Check";
+                let idle = (st.state == "Idle" || check) && self.pending.is_empty();
+                let tool_change = match self.job.as_mut() {
+                    Some(j) if idle && j.tool_wait => {
+                        j.tool_wait = false;
+                        // En mode test, aucun outil à changer : on continue.
+                        j.suspended = !check;
+                        // La ligne M6 (sans M6) sera envoyée à la reprise ; on lit son T.
+                        let tool = strip_m6(&format!("{}M6", j.lines[j.next])).and_then(|(_, t)| t);
+                        let line = j.program_line(j.next).unwrap_or(j.first + 1);
+                        (!check).then_some((tool, line))
+                    }
+                    _ => None,
+                };
+                if let Some((tool, line)) = tool_change {
                     self.user_q.push_back("M5".into());
-                    self.emit(Ev::ToolChange { tool, line: line + 1 });
+                    self.emit(Ev::ToolChange { tool, line });
                 }
                 if self.job.as_ref().is_some_and(|j| j.draining) && idle {
                     self.job = None;
@@ -546,19 +620,25 @@ impl Worker {
                     self.emit(Ev::JobAborted("le contrôleur a redémarré".into()));
                 }
                 self.pending.clear();
+                self.user_sent.clear();
                 self.inflight = 0;
                 self.stopping = None;
+                self.watched = false;
                 self.emit(Ev::Console { text: w, out: false });
+                self.request_config();
             }
             Line::Msg(m) => self.emit(Ev::Console {
                 text: format!("[MSG:{m}]"),
                 out: false,
             }),
             Line::Feedback(t) | Line::Other(t) => self.emit(Ev::Console { text: t, out: false }),
-            Line::Setting(n, v) => self.emit(Ev::Console {
-                text: format!("${n}={v}"),
-                out: false,
-            }),
+            Line::Setting(n, v) => {
+                self.config_seen = true;
+                self.emit(Ev::Console {
+                    text: format!("${n}={v}"),
+                    out: false,
+                })
+            }
         }
     }
 }
@@ -566,22 +646,90 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixtures;
+    use crate::sim::{SimLogRef, SimMove, SimOptions};
 
     fn worker() -> (Worker, Receiver<Ev>) {
         let (tx, rx) = mpsc::channel();
-        let mut w = Worker {
-            ev: tx,
-            port: None,
-            rx: Vec::new(),
-            pending: VecDeque::new(),
-            inflight: 0,
-            user_q: VecDeque::new(),
-            job: None,
-            last_poll: Instant::now(),
-            stopping: None,
-        };
+        let mut w = Worker::new(tx);
         w.open(SIM_PORT);
         (w, rx)
+    }
+
+    /// Surface of the stock, in machine Z; the work zero is set on it at X100 Y100 by `sim_worker`.
+    const STOCK_TOP: f64 = -40.0;
+
+    /// Worker on a simulator built with `opts`, work zero set on the stock; the test reads the simulator's log.
+    fn sim_worker(opts: SimOptions) -> (Worker, Receiver<Ev>, SimLogRef) {
+        let (tx, rx) = mpsc::channel();
+        let log = SimLogRef::default();
+        let mut w = Worker::new(tx);
+        w.port = Some(Box::new(Sim::with(opts, Some(log.clone()))));
+        w.write_rt(b'\n');
+        run_for(&mut w, Duration::from_millis(50));
+        w.handle_cmd(Cmd::Send(format!("G53G0X100Y100Z{STOCK_TOP}")));
+        w.handle_cmd(Cmd::Send("G10L20P1X0Y0Z0".into()));
+        run_for(&mut w, Duration::from_millis(100));
+        *log.lock().unwrap() = Default::default();
+        rx.try_iter().for_each(drop);
+        (w, rx, log)
+    }
+
+    fn fast() -> SimOptions {
+        SimOptions {
+            speed: 1000.0,
+            surface: Box::new(|_, _| STOCK_TOP),
+            ..Default::default()
+        }
+    }
+
+    /// Runs until the job ends (done or aborted) and returns every event.
+    fn run_job(w: &mut Worker, rx: &Receiver<Ev>, limit: Duration) -> Vec<Ev> {
+        let t = Instant::now();
+        let mut evs = Vec::new();
+        while t.elapsed() < limit {
+            w.pump().unwrap();
+            evs.extend(rx.try_iter());
+            if evs.iter().any(|e| matches!(e, Ev::JobDone | Ev::JobAborted(_))) {
+                break;
+            }
+        }
+        evs
+    }
+
+    fn aborts(evs: &[Ev]) -> Vec<&str> {
+        evs.iter()
+            .filter_map(|e| match e {
+                Ev::JobAborted(m) => Some(m.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Real-size files through the link: every line reaches GRBL once, in order, without overflowing its
+    /// 128-byte receive buffer.
+    #[test]
+    fn real_files_stream_without_loss_or_overflow() {
+        for (name, text) in [
+            ("isolation", fixtures::pcb_isolation()),
+            ("perçage", fixtures::drilling()),
+            ("détourage", fixtures::contour()),
+        ] {
+            let (mut w, rx, log) = sim_worker(fast());
+            let lines = fixtures::cleaned(&text);
+            w.handle_cmd(Cmd::StartJob(lines.clone().into()));
+            let evs = run_job(&mut w, &rx, Duration::from_secs(30));
+            let done = evs.iter().any(|e| matches!(e, Ev::JobDone));
+            assert!(done, "{name} : usinage non terminé {:?}", aborts(&evs));
+            let l = log.lock().unwrap();
+            assert_eq!(l.lines, lines, "{name} : lignes perdues, doublées ou modifiées");
+            assert!(
+                !l.overflow && l.max_rx <= 127,
+                "{name} : tampon dépassé ({} octets)",
+                l.max_rx
+            );
+            assert!(l.max_rx > 100, "{name} : tampon sous-utilisé ({} octets)", l.max_rx);
+        }
     }
 
     fn run_for(w: &mut Worker, d: Duration) {
@@ -599,7 +747,9 @@ mod tests {
         let (mut w, rx) = worker();
         run_for(&mut w, Duration::from_millis(100));
         let job = ["G21G90", "G0X1", "G0X-5", "G1X100F3000", "G1Y100", "G1X0"];
-        w.handle_cmd(Cmd::StartJob(job.iter().map(|s| s.to_string()).collect()));
+        w.handle_cmd(Cmd::StartJob(
+            job.iter().map(|s| s.to_string()).collect::<Vec<_>>().into(),
+        ));
         run_for(&mut w, Duration::from_millis(3000));
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(
@@ -615,7 +765,7 @@ mod tests {
     fn job_done_only_when_motion_finished() {
         let (mut w, rx) = worker();
         run_for(&mut w, Duration::from_millis(100));
-        w.handle_cmd(Cmd::StartJob(vec!["G1X20F1200".into()])); // 1 s de mouvement
+        w.handle_cmd(Cmd::StartJob(vec!["G1X20F1200".to_string()].into())); // 1 s de mouvement
         run_for(&mut w, Duration::from_millis(500));
         assert!(
             !rx.try_iter().any(|e| matches!(e, Ev::JobDone)),
@@ -641,7 +791,9 @@ mod tests {
         let (mut w, rx) = worker();
         run_for(&mut w, Duration::from_millis(100));
         let job = ["G21G90", "M3S12000", "G1X10F3000", "T2M6", "G1X20F3000", "M5"];
-        w.handle_cmd(Cmd::StartJob(job.iter().map(|s| s.to_string()).collect()));
+        w.handle_cmd(Cmd::StartJob(
+            job.iter().map(|s| s.to_string()).collect::<Vec<_>>().into(),
+        ));
         run_for(&mut w, Duration::from_millis(800));
         let evs: Vec<Ev> = rx.try_iter().collect();
         assert!(
@@ -672,7 +824,7 @@ mod tests {
     fn stop_while_moving_has_no_alarm() {
         let (mut w, rx) = worker();
         run_for(&mut w, Duration::from_millis(100));
-        w.handle_cmd(Cmd::StartJob(vec!["G1X-200F600".into()]));
+        w.handle_cmd(Cmd::StartJob(vec!["G1X-200F600".to_string()].into()));
         run_for(&mut w, Duration::from_millis(600));
         w.handle_cmd(Cmd::Stop);
         run_for(&mut w, Duration::from_millis(1500));
@@ -725,5 +877,117 @@ mod tests {
             matches!(next_link_event(&rx), Some(Ev::Connected(_))),
             "thread grbl arrêté après l'échec de connexion"
         );
+    }
+
+    /// $C validation: a job run in check mode must end (GRBL reports `Check`, never `Idle`).
+    #[test]
+    fn check_mode_job_finishes() {
+        let (mut w, rx, _) = sim_worker(fast());
+        w.handle_cmd(Cmd::Send("$C".into()));
+        run_for(&mut w, Duration::from_millis(100));
+        w.handle_cmd(Cmd::StartJob(fixtures::cleaned(&fixtures::drilling()).into()));
+        let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+        assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+    }
+
+    /// A board that resets when the port opens loses what was sent before its welcome message: `$$` must still
+    /// be read (travel for the limits check, rates for the estimate).
+    #[test]
+    fn settings_are_read_from_a_board_that_resets_on_open() {
+        let (tx, rx) = mpsc::channel();
+        let mut w = Worker::new(tx);
+        let opts = SimOptions {
+            boot: Duration::from_millis(300),
+            ..Default::default()
+        };
+        w.port = Some(Box::new(Sim::with(opts, None)));
+        w.write_rt(b'\n');
+        // What the screen sends on `Connected`.
+        w.handle_cmd(Cmd::Send("$G".into()));
+        w.handle_cmd(Cmd::Send("$$".into()));
+        run_for(&mut w, Duration::from_millis(800));
+        let got = rx
+            .try_iter()
+            .any(|e| matches!(e, Ev::Console { text, .. } if text.starts_with("$130=")));
+        assert!(got, "$$ perdu pendant le démarrage de la carte");
+    }
+
+    /// After M6 the user probes (G0 retract, probe feed) before resuming: the program must go on with its own
+    /// modal state. Here `Z-0.1` after the change is a G1 plunge at F100, not a rapid.
+    #[test]
+    fn tool_change_restores_the_program_modal_state() {
+        let (mut w, rx, log) = sim_worker(fast());
+        let job = ["G21G90", "G0Z2", "G1Z-0.1F100", "X5", "Z2", "T2M6", "Z-0.1", "X10"];
+        w.handle_cmd(Cmd::StartJob(
+            job.iter().map(|s| s.to_string()).collect::<Vec<_>>().into(),
+        ));
+        run_for(&mut w, Duration::from_millis(500));
+        assert!(rx.try_iter().any(|e| matches!(e, Ev::ToolChange { .. })));
+        for l in ["G21G91", "G38.2Z-10F20", "G90", "G10L20P0Z0", "G91", "G0Z4", "G90"] {
+            w.handle_cmd(Cmd::Send(l.into()));
+        }
+        run_for(&mut w, Duration::from_millis(300));
+        w.handle_cmd(Cmd::ResumeJob);
+        let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+        assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+        let l = log.lock().unwrap();
+        let after: Vec<&SimMove> = l.moves.iter().rev().take(2).collect();
+        assert!(
+            after.iter().all(|m| !m.rapid && m.feed == 100.0),
+            "après le changement d'outil : {after:?}"
+        );
+    }
+
+    /// An error after a resume names the program's line, not the index in the resume list.
+    #[test]
+    fn error_after_resume_names_the_program_line() {
+        let (mut w, rx, _) = sim_worker(fast());
+        let lines = ["G21G90", "G0Z2", "G0X1", "G0X-500"].map(String::from).to_vec();
+        w.handle_cmd(Cmd::StartJob(JobLines {
+            lines,
+            first: 10,
+            preamble: 2,
+        }));
+        let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+        let why = aborts(&evs);
+        assert!(why.first().is_some_and(|m| m.contains("ligne 12 ")), "{why:?}");
+    }
+
+    /// A board that stops answering while the USB port stays open: the link is declared lost.
+    #[test]
+    fn silent_grbl_closes_the_link() {
+        let (mut w, _rx, log) = sim_worker(fast());
+        w.silence_limit = Duration::from_millis(300);
+        // Watching starts with the first status report.
+        run_for(&mut w, Duration::from_millis(300));
+        assert!(w.watched);
+        log.lock().unwrap().frozen = true;
+        let t = Instant::now();
+        let err = loop {
+            if let Err(e) = w.pump() {
+                break e;
+            }
+            assert!(t.elapsed() < Duration::from_secs(2), "GRBL muet non détecté");
+        };
+        assert!(err.to_string().contains("ne répond plus"), "{err}");
+    }
+
+    /// GRBL does not answer `?` while homing: a long homing cycle is not taken for a dead board, and its end is
+    /// reported.
+    #[test]
+    fn homing_silence_is_not_a_lost_link() {
+        let (mut w, rx, _) = sim_worker(SimOptions {
+            speed: 10.0,
+            ..Default::default()
+        });
+        w.silence_limit = Duration::from_millis(300);
+        w.handle_cmd(Cmd::Send("$H".into()));
+        let t = Instant::now();
+        let mut homed = false;
+        while t.elapsed() < Duration::from_secs(2) && !homed {
+            w.pump().expect("liaison coupée pendant la prise d'origine");
+            homed = rx.try_iter().any(|e| matches!(e, Ev::Homed { z_only: false }));
+        }
+        assert!(homed);
     }
 }
