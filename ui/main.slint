@@ -433,6 +433,9 @@ export component AppWindow inherits Window {
     in property <string> level-run;
     in property <string> level-flat;
     in property <string> level-badge;
+    // Surfaçage : X, Y, fraise, recouvrement, profondeur, passe, avance (pavé 50 à 56)
+    in property <[string]> surf-values: ["100", "100", "22", "40", "0.5", "0.5", "1500"];
+    in property <string> surf-summary;
     // Broches actives du rapport d'état (X Y Z fins de course, P sonde, D porte)
     in property <string> pins;
 
@@ -494,6 +497,7 @@ export component AppWindow inherits Window {
     callback check-flatness();
     callback set-leveling(bool);
     callback clear-map();
+    callback make-surfacing();
     callback edit(int);           // ouvre le pavé pour un champ (voir main.rs)
     callback keypad-key(string);
     callback keypad-ok();
@@ -559,6 +563,7 @@ export component AppWindow inherits Window {
                 NavItem { icon: Icons.job; text: "Usinage"; active: root.page == 2; clicked => { root.page = 2; } }
                 NavItem { icon: Icons.console; text: "Console"; active: root.page == 3; clicked => { root.page = 3; } }
                 NavItem { icon: Icons.machine; text: "Machine"; active: root.page == 4; clicked => { root.page = 4; root.refresh-ports(); } }
+                NavItem { icon: Icons.ruler; text: "Surfaçage"; active: root.page == 6; clicked => { root.page = 6; } }
                 Rectangle { }
             }
             Rectangle {
@@ -1220,6 +1225,63 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                 }
                             }
+                        }
+                    }
+                }
+
+                // ---- Surfaçage ----
+                if root.page == 6: HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    Panel {
+                        title: "Surfaçage — programme généré";
+                        icon: Icons.ruler;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Longueur de la zone (X)"; value: root.surf-values[0]; unit: "mm"; clicked => { root.edit(50); } }
+                                Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Largeur de la zone (Y)"; value: root.surf-values[1]; unit: "mm"; clicked => { root.edit(51); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Diamètre de la fraise"; value: root.surf-values[2]; unit: "mm"; clicked => { root.edit(52); } }
+                                Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Recouvrement des rangées"; value: root.surf-values[3]; unit: "%"; clicked => { root.edit(53); } }
+                            }
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Profondeur totale"; value: root.surf-values[4]; unit: "mm"; clicked => { root.edit(54); } }
+                                Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Profondeur par passe"; value: root.surf-values[5]; unit: "mm"; clicked => { root.edit(55); } }
+                            }
+                            Field { label: "Avance"; value: root.surf-values[6]; unit: "mm/min"; clicked => { root.edit(56); } }
+                            Caption { text: root.surf-summary; color: Pal.text; wrap: word-wrap; }
+                            Rectangle { }
+                            Btn {
+                                height: 60px;
+                                text: "CRÉER ET CHARGER LE PROGRAMME";
+                                icon: Icons.job;
+                                size: 16px;
+                                bg: Pal.primary;
+                                enabled: !root.job-running;
+                                clicked => { root.make-surfacing(); }
+                            }
+                        }
+                    }
+                    Panel {
+                        width: 300px;
+                        title: "Déroulement";
+                        icon: Icons.info;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Caption { text: "1. Mesure la zone à surfacer et règle les valeurs"; wrap: word-wrap; }
+                            Caption { text: "2. CRÉER ET CHARGER : le fichier va dans le dossier gcodes, la vue 3D le montre"; wrap: word-wrap; }
+                            Caption { text: "3. Zéro X/Y au coin avant gauche de la zone"; wrap: word-wrap; }
+                            Caption { text: "4. Zéro Z sur le point le plus haut de la pièce"; wrap: word-wrap; }
+                            Caption { text: "5. DÉMARRER. La fraise plonge hors de la pièce et la dépasse de son rayon + 1 mm de chaque côté en X"; wrap: word-wrap; }
+                            Caption { text: "Pour une pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."; color: Pal.text; wrap: word-wrap; }
+                            Rectangle { }
                         }
                     }
                 }

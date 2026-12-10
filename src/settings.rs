@@ -15,6 +15,14 @@ pub struct Settings {
     /// Autonivelage : pas demandé de la grille et marge autour de la zone de coupe (mm).
     pub grid_step: f64,
     pub grid_margin: f64,
+    /// Surfaçage : zone, diamètre de fraise, recouvrement (%), profondeur, passe (mm), avance (mm/min).
+    pub surf_x: f64,
+    pub surf_y: f64,
+    pub surf_tool: f64,
+    pub surf_overlap: f64,
+    pub surf_depth: f64,
+    pub surf_pass: f64,
+    pub surf_feed: f64,
 }
 
 impl Default for Settings {
@@ -27,6 +35,13 @@ impl Default for Settings {
             spindle: 10000.0,
             grid_step: 5.0,
             grid_margin: 0.5,
+            surf_x: 100.0,
+            surf_y: 100.0,
+            surf_tool: 22.0,
+            surf_overlap: 40.0,
+            surf_depth: 0.5,
+            surf_pass: 0.5,
+            surf_feed: 1500.0,
         }
     }
 }
@@ -71,6 +86,13 @@ impl Settings {
                 "broche_vitesse" => s.spindle = v,
                 "nivelage_pas" => s.grid_step = v,
                 "nivelage_marge" => s.grid_margin = v,
+                "surfacage_x" => s.surf_x = v,
+                "surfacage_y" => s.surf_y = v,
+                "surfacage_fraise" => s.surf_tool = v,
+                "surfacage_recouvrement" => s.surf_overlap = v,
+                "surfacage_profondeur" => s.surf_depth = v,
+                "surfacage_passe" => s.surf_pass = v,
+                "surfacage_avance" => s.surf_feed = v,
                 _ => {}
             }
         }
@@ -87,14 +109,28 @@ impl Settings {
              palpage_degagement = {}\n\
              broche_vitesse = {}\n\
              nivelage_pas = {}\n\
-             nivelage_marge = {}\n",
+             nivelage_marge = {}\n\
+             surfacage_x = {}\n\
+             surfacage_y = {}\n\
+             surfacage_fraise = {}\n\
+             surfacage_recouvrement = {}\n\
+             surfacage_profondeur = {}\n\
+             surfacage_passe = {}\n\
+             surfacage_avance = {}\n",
             fmt_num(self.plate),
             fmt_num(self.depth),
             fmt_num(self.feed),
             fmt_num(self.retract),
             fmt_num(self.spindle),
             fmt_num(self.grid_step),
-            fmt_num(self.grid_margin)
+            fmt_num(self.grid_margin),
+            fmt_num(self.surf_x),
+            fmt_num(self.surf_y),
+            fmt_num(self.surf_tool),
+            fmt_num(self.surf_overlap),
+            fmt_num(self.surf_depth),
+            fmt_num(self.surf_pass),
+            fmt_num(self.surf_feed)
         );
         std::fs::write(Self::path(), text)
     }
@@ -102,6 +138,19 @@ impl Settings {
     /// Séquence de palpage Z, identique au mode « WCS » de CNCjs :
     /// descente relative jusqu'au contact, le dessus de la plaque devient Z = épaisseur
     /// dans le repère actif, puis dégagement.
+    pub fn surfacing(&self) -> crate::surfacing::Surfacing {
+        crate::surfacing::Surfacing {
+            x: self.surf_x,
+            y: self.surf_y,
+            tool: self.surf_tool,
+            overlap: self.surf_overlap,
+            depth: self.surf_depth,
+            pass: self.surf_pass,
+            feed: self.surf_feed,
+            spindle: self.spindle,
+        }
+    }
+
     /// `surface` : Z pièce de la surface sous la plaque (0, ou la hauteur de la carte d'autonivelage).
     pub fn probe_lines_at(&self, surface: f64) -> Vec<String> {
         vec![
@@ -228,6 +277,8 @@ mod tests {
             spindle: 12000.0,
             grid_step: 4.0,
             grid_margin: 1.0,
+            surf_x: 250.0,
+            ..Settings::default()
         };
         s.save().unwrap();
         assert_eq!(Settings::load(), s);

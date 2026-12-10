@@ -74,6 +74,9 @@ pub struct Snapshot {
     /// Changes when the G-code folder changes, so the browser reloads the file list.
     pub files_rev: u64,
     pub history_rev: u64,
+    /// Surfacing settings: X, Y, tool, overlap (%), depth, pass (mm), feed (mm/min), and what they give.
+    pub surfacing: [f64; 7],
+    pub surfacing_info: String,
     pub level: LevelSnap,
 }
 

@@ -15,6 +15,7 @@ mod shared;
 mod sim;
 #[cfg(test)]
 mod snapshots;
+mod surfacing;
 mod toolpath;
 mod web;
 
@@ -168,6 +169,12 @@ fn setting_range(field: SettingField) -> (f64, f64) {
         SettingField::Spindle => (0.0, 30000.0),
         SettingField::GridStep => (3.0, 10.0),
         SettingField::GridMargin => (0.0, 5.0),
+        SettingField::SurfX | SettingField::SurfY => (1.0, 400.0),
+        SettingField::SurfTool => (1.0, 50.0),
+        SettingField::SurfOverlap => (10.0, 90.0),
+        SettingField::SurfDepth => (0.05, 20.0),
+        SettingField::SurfPass => (0.05, 5.0),
+        SettingField::SurfFeed => (50.0, 5000.0),
     }
 }
 
@@ -180,6 +187,13 @@ fn setting_field(target: i32) -> Option<SettingField> {
         5 => SettingField::Spindle,
         6 => SettingField::GridStep,
         7 => SettingField::GridMargin,
+        50 => SettingField::SurfX,
+        51 => SettingField::SurfY,
+        52 => SettingField::SurfTool,
+        53 => SettingField::SurfOverlap,
+        54 => SettingField::SurfDepth,
+        55 => SettingField::SurfPass,
+        56 => SettingField::SurfFeed,
         _ => return None,
     })
 }
@@ -201,6 +215,13 @@ fn edit_base_title(target: i32) -> &'static str {
         5 => "Vitesse de broche (tr/min)",
         6 => "Pas de la grille d'autonivelage (mm)",
         7 => "Marge autour de la zone de coupe (mm)",
+        50 => "Surfaçage : longueur de la zone en X (mm)",
+        51 => "Surfaçage : largeur de la zone en Y (mm)",
+        52 => "Surfaçage : diamètre de la fraise (mm)",
+        53 => "Surfaçage : recouvrement entre deux rangées (% du diamètre)",
+        54 => "Surfaçage : profondeur totale à enlever (mm)",
+        55 => "Surfaçage : profondeur par passe (mm)",
+        56 => "Surfaçage : avance (mm/min)",
         10 => "Position pièce de X à définir ici (mm)",
         11 => "Position pièce de Y à définir ici (mm)",
         12 => "Position pièce de Z à définir ici (mm)",
@@ -221,6 +242,23 @@ fn apply_settings(ui: &AppWindow, s: &Settings) {
     ui.set_probe_retract(fmt_num(s.retract).into());
     ui.set_grid_step(fmt_num(s.grid_step).into());
     ui.set_grid_margin(fmt_num(s.grid_margin).into());
+    ui.set_surf_values(ModelRc::new(VecModel::from(
+        surf_values(s).map(|v| SharedString::from(fmt_num(v))).to_vec(),
+    )));
+    ui.set_surf_summary(s.surfacing().summary().into());
+}
+
+/// Surfacing fields in screen order (keypad targets 50 to 56).
+fn surf_values(s: &Settings) -> [f64; 7] {
+    [
+        s.surf_x,
+        s.surf_y,
+        s.surf_tool,
+        s.surf_overlap,
+        s.surf_depth,
+        s.surf_pass,
+        s.surf_feed,
+    ]
 }
 
 fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
@@ -1051,6 +1089,27 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             }
             a.level_on = on;
         }
+        Action::Surfacing => {
+            let s = a.settings.surfacing();
+            let prog = s.program()?;
+            let dir = files::Roots::from_env().gcodes;
+            let path = dir.join(s.file_name());
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&path, prog.join("\n") + "\n"))
+                .map_err(|e| format!("Programme de surfaçage non écrit : {e}"))?;
+            a.files_rev += 1;
+            load_file(ui, a, path)?;
+            refresh_files(ui, a);
+            ui.set_page(2);
+            set_msg(
+                ui,
+                &format!(
+                    "{} créé et chargé : vérifie la vue 3D, puis zéro X/Y au coin avant gauche et Z0 sur le point le plus haut",
+                    s.file_name()
+                ),
+                false,
+            );
+        }
         Action::ClearMap => {
             a.map = None;
             a.level_on = false;
@@ -1070,6 +1129,13 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
                 SettingField::Spindle => &mut s.spindle,
                 SettingField::GridStep => &mut s.grid_step,
                 SettingField::GridMargin => &mut s.grid_margin,
+                SettingField::SurfX => &mut s.surf_x,
+                SettingField::SurfY => &mut s.surf_y,
+                SettingField::SurfTool => &mut s.surf_tool,
+                SettingField::SurfOverlap => &mut s.surf_overlap,
+                SettingField::SurfDepth => &mut s.surf_depth,
+                SettingField::SurfPass => &mut s.surf_pass,
+                SettingField::SurfFeed => &mut s.surf_feed,
             } = value;
             apply_settings(ui, &a.settings);
             match a.settings.save() {
@@ -1341,6 +1407,8 @@ fn publish(ui: &AppWindow, a: &App) {
         load_id: a.load_id,
         files_rev: a.files_rev,
         history_rev: a.history_rev,
+        surfacing: surf_values(&a.settings),
+        surfacing_info: a.settings.surfacing().summary(),
         level: {
             let p = autolevel::panel(a);
             shared::LevelSnap {
@@ -1598,6 +1666,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 5 => fmt_num(s.spindle),
                 6 => fmt_num(s.grid_step),
                 7 => fmt_num(s.grid_margin),
+                50..=56 => fmt_num(surf_values(s)[(target - 50) as usize]),
                 30 => (a.resume_hint.unwrap_or(0) + 1).to_string(),
                 40 => ui.get_custom_step().to_string(),
                 41 => ui.get_z_custom_step().to_string(),
@@ -1804,6 +1873,12 @@ fn main() -> Result<(), slint::PlatformError> {
         let act = act.clone();
         move |on| {
             act(Action::SetLeveling { on });
+        }
+    });
+    ui.on_make_surfacing({
+        let act = act.clone();
+        move || {
+            act(Action::Surfacing);
         }
     });
     ui.on_clear_map({

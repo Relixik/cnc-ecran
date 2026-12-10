@@ -36,6 +36,13 @@ pub enum SettingField {
     Spindle,
     GridStep,
     GridMargin,
+    SurfX,
+    SurfY,
+    SurfTool,
+    SurfOverlap,
+    SurfDepth,
+    SurfPass,
+    SurfFeed,
 }
 
 #[derive(Clone, PartialEq, Debug, Deserialize)]
@@ -131,6 +138,8 @@ pub enum Action {
         on: bool,
     },
     ClearMap,
+    /// Writes the surfacing program of the current settings into the G-code folder and loads it.
+    Surfacing,
     SetSetting {
         field: SettingField,
         value: f64,
@@ -331,7 +340,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
             Err("Impossible en mode test : GRBL ne palpe pas".into())
         }
         ProbeGrid { .. } | CheckFlatness { .. } => ok(g.connected && idle && !g.job_running),
-        SetLeveling { .. } | ClearMap => ok(!g.job_running),
+        SetLeveling { .. } | ClearMap | Surfacing => ok(!g.job_running),
         SetSetting { .. } => Ok(()),
         SetMacros { macros } => macros_refusal(macros).map_or(Ok(()), Err),
     }
@@ -396,6 +405,7 @@ pub fn label(action: &Action) -> String {
         SetLeveling { on: true } => "autonivelage activé".into(),
         SetLeveling { on: false } => "autonivelage désactivé".into(),
         ClearMap => "carte de hauteurs effacée".into(),
+        Surfacing => "programme de surfaçage créé".into(),
         SetSetting { .. } => "réglage modifié".into(),
     }
 }

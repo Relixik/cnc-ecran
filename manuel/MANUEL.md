@@ -27,6 +27,7 @@ routine pour chaque usinage. Les captures d'écran sont dans `manuel/captures/`.
 | **Fichiers** | Choisir le programme G-code à usiner (dossier gcodes, clé USB, historique) |
 | **Usinage** | Vue 3D du parcours, lancement, progression, corrections de vitesse |
 | **Console** | Envoyer une commande à la main, lire les réponses de GRBL |
+| **Surfaçage** | Créer un programme qui aplanit le dessus d'une pièce (bois, plastique) |
 | **Machine** | Connexion USB, repère de travail (G54…), prise d'origine, réglages GRBL, mode test, reset, redémarrage du logiciel, extinction du CB1 |
 
 **Le vocabulaire utile**
@@ -302,7 +303,7 @@ Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau). Rien à
   grille de 10 mm et la course de la machine en pointillés, console et caméra.
   Le nom du programme chargé est en titre du panneau Usinage ; survole ses dimensions
   pour voir les bornes X, Y, Z. Un bouton grisé explique pourquoi quand on le survole.
-- **Panneaux repliables** : Palpage Z, Autonivelage PCB, Broche, Macros, Machine et Caméra se replient
+- **Panneaux repliables** : Palpage Z, Autonivelage PCB, Surfaçage, Broche, Macros, Machine et Caméra se replient
   d'un clic sur leur titre ; le navigateur s'en souvient.
 - **Pilotage** : tout ce que fait l'écran (déplacements, zéros, palpage, origine,
   broche, macros, lancement, reprise à une ligne, corrections, saisie G-code).
@@ -390,3 +391,35 @@ vérifier le bridage avant de lancer une grille.
   changer. Refais-le avant d'usiner.
 - Hors de la zone palpée, l'écran utilise la hauteur du bord le plus proche et le signale
   au lancement.
+
+---
+
+## 10. Surfaçage
+
+Pour le bois ou le plastique, on ne corrige pas le programme : on **rend la pièce plane**.
+Surface une face, retourne la pièce, surface l'autre : les deux faces sont alors
+parallèles et le zéro Z fait à la plaque est juste partout.
+
+### Créer le programme
+
+1. Page **Surfaçage** (ou panneau **Surfaçage** de la page web).
+2. Règle la zone (**longueur X**, **largeur Y**), le **diamètre de la fraise** (fraise à
+   surfacer de 22 mm par défaut), le **recouvrement** entre deux rangées (40 %), la
+   **profondeur totale** à enlever, la **profondeur par passe** et l'**avance**.
+   La ligne de résumé donne le nombre de rangées, de passes et la durée.
+3. **CRÉER ET CHARGER LE PROGRAMME** : le fichier `surfacage-Lxl.nc` est écrit dans le
+   dossier gcodes et chargé. La page Usinage le montre en 3D.
+
+### Usiner
+
+1. **PRISE D'ORIGINE**, pièce bridée **sans bride dans la zone ni à moins d'un rayon de
+   fraise + 1 mm des bords en X** : la fraise plonge hors de la pièce, à gauche.
+2. **ZÉRO XY** au coin avant gauche de la zone.
+3. **Zéro Z sur le point le plus haut** de la pièce (plaque de palpage) : la fraise
+   n'enlève jamais plus d'une profondeur de passe à la fois.
+4. Allume la défonceuse si elle a son propre interrupteur, puis **DÉMARRER**, main près
+   de l'arrêt d'urgence. La fraise fait des allers-retours en X, rangée après rangée, et
+   recommence une passe plus bas jusqu'à la profondeur totale.
+
+S'il reste des zones non surfacées, refais le zéro Z sur la surface déjà usinée et relance
+le programme : il enlève la profondeur totale une nouvelle fois.

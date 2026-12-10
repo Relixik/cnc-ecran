@@ -862,6 +862,33 @@ function levelPanel() {
   );
 }
 
+/** Surfacing program generator: same settings and action as the screen's Surfaçage page. */
+function surfacingPanel() {
+  const fields = [
+    ["surf_x", "Longueur de la zone (X)", "mm"],
+    ["surf_y", "Largeur de la zone (Y)", "mm"],
+    ["surf_tool", "Diamètre de la fraise", "mm"],
+    ["surf_overlap", "Recouvrement des rangées", "%"],
+    ["surf_depth", "Profondeur totale", "mm"],
+    ["surf_pass", "Profondeur par passe", "mm"],
+    ["surf_feed", "Avance", "mm/min"],
+  ];
+  const form = document.createElement("div");
+  form.className = "probe";
+  fields.forEach(([field, label, unit], i) => {
+    form.append(Object.assign(document.createElement("span"), { textContent: label }), settingInput(field, (s) => s.surfacing[i]), Object.assign(document.createElement("span"), { textContent: unit }));
+  });
+  const info = textOf("hint");
+  renderHooks.push((s) => (info.textContent = s.surfacing_info));
+  return foldPanel(
+    "Surfaçage",
+    form,
+    info,
+    rowOf(button("Créer et charger le programme", { action: "surfacing" }, (s) => !s.job_running, "primary", "job")),
+    textOf("hint", "Origine X0 Y0 au coin avant gauche de la zone, Z0 sur le point le plus haut de la pièce. Pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."),
+  );
+}
+
 function setupControls() {
   const c = $("controls");
   const pad = document.createElement("div");
@@ -962,6 +989,7 @@ function setupControls() {
   );
 
   c.appendChild(levelPanel());
+  c.appendChild(surfacingPanel());
   c.appendChild(
     foldPanel(
       "Broche",
