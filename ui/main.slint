@@ -421,6 +421,18 @@ export component AppWindow inherits Window {
     // Dernier palpage : texte et 0 aucun, 1 réussi, 2 échec
     in property <string> probe-result;
     in property <int> probe-result-kind: 0;
+    // Autonivelage PCB (deuxième vue de la page Palpage)
+    in-out property <int> probe-tab: 0;
+    in property <string> grid-step: "5";
+    in property <string> grid-margin: "0.5";
+    in property <string> level-zone;
+    in property <string> level-map: "Aucune carte";
+    // 0 aucune, 1 utilisable, 2 utilisable mais voilée, 3 inutilisable
+    in property <int> level-map-kind: 0;
+    in property <bool> level-on: false;
+    in property <string> level-run;
+    in property <string> level-flat;
+    in property <string> level-badge;
     // Broches actives du rapport d'état (X Y Z fins de course, P sonde, D porte)
     in property <string> pins;
 
@@ -478,6 +490,10 @@ export component AppWindow inherits Window {
     callback command(string);
     callback realtime(int);
     callback probe-z();
+    callback probe-grid();
+    callback check-flatness();
+    callback set-leveling(bool);
+    callback clear-map();
     callback edit(int);           // ouvre le pavé pour un champ (voir main.rs)
     callback keypad-key(string);
     callback keypad-ok();
@@ -948,12 +964,14 @@ export component AppWindow inherits Window {
                 }
 
                 // ---- Palpage Z ----
-                if root.page == 5: HorizontalLayout {
+                if root.page == 5 && root.probe-tab == 0: HorizontalLayout {
                     padding: 8px;
                     spacing: 8px;
                     Panel {
                         title: "Palpage Z — plaque de contact";
                         icon: Icons.probe;
+                        action-text: "AUTONIVELAGE PCB ›";
+                        action => { root.probe-tab = 1; }
                         VerticalLayout {
                             padding: 12px;
                             spacing: 10px;
@@ -1088,6 +1106,119 @@ export component AppWindow inherits Window {
                                 Caption { text: "4. Dessus de la pièce = Z0, puis remontée"; wrap: word-wrap; }
                                 Caption { text: "5. Retirez la plaque et la pince"; wrap: word-wrap; }
                                 Rectangle { }
+                            }
+                        }
+                    }
+                }
+
+                // ---- Autonivelage PCB ----
+                if root.page == 5 && root.probe-tab == 1: HorizontalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    Panel {
+                        title: "Autonivelage PCB";
+                        icon: Icons.probe;
+                        action-text: "‹ PALPAGE Z";
+                        action => { root.probe-tab = 0; }
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                Field { label: "Pas de la grille"; value: root.grid-step; unit: "mm"; clicked => { root.edit(6); } }
+                                Field { label: "Marge autour de la coupe"; value: root.grid-margin; unit: "mm"; clicked => { root.edit(7); } }
+                            }
+                            Caption { text: root.level-zone; color: Pal.text; wrap: word-wrap; }
+                            Btn {
+                                height: 64px;
+                                text: "PALPER LA GRILLE";
+                                icon: Icons.zdown;
+                                size: 17px;
+                                icon-size: 24px;
+                                bg: Pal.primary;
+                                enabled: root.can-cmd && !root.job-running && root.job-loaded && !root.probe-contact && !root.check-mode;
+                                clicked => { root.probe-grid(); }
+                            }
+                            Btn {
+                                height: 48px;
+                                text: "CONTRÔLE DE PLANÉITÉ (4 COINS + CENTRE)";
+                                size: 13px;
+                                enabled: root.can-cmd && !root.job-running && root.job-loaded && !root.probe-contact && !root.check-mode;
+                                clicked => { root.check-flatness(); }
+                            }
+                            if root.level-run != "": Text { text: root.level-run; color: Pal.info; font-size: 18px; font-weight: 500; }
+                            Rectangle { }
+                            Caption { text: "1. PCB fixé, programme d'isolation chargé, zéros X/Y faits, zéro Z approximatif à la plaque"; wrap: word-wrap; }
+                            Caption { text: "2. Pince sur le cuivre : CONTACT doit s'allumer quand la fraise touche le PCB"; wrap: word-wrap; }
+                            Caption { text: "3. La grille refait le zéro Z sur le cuivre au premier point (coin avant gauche), puis palpe le reste"; wrap: word-wrap; }
+                            Caption { text: "4. Active l'autonivelage. Après un changement d'outil, palpe Z à la plaque n'importe où sur le PCB"; wrap: word-wrap; }
+                        }
+                    }
+                    VerticalLayout {
+                        width: 320px;
+                        spacing: 8px;
+                        Rectangle {
+                            height: 48px;
+                            border-radius: 4px;
+                            background: root.probe-contact ? Pal.success.with-alpha(0.25) : Pal.surface;
+                            border-width: 1px;
+                            border-color: root.probe-contact ? Pal.success : Pal.line;
+                            HorizontalLayout {
+                                alignment: center;
+                                spacing: 10px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon { commands: Icons.contact; s: 24px; fill: root.probe-contact ? Pal.success : Pal.faint; }
+                                }
+                                Text { text: root.probe-contact ? "CONTACT" : "Pas de contact"; color: root.probe-contact ? Pal.text : Pal.dim; font-size: 16px; font-weight: 500; vertical-alignment: center; }
+                            }
+                        }
+                        Panel {
+                            title: "Carte de hauteurs";
+                            icon: Icons.info;
+                            VerticalLayout {
+                                padding: 12px;
+                                spacing: 10px;
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    Rectangle {
+                                        width: 4px;
+                                        border-radius: 2px;
+                                        background: root.level-map-kind == 1 ? Pal.success : root.level-map-kind == 2 ? Pal.warning : root.level-map-kind == 3 ? Pal.error : Pal.faint;
+                                    }
+                                    Text { text: root.level-map; color: root.level-map-kind == 0 ? Pal.dim : Pal.text; font-size: 13px; wrap: word-wrap; }
+                                }
+                                Rectangle { }
+                                Btn {
+                                    height: 56px;
+                                    text: root.level-on ? "AUTONIVELAGE ACTIF" : "AUTONIVELAGE INACTIF";
+                                    icon: root.level-on ? Icons.play : Icons.pause;
+                                    size: 14px;
+                                    bg: root.level-on ? Pal.success : Pal.btn;
+                                    enabled: !root.job-running && (root.level-on || root.level-map-kind == 1 || root.level-map-kind == 2);
+                                    clicked => { root.set-leveling(!root.level-on); }
+                                }
+                                Btn {
+                                    height: 40px;
+                                    text: "EFFACER LA CARTE";
+                                    size: 12px;
+                                    enabled: !root.job-running && root.level-map-kind != 0;
+                                    clicked => { root.clear-map(); }
+                                }
+                            }
+                        }
+                        Panel {
+                            title: "Planéité";
+                            icon: Icons.info;
+                            vertical-stretch: 0;
+                            VerticalLayout {
+                                padding: 12px;
+                                Text {
+                                    text: root.level-flat != "" ? root.level-flat : "Pas encore mesurée. Le contrôle ne change ni le zéro ni la carte.";
+                                    color: root.level-flat != "" ? Pal.text : Pal.dim;
+                                    font-size: 13px;
+                                    wrap: word-wrap;
+                                }
                             }
                         }
                     }
@@ -1425,6 +1556,13 @@ export component AppWindow inherits Window {
                                     wrap: word-wrap;
                                     font-size: 13px;
                                     TouchArea { clicked => { root.show-bounds(); } }
+                                }
+                                if root.level-badge != "": Text {
+                                    text: root.level-badge;
+                                    color: Pal.success;
+                                    font-size: 13px;
+                                    font-weight: 500;
+                                    wrap: word-wrap;
                                 }
                                 HorizontalLayout {
                                     spacing: 10px;

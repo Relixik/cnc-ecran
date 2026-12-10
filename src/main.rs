@@ -1,10 +1,13 @@
 mod actions;
+mod autolevel;
 mod files;
 #[cfg(test)]
 mod fixtures;
 mod gcode;
 mod grbl;
+mod heightmap;
 mod history;
+mod level;
 mod link;
 mod resume;
 mod settings;
@@ -79,8 +82,18 @@ struct App {
     job_summary: String,
     job_bounds: String,
     job_path: Option<PathBuf>,
-    /// Usinage en cours : (première ligne du programme exécutée, lignes ajoutées avant).
-    job_map: (usize, usize),
+    /// Usinage en cours : première ligne du programme exécutée (reprise), et lignes du programme acquittées.
+    job_first: usize,
+    sent_line: usize,
+    /// Carte de hauteurs du PCB (autonivelage), appliquée seulement si `level_on`.
+    map: Option<heightmap::Map>,
+    level_on: bool,
+    /// Palpage de grille ou contrôle de planéité en cours (envoyé comme un usinage).
+    probe_run: Option<autolevel::ProbeRun>,
+    /// Résultat du dernier contrôle de planéité.
+    flat_text: String,
+    /// Zone X/Y des coupes (sous Z0) du programme chargé, calculée au chargement.
+    cut_zone: Option<([f64; 2], [f64; 2])>,
     /// Ligne proposée pour une reprise (index à partir de 0).
     resume_hint: Option<usize>,
     /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
@@ -153,6 +166,8 @@ fn setting_range(field: SettingField) -> (f64, f64) {
         SettingField::Feed => (1.0, 1000.0),
         SettingField::Retract => (0.0, 50.0),
         SettingField::Spindle => (0.0, 30000.0),
+        SettingField::GridStep => (3.0, 10.0),
+        SettingField::GridMargin => (0.0, 5.0),
     }
 }
 
@@ -163,6 +178,8 @@ fn setting_field(target: i32) -> Option<SettingField> {
         3 => SettingField::Feed,
         4 => SettingField::Retract,
         5 => SettingField::Spindle,
+        6 => SettingField::GridStep,
+        7 => SettingField::GridMargin,
         _ => return None,
     })
 }
@@ -182,6 +199,8 @@ fn edit_base_title(target: i32) -> &'static str {
         3 => "Vitesse de palpage (mm/min)",
         4 => "Dégagement après contact (mm)",
         5 => "Vitesse de broche (tr/min)",
+        6 => "Pas de la grille d'autonivelage (mm)",
+        7 => "Marge autour de la zone de coupe (mm)",
         10 => "Position pièce de X à définir ici (mm)",
         11 => "Position pièce de Y à définir ici (mm)",
         12 => "Position pièce de Z à définir ici (mm)",
@@ -200,6 +219,8 @@ fn apply_settings(ui: &AppWindow, s: &Settings) {
     ui.set_probe_depth(fmt_num(s.depth).into());
     ui.set_probe_feed(fmt_num(s.feed).into());
     ui.set_probe_retract(fmt_num(s.retract).into());
+    ui.set_grid_step(fmt_num(s.grid_step).into());
+    ui.set_grid_margin(fmt_num(s.grid_margin).into());
 }
 
 fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
@@ -585,11 +606,9 @@ fn render_path_inner(
     a.path_last = (done, tool);
 }
 
-/// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise).
+/// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise et de l'autonivelage).
 fn sent_lines(a: &App) -> usize {
-    let (first, pre) = a.job_map;
-    let acked = a.progress.0;
-    if acked < pre { first } else { first + acked - pre }
+    a.sent_line
 }
 
 fn job_info(a: &App) -> String {
@@ -814,7 +833,14 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
         Action::HomeZ => send("$HZ"),
         Action::Unlock => send("$X"),
         Action::Zero { x, y, z } => {
-            let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, "Z0")]
+            // Un zéro X/Y rend la carte inutilisable : la surface ne compte plus.
+            let surface = if z && !x && !y {
+                autolevel::surface_offset(a)?
+            } else {
+                0.0
+            };
+            let z0 = format!("Z{}", fmt_num(surface));
+            let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
                 .iter()
                 .filter(|(on, _)| *on)
                 .map(|(_, w)| *w)
@@ -826,7 +852,12 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             if !matches!(axis, 'X' | 'Y' | 'Z') || !(-10000.0..=10000.0).contains(&value) {
                 return Err("Valeur hors limites (-10000 à 10000)".into());
             }
-            send(&format!("G10 L20 P0 {axis}{}", fmt_num(value)));
+            let surface = if axis == 'Z' {
+                autolevel::surface_offset(a)?
+            } else {
+                0.0
+            };
+            send(&format!("G10 L20 P0 {axis}{}", fmt_num(value + surface)));
         }
         Action::Goto { to } => send(match to {
             Goto::Xy0 => "G90 G0 X0 Y0",
@@ -854,7 +885,7 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             send("$G");
         }
         Action::Probe => {
-            for l in a.settings.probe_lines() {
+            for l in a.settings.probe_lines_at(autolevel::surface_offset(a)?) {
                 send(&l);
             }
             set_msg(
@@ -913,13 +944,34 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             load_file(ui, a, path)?;
         }
         Action::StartJob { .. } => {
-            if let Some((_, lines)) = &a.job {
-                let _ = tx.send(Cmd::StartJob(lines.clone().into()));
+            let mut note = None;
+            let job = match &a.job {
+                Some((_, lines)) if a.level_on => {
+                    let lv = autolevel::leveled(a, lines)?;
+                    if lv.outside > 0 {
+                        note = Some(format!(
+                            "Autonivelage : {} lignes hors de la carte, hauteur du bord utilisée",
+                            lv.outside
+                        ));
+                    }
+                    Some(JobLines {
+                        lines: lv.lines,
+                        source: lv.source,
+                    })
+                }
+                Some((_, lines)) => Some(lines.clone().into()),
+                None => None,
+            };
+            if let Some(job) = job {
+                let _ = tx.send(Cmd::StartJob(job));
                 a.job_starting = true;
             }
-            a.job_map = (0, 0);
+            a.job_first = 0;
+            a.sent_line = 0;
             if travel(a) == Travel::NoHoming {
                 set_msg(ui, NO_HOMING_NOTICE, true);
+            } else if let Some(n) = note {
+                set_msg(ui, &n, true);
             }
         }
         Action::ResumeAt { line, .. } => {
@@ -928,21 +980,39 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             if n < 2 || n > total {
                 return Err(format!("Ligne à choisir entre 2 et {total}"));
             }
-            // Sans prise d'origine, G53 ne désigne pas le haut de la course : on remonte au plus haut du programme.
-            let raise = (!a.homed[2]).then(|| a.tp.max[2].max(a.wpos.map_or(f32::MIN, |w| w[2])));
-            let r = a
-                .job
+            let Some((_, lines)) = &a.job else {
+                return Err("Aucun programme chargé".into());
+            };
+            // Autonivelage : la reprise part du programme corrigé, à sa première ligne issue de la ligne choisie.
+            let lv = if a.level_on {
+                Some(autolevel::leveled(a, lines)?)
+            } else {
+                None
+            };
+            let tp_lv = lv
                 .as_ref()
-                .and_then(|(_, lines)| resume::build(lines, &a.tp, line, raise));
-            let Some(r) = r else {
+                .map(|l| toolpath::parse_from(&l.lines, a.wpos.unwrap_or_default()));
+            let (prog, tp) = match (&lv, &tp_lv) {
+                (Some(l), Some(t)) => (&l.lines, t),
+                _ => (lines, &a.tp),
+            };
+            let at = match &lv {
+                Some(l) => l.source.iter().position(|&s| s as usize >= line),
+                None => Some(line),
+            };
+            // Sans prise d'origine, G53 ne désigne pas le haut de la course : on remonte au plus haut du programme.
+            let raise = (!a.homed[2]).then(|| tp.max[2].max(a.wpos.map_or(f32::MIN, |w| w[2])));
+            let Some((at, r)) = at.and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r))) else {
                 return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
             };
-            a.job_map = (line, r.preamble);
-            let _ = tx.send(Cmd::StartJob(JobLines {
-                lines: r.lines,
-                first: line,
-                preamble: r.preamble,
-            }));
+            let after: Vec<u32> = match &lv {
+                Some(l) => l.source[at..].to_vec(),
+                None => (at as u32..prog.len() as u32).collect(),
+            };
+            let source = std::iter::repeat_n(link::ADDED, r.preamble).chain(after).collect();
+            a.job_first = line;
+            a.sent_line = line;
+            let _ = tx.send(Cmd::StartJob(JobLines { lines: r.lines, source }));
             a.job_starting = true;
             match travel(a) {
                 Travel::NoHoming => set_msg(ui, NO_HOMING_NOTICE, true),
@@ -951,6 +1021,40 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
         }
         Action::ResumeToolChange => {
             let _ = tx.send(Cmd::ResumeJob);
+        }
+        Action::ProbeGrid { .. } | Action::CheckFlatness { .. } => {
+            let grid = matches!(action, Action::ProbeGrid { .. });
+            let prog = if grid {
+                autolevel::start_grid(a)?
+            } else {
+                autolevel::start_flatness(a)?
+            };
+            let _ = tx.send(Cmd::StartJob(prog.into()));
+            a.job_starting = true;
+            let what = if grid {
+                "Palpage de la grille"
+            } else {
+                "Contrôle de planéité"
+            };
+            set_msg(
+                ui,
+                &format!("{what} en cours : pince sur le cuivre, main près de l'arrêt d'urgence"),
+                false,
+            );
+        }
+        Action::SetLeveling { on } => {
+            if on && autolevel::valid_map(a).is_none() {
+                return Err(match a.map {
+                    None => "Aucune carte : palpe d'abord la grille".into(),
+                    Some(_) => "Carte faite avec une autre origine X/Y : refais la grille".to_string(),
+                });
+            }
+            a.level_on = on;
+        }
+        Action::ClearMap => {
+            a.map = None;
+            a.level_on = false;
+            let _ = std::fs::remove_file(autolevel::map_path());
         }
         Action::SetSetting { field, value } => {
             let (lo, hi) = setting_range(field);
@@ -964,6 +1068,8 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
                 SettingField::Feed => &mut s.feed,
                 SettingField::Retract => &mut s.retract,
                 SettingField::Spindle => &mut s.spindle,
+                SettingField::GridStep => &mut s.grid_step,
+                SettingField::GridMargin => &mut s.grid_margin,
             } = value;
             apply_settings(ui, &a.settings);
             match a.settings.save() {
@@ -1151,6 +1257,7 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(a.rates, a.accel);
     (a.job_summary, a.job_bounds) = analyze(&lines);
+    a.cut_zone = gcode::cut_bounds(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
     a.resume_hint = match &a.pending_resume {
@@ -1234,6 +1341,20 @@ fn publish(ui: &AppWindow, a: &App) {
         load_id: a.load_id,
         files_rev: a.files_rev,
         history_rev: a.history_rev,
+        level: {
+            let p = autolevel::panel(a);
+            shared::LevelSnap {
+                zone: p.zone,
+                map: p.map,
+                map_kind: p.kind,
+                on: a.level_on,
+                run: p.run,
+                flat: a.flat_text.clone(),
+                badge: autolevel::badge(a),
+                step: a.settings.grid_step,
+                margin: a.settings.grid_margin,
+            }
+        },
     };
     if let Ok(mut s) = a.shared.lock() {
         s.update(|n| *n = snap);
@@ -1338,7 +1459,13 @@ fn main() -> Result<(), slint::PlatformError> {
         job_summary: String::new(),
         job_bounds: String::new(),
         job_path: None,
-        job_map: (0, 0),
+        job_first: 0,
+        sent_line: 0,
+        map: heightmap::Map::load(&autolevel::map_path()),
+        level_on: false,
+        probe_run: None,
+        flat_text: String::new(),
+        cut_zone: None,
         resume_hint: None,
         pending_resume: load_resume(),
         last_resume_save: (Instant::now(), usize::MAX),
@@ -1469,6 +1596,8 @@ fn main() -> Result<(), slint::PlatformError> {
                 3 => fmt_num(s.feed),
                 4 => fmt_num(s.retract),
                 5 => fmt_num(s.spindle),
+                6 => fmt_num(s.grid_step),
+                7 => fmt_num(s.grid_margin),
                 30 => (a.resume_hint.unwrap_or(0) + 1).to_string(),
                 40 => ui.get_custom_step().to_string(),
                 41 => ui.get_z_custom_step().to_string(),
@@ -1655,6 +1784,32 @@ fn main() -> Result<(), slint::PlatformError> {
         let act = act.clone();
         move || {
             act(Action::Probe);
+        }
+    });
+    ui.on_probe_grid({
+        let (app, act) = (app.clone(), act.clone());
+        move || {
+            let load = app.borrow().load_id;
+            act(Action::ProbeGrid { load });
+        }
+    });
+    ui.on_check_flatness({
+        let (app, act) = (app.clone(), act.clone());
+        move || {
+            let load = app.borrow().load_id;
+            act(Action::CheckFlatness { load });
+        }
+    });
+    ui.on_set_leveling({
+        let act = act.clone();
+        move |on| {
+            act(Action::SetLeveling { on });
+        }
+    });
+    ui.on_clear_map({
+        let act = act.clone();
+        move || {
+            act(Action::ClearMap);
         }
     });
     ui.on_jog_stop({
@@ -1972,7 +2127,9 @@ fn main() -> Result<(), slint::PlatformError> {
                                 a.path_dirty = true;
                             }
                         }
-                        if let Some(z) = probe_contact_z(&text) {
+                        if autolevel::on_console(&mut a, &text) {
+                            // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
+                        } else if let Some(z) = probe_contact_z(&text) {
                             let ok = z.is_some();
                             a.probe = Some((Instant::now(), z.ok_or_else(|| "aucun contact".to_string())));
                             if ok {
@@ -1996,7 +2153,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             a.homed = [false; 3];
                         }
                         // 4 et 5 : échecs de palpage (sonde déjà en contact, ou rien touché sur la descente).
-                        if n == 4 || n == 5 {
+                        if (n == 4 || n == 5) && a.probe_run.is_none() {
                             let why = if n == 4 {
                                 "la sonde touchait déjà au départ".to_string()
                             } else {
@@ -2010,6 +2167,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         if !a.job_running {
                             set_msg(&ui, &grbl::error_text(n), true);
                         }
+                    }
+                    Ev::JobStarted(_) if a.probe_run.is_some() => {
+                        a.job_running = true;
+                        a.job_starting = false;
+                        ui.set_job_running(true);
                     }
                     Ev::JobStarted(total) => {
                         a.job_running = true;
@@ -2026,7 +2188,7 @@ fn main() -> Result<(), slint::PlatformError> {
                             a.est = a.tp.remaining_times(a.rates, a.accel);
                         }
                         // Reprise : tout ce qui précède la ligne de départ est déjà usiné.
-                        let first = a.job_map.0;
+                        let first = a.job_first;
                         a.exec_seg = a.tp.segs.iter().position(|s| s.line as usize >= first).unwrap_or(0);
                         a.renderer.invalidate();
                         ui.set_locked(true);
@@ -2034,7 +2196,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_page(2);
                         set_msg(&ui, "Usinage en cours", false);
                     }
-                    Ev::JobProgress { acked, total } => a.progress = (acked, total),
+                    Ev::JobProgress { .. } if a.probe_run.is_some() => {}
+                    Ev::JobProgress { acked, total, line } => {
+                        a.progress = (acked, total);
+                        a.sent_line = line;
+                    }
                     Ev::Homed { z_only } => {
                         if z_only {
                             a.homed[2] = true;
@@ -2057,6 +2223,16 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_job_suspended(false);
                         set_msg(&ui, "Usinage repris", false);
                     }
+                    Ev::JobDone | Ev::JobAborted(_) if a.probe_run.is_some() => {
+                        a.job_running = false;
+                        ui.set_job_running(false);
+                        let end = match ev {
+                            Ev::JobAborted(why) => Err(why),
+                            _ => Ok(()),
+                        };
+                        let (text, error) = autolevel::finish(&mut a, end);
+                        set_msg(&ui, &text, error);
+                    }
                     Ev::JobDone => {
                         a.job_running = false;
                         a.exec_seg = a.tp.segs.len();
@@ -2074,7 +2250,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ev::JobAborted(why) => {
                         a.job_running = false;
                         ui.set_locked(false);
-                        let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(a.job_map.0);
+                        let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(a.job_first);
                         a.resume_hint = Some(line);
                         if let Some(p) = a.job_path.clone() {
                             save_resume(&p, line);
@@ -2091,7 +2267,7 @@ fn main() -> Result<(), slint::PlatformError> {
             }
 
             // Où en est la fraise sur le parcours (GRBL accepte les lignes en avance).
-            if a.job_running {
+            if a.job_running && a.probe_run.is_none() {
                 let sent = sent_lines(&a);
                 if let Some(t) = a.wpos
                     && let Some(i) = a.tp.locate(t, a.exec_seg, sent)
@@ -2107,7 +2283,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     a.last_resume_save = (Instant::now(), line);
                 }
             }
-            if a.job_running || a.progress.1 > 0 {
+            if (a.job_running || a.progress.1 > 0) && a.probe_run.is_none() {
                 let done = sent_lines(&a);
                 let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(a.progress.1);
                 let frac = if !a.tp.is_empty() {
@@ -2131,7 +2307,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     "terminé".to_string()
                 } else if a.job_running && !a.est.is_empty() {
                     // Estimation corrigée par la vitesse réellement observée depuis le début.
-                    let start_seg = a.tp.segs.iter().position(|s| s.line as usize >= a.job_map.0).unwrap_or(0);
+                    let start_seg = a.tp.segs.iter().position(|s| s.line as usize >= a.job_first).unwrap_or(0);
                     let left = a.est[a.exec_seg.min(a.est.len() - 1)];
                     let done_est = a.est[start_seg] - left;
                     let ratio = if done_est > 5.0 { (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0) } else { 1.0 };
@@ -2155,6 +2331,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_probe_result(text.into());
                 ui.set_probe_result_kind(kind);
             }
+            let level = autolevel::panel(&a);
+            ui.set_level_zone(level.zone.into());
+            ui.set_level_map(level.map.into());
+            ui.set_level_map_kind(level.kind);
+            ui.set_level_run(level.run.into());
+            ui.set_level_flat(a.flat_text.clone().into());
+            ui.set_level_on(a.level_on);
+            ui.set_level_badge(autolevel::badge(&a).into());
             publish(&ui, &a);
 
             // Branchement à chaud : connexion automatique à l'unique port USB détecté.

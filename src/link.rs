@@ -67,6 +67,8 @@ pub enum Ev {
     JobProgress {
         acked: usize,
         total: usize,
+        /// Lignes du programme d'origine déjà acquittées.
+        line: usize,
     },
     /// Usinage suspendu sur un M6 : (numéro d'outil, numéro de ligne)
     ToolChange {
@@ -82,21 +84,19 @@ pub enum Ev {
     },
 }
 
-/// Lignes d'un usinage. Une reprise envoie d'abord `preamble` lignes ajoutées, puis le programme à partir de
-/// sa ligne `first` (index à partir de 0).
+/// Lignes d'un usinage, et pour chacune la ligne du programme d'origine (index à partir de 0) dont elle vient :
+/// `ADDED` pour une ligne ajoutée (préambule de reprise). L'autonivelage découpe une ligne en plusieurs.
 pub struct JobLines {
     pub lines: Vec<String>,
-    pub first: usize,
-    pub preamble: usize,
+    pub source: Vec<u32>,
 }
+
+pub const ADDED: u32 = u32::MAX;
 
 impl From<Vec<String>> for JobLines {
     fn from(lines: Vec<String>) -> Self {
-        JobLines {
-            lines,
-            first: 0,
-            preamble: 0,
-        }
+        let source = (0..lines.len() as u32).collect();
+        JobLines { lines, source }
     }
 }
 
@@ -111,8 +111,7 @@ enum Origin {
 
 struct Job {
     lines: Vec<String>,
-    first: usize,
-    preamble: usize,
+    source: Vec<u32>,
     next: usize,
     acked: usize,
     /// Toutes les lignes sont acquittées ; GRBL termine les mouvements de sa file.
@@ -126,7 +125,20 @@ struct Job {
 impl Job {
     /// Numéro (à partir de 1) dans le programme de la ligne `idx` envoyée ; `None` dans le préambule d'une reprise.
     fn program_line(&self, idx: usize) -> Option<usize> {
-        (idx >= self.preamble).then(|| self.first + idx - self.preamble + 1)
+        self.source.get(idx).filter(|&&s| s != ADDED).map(|&s| s as usize + 1)
+    }
+
+    /// Lignes du programme acquittées : jusqu'à la dernière ligne acquittée qui en vient, sinon la première
+    /// ligne du programme envoyée (une reprise commence au milieu).
+    fn program_done(&self) -> usize {
+        let acked = self.source[..self.acked.min(self.source.len())]
+            .iter()
+            .rev()
+            .find(|&&s| s != ADDED);
+        match acked {
+            Some(&s) => s as usize + 1,
+            None => self.source.iter().find(|&&s| s != ADDED).map_or(0, |&s| s as usize),
+        }
     }
 }
 
@@ -298,13 +310,12 @@ impl Worker {
                 }
             }
             Cmd::Realtime(b) => self.write_rt(b),
-            Cmd::StartJob(JobLines { lines, first, preamble }) => {
-                if self.job.is_none() && !lines.is_empty() {
+            Cmd::StartJob(JobLines { lines, source }) => {
+                if self.job.is_none() && !lines.is_empty() && source.len() == lines.len() {
                     let n = lines.len();
                     self.job = Some(Job {
                         lines,
-                        first,
-                        preamble,
+                        source,
                         next: 0,
                         acked: 0,
                         draining: false,
@@ -547,13 +558,13 @@ impl Worker {
             self.stop();
             return;
         }
-        let (acked, total) = (job.acked, job.lines.len());
+        let (acked, total, line) = (job.acked, job.lines.len(), job.program_done());
         // « ok » signifie « entré dans la file de mouvements », pas « exécuté » :
         // la fin réelle est détectée quand la machine repasse au repos.
         if acked >= total {
             job.draining = true;
         }
-        self.emit(Ev::JobProgress { acked, total });
+        self.emit(Ev::JobProgress { acked, total, line });
     }
 
     fn on_line(&mut self, s: &str) {
@@ -599,7 +610,7 @@ impl Worker {
                         j.suspended = !check;
                         // La ligne M6 (sans M6) sera envoyée à la reprise ; on lit son T.
                         let tool = strip_m6(&format!("{}M6", j.lines[j.next])).and_then(|(_, t)| t);
-                        let line = j.program_line(j.next).unwrap_or(j.first + 1);
+                        let line = j.program_line(j.next).unwrap_or(j.program_done() + 1);
                         (!check).then_some((tool, line))
                     }
                     _ => None,
@@ -945,8 +956,7 @@ mod tests {
         let lines = ["G21G90", "G0Z2", "G0X1", "G0X-500"].map(String::from).to_vec();
         w.handle_cmd(Cmd::StartJob(JobLines {
             lines,
-            first: 10,
-            preamble: 2,
+            source: vec![ADDED, ADDED, 10, 11],
         }));
         let evs = run_job(&mut w, &rx, Duration::from_secs(5));
         let why = aborts(&evs);
@@ -989,5 +999,101 @@ mod tests {
             homed = rx.try_iter().any(|e| matches!(e, Ev::Homed { z_only: false }));
         }
         assert!(homed);
+    }
+
+    /// Machine Z of a warped PCB: a bowl along X and a slope along Y, below the stock top at the setup point.
+    fn warped(x: f64, y: f64) -> f64 {
+        STOCK_TOP - 0.2 + 0.0004 * (x - 120.0).powi(2) + 0.003 * (y - 100.0)
+    }
+
+    /// Probes the grid through the link and returns the `[PRB]` contacts, and the events.
+    fn probe_grid(w: &mut Worker, rx: &Receiver<Ev>, points: &[[f64; 2]]) -> (Vec<[f64; 3]>, Vec<Ev>) {
+        let p = crate::heightmap::ProbeParams::default();
+        let prog = crate::heightmap::probe_program(points, &p, 0.0, true);
+        w.handle_cmd(Cmd::StartJob(prog.into()));
+        let evs = run_job(w, rx, Duration::from_secs(20));
+        let contacts = evs
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Console { text, .. } => crate::heightmap::parse_prb(text).filter(|c| c.1).map(|c| c.0),
+                _ => None,
+            })
+            .collect();
+        (contacts, evs)
+    }
+
+    /// The whole autoleveling on the simulator: the grid probed through the link gives the surface, and the
+    /// leveled PCB program cuts 0.1 mm into the copper everywhere, though the board is 0.4 mm out of flat.
+    #[test]
+    fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
+        use crate::heightmap::{Grid, Map, ProbeParams};
+        let (mut w, rx, log) = sim_worker(SimOptions {
+            speed: 1000.0,
+            surface: Box::new(warped),
+            ..Default::default()
+        });
+        let mut prog = vec![
+            "G21G90".to_string(),
+            "G0Z1".into(),
+            "G0X2Y2".into(),
+            "G1Z-0.1F100".into(),
+        ];
+        for i in 1..=28 {
+            prog.push(format!("G1X{}Y2F300", 2 + i));
+        }
+        for i in 1..=18 {
+            prog.push(format!("G1X30Y{}", 2 + i));
+        }
+        prog.extend(["G0Z5".to_string(), "G0X0Y0".into()]);
+        let (lo, hi) = crate::gcode::cut_bounds(&prog).unwrap();
+        let grid = Grid::over(lo, hi, 0.5, 5.0);
+        let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
+        let (contacts, evs) = probe_grid(&mut w, &rx, &points);
+        assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+        let map = Map::from_probes(grid, &contacts, &ProbeParams::default(), [100.0, 100.0], 0).unwrap();
+        let reference = warped(100.0 + grid.origin[0], 100.0 + grid.origin[1]);
+        for (x, y) in [(2.0, 2.0), (16.0, 11.0), (30.0, 20.0)] {
+            let want = warped(100.0 + x, 100.0 + y) - reference;
+            assert!(
+                (map.at(x, y) - want).abs() < 0.003,
+                "({x}, {y}) : {} au lieu de {want}",
+                map.at(x, y)
+            );
+        }
+        assert!(map.spread() > 0.1, "the test board must be warped");
+
+        let lv = crate::level::apply(&prog, &map, [0.0, 0.0, 5.0]).unwrap();
+        log.lock().unwrap().moves.clear();
+        w.handle_cmd(Cmd::StartJob(JobLines {
+            lines: lv.lines,
+            source: lv.source,
+        }));
+        let evs = run_job(&mut w, &rx, Duration::from_secs(20));
+        assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+        let l = log.lock().unwrap();
+        let cuts: Vec<&SimMove> = l.moves.iter().filter(|m| m.feed == 300.0).collect();
+        assert_eq!(cuts.len(), 46);
+        for m in cuts {
+            let depth = m.target[2] - warped(m.target[0], m.target[1]);
+            assert!((depth + 0.1).abs() < 0.005, "{m:?} : profondeur {depth:.4}");
+        }
+    }
+
+    /// No contact on a point (ALARM:5): the probing stops there, and the contacts do not make a map.
+    #[test]
+    fn a_missed_contact_stops_the_grid_and_gives_no_map() {
+        use crate::heightmap::{Grid, Map, ProbeParams};
+        let (mut w, rx, _) = sim_worker(SimOptions {
+            speed: 1000.0,
+            surface: Box::new(|x, _| if x > 110.0 { STOCK_TOP - 5.0 } else { STOCK_TOP - 0.1 }),
+            ..Default::default()
+        });
+        let grid = Grid::over([0.0, 0.0], [20.0, 10.0], 0.0, 5.0);
+        let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
+        let (contacts, evs) = probe_grid(&mut w, &rx, &points);
+        assert!(evs.iter().any(|e| matches!(e, Ev::Alarm(5))), "{:?}", aborts(&evs));
+        assert!(!aborts(&evs).is_empty());
+        let err = Map::from_probes(grid, &contacts, &ProbeParams::default(), [100.0, 100.0], 0).unwrap_err();
+        assert!(err.contains("incomplète"), "{err}");
     }
 }
