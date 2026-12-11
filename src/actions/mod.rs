@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::gcode::{code, words};
 use crate::machine::grbl::{Kind, LINE_MAX, clean_gcode_line, forbidden_char};
+use crate::machine::link::writes_eeprom;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Origin {
@@ -360,6 +361,22 @@ fn not_homed(g: &Gate) -> &'static str {
     if g.homing_off { HOMING_OFF } else { NOT_HOMED }
 }
 
+pub const CHECK_MODE_EEPROM: &str = "Mode test : GRBL enregistre quand même G10, G28.1 et G30.1, sans avoir bougé (zéro faux ensuite). Quitte le mode test pour cette commande";
+
+/// G-code that writes the EEPROM even in check mode ($C), where GRBL does not move (`gcode.c`). `$n=` is left to
+/// GRBL, which refuses it in that state (error:8).
+fn writes_eeprom_in_check(line: &str) -> bool {
+    !line.trim_start().starts_with('$') && writes_eeprom(line)
+}
+
+/// Why a program is refused in check mode: a line that writes the EEPROM.
+pub fn check_mode_job_refusal(lines: &[String]) -> Option<String> {
+    lines
+        .iter()
+        .any(|l| writes_eeprom_in_check(l))
+        .then(|| CHECK_MODE_EEPROM.into())
+}
+
 /// Why a manual G-code line (MDI or macro) is refused in this state.
 pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
     if forbidden_char(line) {
@@ -381,6 +398,9 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
     }
     if machine_unhomed(&w, g.homed) {
         return Some(not_homed(g).into());
+    }
+    if g.check_mode && writes_eeprom_in_check(&clean) {
+        return Some(CHECK_MODE_EEPROM.into());
     }
     None
 }

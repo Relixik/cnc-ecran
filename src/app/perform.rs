@@ -7,7 +7,7 @@ use slint::Model;
 
 use super::autolevel;
 use crate::AppWindow;
-use crate::actions::{self, Action, Gate, Goto, Origin, SettingField};
+use crate::actions::{self, Action, Gate, Goto, Origin};
 use crate::job::toolpath;
 use crate::job::{files, gcode, resume};
 use crate::machine::grbl::{self, Kind};
@@ -17,7 +17,7 @@ use crate::settings::{self, fmt_num};
 use super::file_list::refresh_files;
 use super::job::{inch_report_text, limits_problem, load_file, toolpath_from_here, travel, z_top};
 use super::publish::set_msg;
-use super::settings_view::{apply_settings, setting_range, show_macros};
+use super::settings_view::{apply_settings, show_macros};
 use super::{App, Travel};
 
 pub(super) const NO_HOMING_NOTICE: &str =
@@ -417,6 +417,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             load_file(ui, a, path)?;
         }
         Action::StartJob { .. } => {
+            if ui.get_check_mode()
+                && let Some(e) = a.job.as_ref().and_then(|(_, l)| actions::check_mode_job_refusal(l))
+            {
+                return Err(e);
+            }
             let mut note = None;
             let job = match &a.job {
                 Some((_, lines)) if a.level_on => {
@@ -552,27 +557,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             let _ = std::fs::remove_file(autolevel::map_path());
         }
         Action::SetSetting { field, value } => {
-            let (lo, hi) = setting_range(field);
+            let (lo, hi) = settings::range(field);
             if !(lo..=hi).contains(&value) {
                 return Err(format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)));
             }
-            let s = &mut a.settings;
-            *match field {
-                SettingField::Plate => &mut s.plate,
-                SettingField::Depth => &mut s.depth,
-                SettingField::Feed => &mut s.feed,
-                SettingField::Retract => &mut s.retract,
-                SettingField::Spindle => &mut s.spindle,
-                SettingField::GridStep => &mut s.grid_step,
-                SettingField::GridMargin => &mut s.grid_margin,
-                SettingField::SurfX => &mut s.surf_x,
-                SettingField::SurfY => &mut s.surf_y,
-                SettingField::SurfTool => &mut s.surf_tool,
-                SettingField::SurfOverlap => &mut s.surf_overlap,
-                SettingField::SurfDepth => &mut s.surf_depth,
-                SettingField::SurfPass => &mut s.surf_pass,
-                SettingField::SurfFeed => &mut s.surf_feed,
-            } = value;
+            *a.settings.field_mut(field) = value;
             apply_settings(ui, &a.settings);
             match a.settings.save() {
                 Ok(()) => set_msg(ui, "Réglage enregistré", false),

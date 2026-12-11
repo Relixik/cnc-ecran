@@ -833,6 +833,29 @@ fn lines_queued_behind_an_alarm_are_dropped() {
     assert!(!rx.try_iter().any(|e| matches!(e, Ev::Error(_))));
 }
 
+/// A missed contact: GRBL sends ALARM:5, then `[PRB:…:0]`, then `ok` (`mc_probe_cycle`). That report comes after
+/// the alarm and the aborted job: it must not reach the screen as a new probe result over their message.
+#[test]
+fn the_probe_report_after_alarm_5_is_not_a_probe_result() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G21G90", "G38.2Z-2F50", "G10L20P0Z0"]
+            .map(String::from)
+            .to_vec()
+            .into(),
+    ));
+    w.pump().unwrap();
+    port.answer("ok\r\nALARM:5\r\n[PRB:0.000,0.000,0.000:0]\r\nok\r\n");
+    w.pump().unwrap();
+    let evs: Vec<Ev> = rx.try_iter().collect();
+    let alarm = evs.iter().position(|e| matches!(e, Ev::Alarm(5)));
+    assert!(alarm.is_some(), "{:?}", aborts(&evs));
+    assert!(
+        !evs[alarm.unwrap()..].iter().any(|e| matches!(e, Ev::Probe(..))),
+        "[PRB] after the alarm taken for a probe"
+    );
+}
+
 /// Lines already in GRBL's buffer when the alarm comes all get error:9: the screen keeps the alarm (and the
 /// aborted job's reason) instead of « Erreur 9 ».
 #[test]

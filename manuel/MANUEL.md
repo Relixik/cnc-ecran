@@ -199,7 +199,9 @@ Page **Tableau** :
 
 **Facultatif — mode test** : **Machine** → **MODE TEST ($C)**, puis **TESTER** dans
 Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs ; le test se termine
-par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en sortir :
+par « Usinage terminé » et ne s'arrête pas aux changements d'outil. En mode test, l'écran
+refuse G10, G28.1 et G30.1 (console, macros, fichier) : GRBL les enregistrerait quand même,
+sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 **Machine** → **RESET DU CONTRÔLEUR**, puis **CONFIRMER LE RESET** dans les 4 secondes
 (le reset est grisé tant que la machine bouge : utilise alors **STOP**).
 

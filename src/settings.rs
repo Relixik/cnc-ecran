@@ -4,6 +4,45 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::actions::SettingField;
+
+/// Clés numériques de `reglages.txt`.
+const KEYS: [(&str, SettingField); 14] = [
+    ("palpage_epaisseur_plaque", SettingField::Plate),
+    ("palpage_descente_max", SettingField::Depth),
+    ("palpage_vitesse", SettingField::Feed),
+    ("palpage_degagement", SettingField::Retract),
+    ("broche_vitesse", SettingField::Spindle),
+    ("nivelage_pas", SettingField::GridStep),
+    ("nivelage_marge", SettingField::GridMargin),
+    ("surfacage_x", SettingField::SurfX),
+    ("surfacage_y", SettingField::SurfY),
+    ("surfacage_fraise", SettingField::SurfTool),
+    ("surfacage_recouvrement", SettingField::SurfOverlap),
+    ("surfacage_profondeur", SettingField::SurfDepth),
+    ("surfacage_passe", SettingField::SurfPass),
+    ("surfacage_avance", SettingField::SurfFeed),
+];
+
+/// Bornes acceptées pour un réglage : au pavé, depuis le web et à la lecture du fichier.
+pub fn range(field: SettingField) -> (f64, f64) {
+    match field {
+        SettingField::Plate => (0.0, 100.0),
+        SettingField::Depth => (0.5, 100.0),
+        SettingField::Feed => (1.0, 1000.0),
+        SettingField::Retract => (0.0, 50.0),
+        SettingField::Spindle => (0.0, 30000.0),
+        SettingField::GridStep => (3.0, 10.0),
+        SettingField::GridMargin => (0.0, 5.0),
+        SettingField::SurfX | SettingField::SurfY => (1.0, 400.0),
+        SettingField::SurfTool => (1.0, 50.0),
+        SettingField::SurfOverlap => (10.0, 90.0),
+        SettingField::SurfDepth => (0.05, 20.0),
+        SettingField::SurfPass => (0.05, 5.0),
+        SettingField::SurfFeed => (50.0, 5000.0),
+    }
+}
+
 /// Valeurs par défaut reprises de CNCjs (widget Probe).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -81,6 +120,7 @@ impl Settings {
         self.save_in(&config_dir())
     }
 
+    /// Le fichier se modifie à la main : une valeur que le pavé refuserait garde sa valeur par défaut.
     fn load_from(dir: &Path) -> Self {
         let mut s = Settings::default();
         let Ok(text) = std::fs::read_to_string(Self::path(dir)) else {
@@ -89,26 +129,36 @@ impl Settings {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let Ok(v) = v.trim().parse::<f64>() else { continue };
-            match k.trim() {
-                "palpage_epaisseur_plaque" => s.plate = v,
-                "palpage_descente_max" => s.depth = v,
-                "palpage_vitesse" => s.feed = v,
-                "palpage_degagement" => s.retract = v,
-                "broche_vitesse" => s.spindle = v,
-                "broche_relais" => s.spindle_relay = v != 0.0,
-                "nivelage_pas" => s.grid_step = v,
-                "nivelage_marge" => s.grid_margin = v,
-                "surfacage_x" => s.surf_x = v,
-                "surfacage_y" => s.surf_y = v,
-                "surfacage_fraise" => s.surf_tool = v,
-                "surfacage_recouvrement" => s.surf_overlap = v,
-                "surfacage_profondeur" => s.surf_depth = v,
-                "surfacage_passe" => s.surf_pass = v,
-                "surfacage_avance" => s.surf_feed = v,
-                _ => {}
+            let k = k.trim();
+            if k == "broche_relais" {
+                s.spindle_relay = v != 0.0;
+            } else if let Some(&(_, field)) = KEYS.iter().find(|(name, _)| *name == k) {
+                let (lo, hi) = range(field);
+                if (lo..=hi).contains(&v) {
+                    *s.field_mut(field) = v;
+                }
             }
         }
         s
+    }
+
+    pub fn field_mut(&mut self, field: SettingField) -> &mut f64 {
+        match field {
+            SettingField::Plate => &mut self.plate,
+            SettingField::Depth => &mut self.depth,
+            SettingField::Feed => &mut self.feed,
+            SettingField::Retract => &mut self.retract,
+            SettingField::Spindle => &mut self.spindle,
+            SettingField::GridStep => &mut self.grid_step,
+            SettingField::GridMargin => &mut self.grid_margin,
+            SettingField::SurfX => &mut self.surf_x,
+            SettingField::SurfY => &mut self.surf_y,
+            SettingField::SurfTool => &mut self.surf_tool,
+            SettingField::SurfOverlap => &mut self.surf_overlap,
+            SettingField::SurfDepth => &mut self.surf_depth,
+            SettingField::SurfPass => &mut self.surf_pass,
+            SettingField::SurfFeed => &mut self.surf_feed,
+        }
     }
 
     fn save_in(&self, dir: &Path) -> std::io::Result<()> {
@@ -305,6 +355,25 @@ mod tests {
         };
         s.save_in(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `reglages.txt` is edited by hand: a value the keypad would refuse keeps its default. A probe feed of 1500
+    /// overshoots the plate by millimetres; a zero descent makes GRBL refuse the G38.2 (error:33) and the G10 L20
+    /// after it still runs with the bit in the air; a zero grid step gives an endless grid.
+    #[test]
+    fn hand_edited_values_out_of_range_keep_their_default() {
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-ranges-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            Settings::path(&dir),
+            "palpage_vitesse = 1500\npalpage_descente_max = 0\nnivelage_pas = 0\npalpage_degagement = NaN\n\
+             palpage_epaisseur_plaque = 15.35\n",
+        )
+        .unwrap();
+        let s = Settings::load_from(&dir);
+        assert_eq!((s.feed, s.depth, s.grid_step, s.retract), (20.0, 10.0, 5.0, 4.0));
+        assert_eq!(s.plate, 15.35);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -630,3 +630,23 @@ fn check_grid_probing_needs_the_program_an_idle_machine_and_an_open_probe() {
     assert!(check(&Action::SetLeveling { on: true }, &running()).is_err());
     assert!(check(&Action::ClearMap, &idle()).is_ok());
 }
+
+/// In check mode ($C) GRBL does not move and takes each probe target as reached, but G10, G28.1 and G30.1 still
+/// write the EEPROM (`gcode.c`): a dry run of a probe sequence would leave Z0 where the probe never went.
+#[test]
+fn check_mode_refuses_lines_that_write_the_eeprom() {
+    let test = Gate {
+        check_mode: true,
+        state: Kind::Other,
+        ..idle()
+    };
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G10 L20 P0 Z15.35", "g10l2p1x0", "G28.1", "G30.1"] {
+        assert!(check(&mdi(l), &test).is_err(), "{l}");
+        assert!(check(&mdi(l), &idle()).is_ok(), "{l} hors mode test");
+    }
+    assert!(check(&mdi("G38.2 Z-10 F20"), &test).is_ok());
+    let job = ["G21", "G0 X10", "G28.1"].map(String::from);
+    assert!(check_mode_job_refusal(&job).is_some());
+    assert!(check_mode_job_refusal(&job[..2]).is_none());
+}
