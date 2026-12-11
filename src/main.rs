@@ -1174,11 +1174,6 @@ fn show_macros(ui: &AppWindow, macros: &[(String, Vec<String>)]) {
 }
 
 /// `$110=3000.000` → (110, "3000.000").
-fn grbl_setting(text: &str) -> Option<(u32, String)> {
-    let (n, v) = text.strip_prefix('$')?.split_once('=')?;
-    Some((n.parse().ok()?, v.trim().to_string()))
-}
-
 /// Libellé des réglages GRBL courants (les autres restent affichés avec leur seul numéro).
 fn grbl_setting_label(n: u32) -> &'static str {
     match n {
@@ -1246,14 +1241,6 @@ fn power_off() -> Result<(), String> {
     } else {
         Err("Extinction refusée : droit absent sur le CB1 (refaire le déploiement)".into())
     }
-}
-
-/// Ligne `[PRB:x,y,z:ok]` de GRBL : `Some(Some(z machine))` au contact, `Some(None)` sans contact.
-fn probe_contact_z(text: &str) -> Option<Option<f64>> {
-    let body = text.strip_prefix("[PRB:")?.strip_suffix(']')?;
-    let (pos, ok) = body.rsplit_once(':')?;
-    let z = pos.split(',').nth(2)?.trim().parse::<f64>().ok()?;
-    Some((ok == "1").then_some(z))
 }
 
 /// Encadré « Dernier palpage » : texte, et 0 aucun, 1 réussi, 2 échec.
@@ -1436,7 +1423,13 @@ fn main() -> Result<(), slint::PlatformError> {
     // `cnc-ecran --bench fichier.nc` : mesure le temps de lecture et de rendu du parcours.
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--bench" {
-        let text = std::fs::read_to_string(&args[2]).expect("lecture");
+        let text = match std::fs::read_to_string(&args[2]) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{} : {e}", args[2]);
+                return Ok(());
+            }
+        };
         let t0 = Instant::now();
         let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
         let tp = toolpath::parse_from(&lines, [0.0; 3]);
@@ -1476,7 +1469,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let ui = AppWindow::new()?;
-    let (tx, rx) = link::spawn();
+    let (tx, rx) = link::spawn().map_err(|e| slint::PlatformError::Other(format!("thread grbl : {e}")))?;
     let (web_tx, web_rx) = std::sync::mpsc::channel::<web::WebReq>();
 
     let console = Rc::new(VecModel::<ConsoleLine>::default());
@@ -1490,7 +1483,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, hide_ok) = (ui.as_weak(), hide_ok.clone());
         move || {
             hide_ok.set(!hide_ok.get());
-            weak.unwrap().set_hide_ok(hide_ok.get());
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hide_ok(hide_ok.get());
+            }
             shown.reset();
         }
     });
@@ -1593,7 +1588,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let refresh_ports = {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let mut ports = link::list_ports();
             ports.push(SIM_PORT.to_string());
             let model: Vec<SharedString> = ports.iter().map(|p| p.into()).collect();
@@ -1661,7 +1656,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_edit({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |target| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             let s = &a.settings;
             let current = match target {
@@ -1709,17 +1704,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             }
-            weak.unwrap().set_keypad_value(a.keypad_value.clone().into());
+            if let Some(ui) = weak.upgrade() {
+                ui.set_keypad_value(a.keypad_value.clone().into());
+            }
         }
     });
     ui.on_keypad_cancel({
         let weak = ui.as_weak();
-        move || weak.unwrap().set_keypad_open(false)
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_keypad_open(false);
+            }
+        }
     });
     ui.on_keypad_ok({
         let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let (target, text, load) = {
                 let a = app.borrow();
                 (a.keypad_target, a.keypad_value.trim().to_string(), a.keypad_load)
@@ -1789,7 +1790,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_stop({
         let (weak, act) = (ui.as_weak(), act.clone());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             // Écran verrouillé pendant l'usinage : STOP devient PAUSE (le web n'est pas concerné).
             if ui.get_locked() {
                 if act(Action::Pause) {
@@ -1803,8 +1804,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_locked_touch({
         let weak = ui.as_weak();
         move || {
+            let Some(ui) = weak.upgrade() else { return };
             set_msg(
-                &weak.unwrap(),
+                &ui,
                 "Écran verrouillé : maintiens DÉVERROUILLER (en haut). PAUSE et STOP restent actifs.",
                 false,
             )
@@ -1819,7 +1821,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_jog({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (step, feed) = jog_params(&weak.unwrap(), dz != 0);
+            let Some(ui) = weak.upgrade() else { return };
+            let (step, feed) = jog_params(&ui, dz != 0);
             act(Action::Jog {
                 dx: dx as i8,
                 dy: dy as i8,
@@ -1832,7 +1835,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_jog_start({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (_, feed) = jog_params(&weak.unwrap(), dz != 0);
+            let Some(ui) = weak.upgrade() else { return };
+            let (_, feed) = jog_params(&ui, dz != 0);
             act(Action::JogStart {
                 dx: dx as i8,
                 dy: dy as i8,
@@ -1844,7 +1848,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_jog_z({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dz, step| {
-            let (_, feed) = jog_params(&weak.unwrap(), true);
+            let Some(ui) = weak.upgrade() else { return };
+            let (_, feed) = jog_params(&ui, true);
             act(Action::Jog {
                 dx: 0,
                 dy: 0,
@@ -1904,13 +1909,17 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_files(&ui, &mut app.borrow_mut());
     ui.on_refresh_files({
         let (app, weak) = (app.clone(), ui.as_weak());
-        move || refresh_files(&weak.unwrap(), &mut app.borrow_mut())
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_files(&ui, &mut app.borrow_mut());
+            }
+        }
     });
 
     ui.on_load_file({
         let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move |i| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             if ui.get_files_root() != 2 {
                 let path = app.borrow().files.get(i as usize).cloned();
                 if let Some(path) = path {
@@ -1934,7 +1943,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_select_file({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |i| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let a = app.borrow();
             let detail = match (ui.get_files_root(), a.files.get(i as usize), a.history.get(i as usize)) {
                 (2, _, Some(r)) => {
@@ -1960,7 +1969,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_power_off({
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             if app.borrow().job_running {
                 set_msg(&ui, "Impossible pendant un usinage", true);
                 return;
@@ -1974,7 +1983,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_delete_file({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |i| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             let Some(path) = a.files.get(i as usize).cloned().filter(|_| ui.get_files_root() == 0) else {
                 return;
@@ -2000,12 +2009,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
             let a = app.borrow();
-            if !a.job_bounds.is_empty() {
-                set_msg(
-                    &weak.unwrap(),
-                    &format!("Bornes du programme : {}", a.job_bounds),
-                    false,
-                );
+            if !a.job_bounds.is_empty()
+                && let Some(ui) = weak.upgrade()
+            {
+                set_msg(&ui, &format!("Bornes du programme : {}", a.job_bounds), false);
             }
         }
     });
@@ -2014,7 +2021,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
             if app.borrow().job_running {
-                set_msg(&weak.unwrap(), "Impossible pendant un usinage", true);
+                if let Some(ui) = weak.upgrade() {
+                    set_msg(&ui, "Impossible pendant un usinage", true);
+                }
                 return;
             }
             std::process::exit(0);
@@ -2032,7 +2041,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_path_size({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |w, h| {
-            let sf = weak.unwrap().window().scale_factor();
+            let Some(ui) = weak.upgrade() else { return };
+            let sf = ui.window().scale_factor();
             let px = ((w * sf).round().max(1.0) as u32, (h * sf).round().max(1.0) as u32);
             let mut a = app.borrow_mut();
             if a.path_px != px {
@@ -2051,7 +2061,9 @@ fn main() -> Result<(), slint::PlatformError> {
             a.view.pitch = pitch;
             a.path_fit = true;
             a.path_dirty = true;
-            weak.unwrap().set_path_view(i);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_path_view(i);
+            }
         }
     });
     ui.on_path_zoom({
@@ -2066,7 +2078,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_path_drag({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |dx, dy| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let sf = ui.window().scale_factor();
             let mut a = app.borrow_mut();
             if ui.get_path_pan_mode() == 1 {
@@ -2180,63 +2192,60 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         a.state = st.state;
                     }
-                    Ev::Console { text, out } => {
-                        if !out && text.starts_with("Grbl ") {
-                            a.after_boot = true;
-                        }
-                        if let Some(gc) = text.strip_prefix("[GC:") {
-                            let words: Vec<&str> = gc.trim_end_matches(']').split_whitespace().collect();
-                            if let Some(w) = words
-                                .iter()
-                                .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(w))
-                            {
-                                ui.set_wcs((*w).into());
-                                a.wcs = (*w).to_string();
-                            }
-                            ui.set_spindle_running(words.iter().any(|w| *w == "M3" || *w == "M4"));
-                        }
-                        if let Some(v) = text.strip_prefix("$23=").and_then(|v| v.trim().parse::<u32>().ok()) {
-                            a.homing_dir = v;
-                            a.path_dirty = true;
-                        }
-                        for (k, key) in ["$110=", "$111=", "$112=", "$120=", "$121=", "$122="]
+                    Ev::Welcome => a.after_boot = true,
+                    Ev::Modal(words) => {
+                        if let Some(w) = words
                             .iter()
-                            .enumerate()
+                            .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(&w.as_str()))
                         {
-                            if let Some(v) = text.strip_prefix(key).and_then(|v| v.trim().parse::<f32>().ok()) {
-                                if k < 3 {
-                                    a.rates[k] = v
+                            ui.set_wcs(w.as_str().into());
+                            a.wcs = w.clone();
+                        }
+                        ui.set_spindle_running(words.iter().any(|w| w == "M3" || w == "M4"));
+                    }
+                    Ev::Setting(n, v) => {
+                        let num = v.trim().parse::<f32>().ok();
+                        match (n, num) {
+                            (23, Some(d)) => {
+                                a.homing_dir = d as u32;
+                                a.path_dirty = true;
+                            }
+                            (110..=112 | 120..=122, Some(r)) => {
+                                if n < 120 {
+                                    a.rates[(n - 110) as usize] = r;
                                 } else {
-                                    a.accel[k - 3] = v
+                                    a.accel[(n - 120) as usize] = r;
                                 }
                                 if !a.tp.is_empty() {
                                     a.est = a.tp.remaining_times(a.rates, a.accel);
                                     ui.set_loaded_info(job_info(&a).into());
                                 }
                             }
-                        }
-                        if let Some((n, v)) = grbl_setting(&text) {
-                            a.grbl_settings.insert(n, v);
-                            ui.set_grbl_settings(settings_rows(&a.grbl_settings));
-                        }
-                        for (k, key) in ["$130=", "$131=", "$132="].iter().enumerate() {
-                            if let Some(v) = text.strip_prefix(key).and_then(|v| v.parse::<f32>().ok()) {
-                                a.travel[k] = Some(v);
+                            (130..=132, Some(t)) => {
+                                a.travel[(n - 130) as usize] = Some(t);
                                 a.renderer.invalidate();
                                 a.path_dirty = true;
                             }
+                            _ => {}
                         }
-                        if autolevel::on_console(&mut a, &text) {
-                            // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
-                        } else if let Some(z) = probe_contact_z(&text) {
-                            let ok = z.is_some();
-                            a.probe = Some((Instant::now(), z.ok_or_else(|| "aucun contact".to_string())));
-                            if ok {
+                        a.grbl_settings.insert(n, v);
+                        ui.set_grbl_settings(settings_rows(&a.grbl_settings));
+                    }
+                    Ev::Probe(p, touched) => {
+                        // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
+                        if !autolevel::on_probe(&mut a, p, touched) {
+                            a.probe = Some((
+                                Instant::now(),
+                                if touched { Ok(p[2]) } else { Err("aucun contact".into()) },
+                            ));
+                            if touched {
                                 set_msg(&ui, "Palpage réussi : zéro Z réglé sur le dessus de la plaque", false);
                             } else {
                                 set_msg(&ui, "Palpage : aucun contact", true);
                             }
                         }
+                    }
+                    Ev::Console { text, out } => {
                         let kind = if out {
                             1
                         } else if text.starts_with("Erreur") || text.starts_with("Alarme") {
@@ -2556,11 +2565,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_report_gives_the_contact_z() {
-        assert_eq!(probe_contact_z("[PRB:-12.000,-3.500,-42.135:1]"), Some(Some(-42.135)));
-        assert_eq!(probe_contact_z("[PRB:0.000,0.000,-10.000:0]"), Some(None));
-        assert_eq!(probe_contact_z("[GC:G0 G54]"), None);
-        assert_eq!(probe_contact_z("[PRB:abc:1]"), None);
+    fn probe_summary_tells_contact_from_miss() {
         let at = Instant::now();
         assert_eq!(probe_summary(None).1, 0);
         assert_eq!(probe_summary(Some(&(at, Ok(-42.135)))).1, 1);

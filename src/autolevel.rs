@@ -117,10 +117,10 @@ pub fn start_flatness(a: &mut App) -> Result<Vec<String>, String> {
     Ok(prog)
 }
 
-/// Records a `[PRB]` line of the running probing; false when no probing runs.
-pub fn on_console(a: &mut App, text: &str) -> bool {
+/// Records a contact of the running probing; false when no probing runs.
+pub fn on_probe(a: &mut App, p: [f64; 3], touched: bool) -> bool {
     let Some(run) = a.probe_run.as_mut() else { return false };
-    if let Some((p, true)) = heightmap::parse_prb(text) {
+    if touched {
         run.contacts.push(p);
     }
     true

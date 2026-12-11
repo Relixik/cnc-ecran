@@ -2,7 +2,7 @@
 //!
 //! Emplacement : `~/.config/cnc-ecran/` sur le CB1, `config/` à côté du projet sur PC.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Valeurs par défaut reprises de CNCjs (widget Probe).
 #[derive(Clone, Debug, PartialEq)]
@@ -66,13 +66,21 @@ pub fn fmt_num(v: f64) -> String {
 }
 
 impl Settings {
-    fn path() -> PathBuf {
-        config_dir().join("reglages.txt")
+    fn path(dir: &Path) -> PathBuf {
+        dir.join("reglages.txt")
     }
 
     pub fn load() -> Self {
+        Self::load_from(&config_dir())
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_in(&config_dir())
+    }
+
+    fn load_from(dir: &Path) -> Self {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+        let Ok(text) = std::fs::read_to_string(Self::path(dir)) else {
             return s;
         };
         for line in text.lines() {
@@ -99,8 +107,8 @@ impl Settings {
         s
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(config_dir())?;
+    fn save_in(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
         let text = format!(
             "# Réglages de l'écran CNC (modifiés depuis l'écran)\n\
              palpage_epaisseur_plaque = {}\n\
@@ -132,7 +140,7 @@ impl Settings {
             fmt_num(self.surf_pass),
             fmt_num(self.surf_feed)
         );
-        std::fs::write(Self::path(), text)
+        std::fs::write(Self::path(dir), text)
     }
 
     /// Séquence de palpage Z, identique au mode « WCS » de CNCjs :
@@ -268,7 +276,6 @@ mod tests {
     #[test]
     fn save_and_reload() {
         let dir = std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
-        unsafe { std::env::set_var("CNC_CONFIG_DIR", &dir) };
         let s = Settings {
             plate: 15.35,
             depth: 12.0,
@@ -280,8 +287,8 @@ mod tests {
             surf_x: 250.0,
             ..Settings::default()
         };
-        s.save().unwrap();
-        assert_eq!(Settings::load(), s);
+        s.save_in(&dir).unwrap();
+        assert_eq!(Settings::load_from(&dir), s);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

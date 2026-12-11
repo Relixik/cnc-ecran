@@ -53,6 +53,10 @@ pub enum Line {
     Feedback(String),
     /// Réglage `$100=800.000`
     Setting(u32, String),
+    /// `[PRB:x,y,z:1]` : contact en coordonnées machine, et s'il a touché.
+    Probe([f64; 3], bool),
+    /// `[GC:G0 G54 …]` : mots de l'état modal.
+    Modal(Vec<String>),
     Other(String),
 }
 
@@ -96,6 +100,14 @@ pub fn parse_status(s: &str) -> Option<Status> {
     Some(st)
 }
 
+fn parse_prb(s: &str) -> Option<([f64; 3], bool)> {
+    let body = s.strip_prefix("[PRB:")?.strip_suffix(']')?;
+    let (pos, ok) = body.rsplit_once(':')?;
+    let mut v = pos.split(',').map(|s| s.trim().parse::<f64>());
+    let p = [v.next()?.ok()?, v.next()?.ok()?, v.next()?.ok()?];
+    Some((p, ok == "1"))
+}
+
 pub fn parse_line(raw: &str) -> Line {
     let s = raw.trim();
     if s == "ok" {
@@ -117,6 +129,12 @@ pub fn parse_line(raw: &str) -> Line {
     }
     if let Some(m) = s.strip_prefix("[MSG:").and_then(|m| m.strip_suffix(']')) {
         return Line::Msg(m.to_string());
+    }
+    if let Some((p, ok)) = parse_prb(s) {
+        return Line::Probe(p, ok);
+    }
+    if let Some(gc) = s.strip_prefix("[GC:").and_then(|g| g.strip_suffix(']')) {
+        return Line::Modal(gc.split_whitespace().map(String::from).collect());
     }
     if s.starts_with('[') {
         return Line::Feedback(s.to_string());
@@ -271,6 +289,24 @@ pub fn error_text(n: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_and_modal_feedback() {
+        assert_eq!(
+            parse_line("[PRB:1.000,-2.500,-40.125:1]"),
+            Line::Probe([1.0, -2.5, -40.125], true)
+        );
+        assert_eq!(parse_line("[PRB:0,0,0:0]"), Line::Probe([0.0; 3], false));
+        assert!(matches!(parse_line("[PRB:x:1]"), Line::Feedback(_)));
+        assert_eq!(
+            parse_line("[GC:G0 G55 G17 G21 G90 G94 M3 M9 T0 F0 S0]"),
+            Line::Modal(
+                ["G0", "G55", "G17", "G21", "G90", "G94", "M3", "M9", "T0", "F0", "S0"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+    }
 
     #[test]
     fn status_mpos_wco() {

@@ -22,19 +22,12 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(3);
 pub const BAUD: u32 = 115_200;
 pub const SIM_PORT: &str = "Simulateur";
 
-#[allow(dead_code)]
 pub mod rt {
     pub const STATUS: u8 = b'?';
     pub const HOLD: u8 = b'!';
     pub const RESUME: u8 = b'~';
     pub const RESET: u8 = 0x18;
     pub const JOG_CANCEL: u8 = 0x85;
-    pub const FEED_100: u8 = 0x90;
-    pub const FEED_PLUS_10: u8 = 0x91;
-    pub const FEED_MINUS_10: u8 = 0x92;
-    pub const SPINDLE_100: u8 = 0x99;
-    pub const SPINDLE_PLUS_10: u8 = 0x9A;
-    pub const SPINDLE_MINUS_10: u8 = 0x9B;
 }
 
 pub enum Cmd {
@@ -85,6 +78,14 @@ pub enum Ev {
     /// Un `$H` est en file ou en cours. Aussi envoyé après chaque ligne manuelle reçue, pour corriger l'écran
     /// quand la ligne a été écartée.
     Homing(bool),
+    /// Réglage `$n=v` lu avec `$$`.
+    Setting(u32, String),
+    /// Fin d'un palpage : contact en coordonnées machine, et s'il a touché.
+    Probe([f64; 3], bool),
+    /// Mots de l'état modal lu avec `$G`.
+    Modal(Vec<String>),
+    /// GRBL vient de démarrer ou de redémarrer.
+    Welcome,
 }
 
 /// Lignes d'un usinage, et pour chacune la ligne du programme d'origine (index à partir de 0) dont elle vient :
@@ -218,14 +219,13 @@ struct Worker {
     stale: usize,
 }
 
-pub fn spawn() -> (Sender<Cmd>, Receiver<Ev>) {
+pub fn spawn() -> io::Result<(Sender<Cmd>, Receiver<Ev>)> {
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::channel();
     thread::Builder::new()
         .name("grbl".into())
-        .spawn(move || Worker::new(ev_tx).run(cmd_rx))
-        .expect("thread grbl");
-    (cmd_tx, ev_rx)
+        .spawn(move || Worker::new(ev_tx).run(cmd_rx))?;
+    Ok((cmd_tx, ev_rx))
 }
 
 pub fn list_ports() -> Vec<String> {
@@ -588,7 +588,11 @@ impl Worker {
                     self.user_sent.push_back(line.clone());
                     self.emit(Ev::Console { text: line, out: true });
                 }
-                Origin::Job => self.job.as_mut().unwrap().next += 1,
+                Origin::Job => {
+                    if let Some(j) = self.job.as_mut() {
+                        j.next += 1;
+                    }
+                }
             }
         }
     }
@@ -724,6 +728,7 @@ impl Worker {
                 self.stopping = None;
                 self.watched = false;
                 self.publish_homing(false);
+                self.emit(Ev::Welcome);
                 self.emit(Ev::Console { text: w, out: false });
                 self.request_config();
             }
@@ -734,10 +739,25 @@ impl Worker {
             Line::Feedback(t) | Line::Other(t) => self.emit(Ev::Console { text: t, out: false }),
             Line::Setting(n, v) => {
                 self.config_seen = true;
+                self.emit(Ev::Setting(n, v));
                 self.emit(Ev::Console {
-                    text: format!("${n}={v}"),
+                    text: s.into(),
                     out: false,
-                })
+                });
+            }
+            Line::Probe(p, ok) => {
+                self.emit(Ev::Probe(p, ok));
+                self.emit(Ev::Console {
+                    text: s.into(),
+                    out: false,
+                });
+            }
+            Line::Modal(words) => {
+                self.emit(Ev::Modal(words));
+                self.emit(Ev::Console {
+                    text: s.into(),
+                    out: false,
+                });
             }
         }
     }
@@ -950,7 +970,7 @@ mod tests {
     /// Le bouton DÉCONNECTER (écran ou web), puis CONNECTER : le thread grbl doit survivre.
     #[test]
     fn reconnect_after_disconnect() {
-        let (tx, rx) = spawn();
+        let (tx, rx) = spawn().unwrap();
         let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
         assert!(matches!(next_link_event(&rx), Some(Ev::Connected(_))));
         let _ = tx.send(Cmd::Disconnect);
@@ -965,7 +985,7 @@ mod tests {
     /// Connexion à un port absent alors qu'on est connecté : refus, puis le thread grbl doit survivre.
     #[test]
     fn reconnect_after_failed_connect() {
-        let (tx, rx) = spawn();
+        let (tx, rx) = spawn().unwrap();
         let _ = tx.send(Cmd::Connect(SIM_PORT.into()));
         assert!(matches!(next_link_event(&rx), Some(Ev::Connected(_))));
         let _ = tx.send(Cmd::Connect("PORT_ABSENT".into()));
@@ -1106,7 +1126,7 @@ mod tests {
         let contacts = evs
             .iter()
             .filter_map(|e| match e {
-                Ev::Console { text, .. } => crate::heightmap::parse_prb(text).filter(|c| c.1).map(|c| c.0),
+                Ev::Probe(p, true) => Some(*p),
                 _ => None,
             })
             .collect();
@@ -1383,6 +1403,38 @@ mod tests {
         let alarm = evs.iter().position(|e| matches!(e, Ev::Alarm(5)));
         let aborted = evs.iter().position(|e| matches!(e, Ev::JobAborted(_)));
         assert!(alarm < aborted, "l'abandon doit être le dernier message affiché");
+    }
+
+    /// The link hands over what GRBL said already parsed, so the screen never reads console text again.
+    #[test]
+    fn grbl_answers_come_as_typed_events() {
+        let (mut w, rx, port) = script_worker();
+        port.answer("$130=400.000\r\n[PRB:1.000,2.000,-3.000:1]\r\n[GC:G0 G55 M3]\r\nGrbl 1.1h ['$' for help]\r\n");
+        w.pump().unwrap();
+        let evs: Vec<Ev> = rx.try_iter().collect();
+        assert!(evs.iter().any(|e| matches!(e, Ev::Setting(130, v) if v == "400.000")));
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Ev::Probe(p, true) if *p == [1.0, 2.0, -3.0]))
+        );
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, Ev::Modal(m) if m.contains(&"G55".to_string())))
+        );
+        assert!(evs.iter().any(|e| matches!(e, Ev::Welcome)));
+        // The console still shows every line as GRBL wrote it.
+        let console: Vec<&str> = evs
+            .iter()
+            .filter_map(|e| match e {
+                Ev::Console { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            console.contains(&"$130=400.000") && console.contains(&"[GC:G0 G55 M3]"),
+            "{console:?}"
+        );
+        assert!(console.contains(&"[PRB:1.000,2.000,-3.000:1]"), "{console:?}");
     }
 
     #[test]

@@ -138,15 +138,6 @@ pub fn probe_seconds(points: usize, p: &ProbeParams) -> f64 {
     points as f64 * (fast + slow + 1.0)
 }
 
-/// `[PRB:x,y,z:1]` → (machine position, contact).
-pub fn parse_prb(text: &str) -> Option<([f64; 3], bool)> {
-    let body = text.strip_prefix("[PRB:")?.strip_suffix(']')?;
-    let (pos, ok) = body.rsplit_once(':')?;
-    let mut v = pos.split(',').map(|s| s.trim().parse::<f64>());
-    let p = [v.next()?.ok()?, v.next()?.ok()?, v.next()?.ok()?];
-    Some((p, ok == "1"))
-}
-
 /// Measured heights of a PCB, relative to the reference point.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Map {
@@ -325,16 +316,6 @@ mod tests {
             check,
             ["G21G90", "G0X0Y0", "G0Z1", "G38.2Z-2F50", "G91G0Z1", "G90", "G0Z5"]
         );
-    }
-
-    #[test]
-    fn prb_lines_are_parsed() {
-        assert_eq!(
-            parse_prb("[PRB:1.000,-2.500,-40.125:1]"),
-            Some(([1.0, -2.5, -40.125], true))
-        );
-        assert_eq!(parse_prb("[PRB:0,0,0:0]"), Some(([0.0; 3], false)));
-        assert_eq!(parse_prb("[PRB:x:1]"), None);
     }
 
     /// Contacts of a tilted surface z = 0.01 x + 0.02 y, probed under the work offset (100, 50).
