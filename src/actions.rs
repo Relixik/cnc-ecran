@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::gcode::{code, words};
-use crate::grbl::{Kind, LINE_MAX, clean_gcode_line};
+use crate::grbl::{Kind, LINE_MAX, clean_gcode_line, forbidden_char};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Origin {
@@ -154,12 +154,6 @@ pub struct MacroDef {
 
 pub const FORBIDDEN_CHAR: &str = "Caractère interdit dans la commande : pas d'accent, ni ! ~ ?";
 
-/// GRBL runs `!`, `~`, `?`, 0x18 and every byte >= 0x80 as real-time commands wherever they appear,
-/// and a line break would desync the link's character counting.
-fn forbidden_char(line: &str) -> bool {
-    line.bytes().any(|b| !(0x20..0x7f).contains(&b) || b"!~?".contains(&b))
-}
-
 /// Why a macro list cannot be saved to `macros.txt` (`Nom | cmd ; cmd`).
 fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
     if macros.len() > crate::settings::MACROS_MAX {
@@ -203,6 +197,8 @@ pub struct Gate {
     pub homed: [bool; 3],
     /// A `$H` is queued or running.
     pub homing: bool,
+    /// ALARM:1/2 since the last GRBL start: it ignores every line until a reset.
+    pub limit_alarm: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -249,6 +245,7 @@ pub const NOT_HOMED: &str =
     "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
+pub const RESET_FIRST: &str = "Fin de course : GRBL n'accepte plus rien avant un reset du contrôleur (ou STOP)";
 pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
 
@@ -365,9 +362,9 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         | ResumeToolChange
         | ProbeGrid { .. }
         | CheckFlatness { .. }
-            if g.homing =>
+            if g.homing || g.limit_alarm =>
         {
-            Err(HOMING.into())
+            Err(if g.limit_alarm { RESET_FIRST } else { HOMING }.into())
         }
         Connect { .. } => ok(!g.job_running),
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
@@ -798,6 +795,38 @@ mod tests {
             assert_eq!(check(&a, &g).unwrap_err(), HOMING, "{a:?}");
         }
         for a in [Action::Stop, Action::Pause, Action::JogStop, Action::Reset] {
+            assert!(check(&a, &g).is_ok(), "{a:?}");
+        }
+    }
+
+    /// After ALARM:1/2 GRBL takes no line until a reset, which also clears its serial buffer: a `$H` sent then is
+    /// lost, yet would keep the homing indicator on and every move refused until the reset.
+    #[test]
+    fn check_limit_alarm_refuses_every_line_until_a_reset() {
+        let g = Gate {
+            state: Kind::Alarm,
+            limit_alarm: true,
+            ..idle()
+        };
+        for a in [
+            Action::Jog {
+                dx: 1,
+                dy: 0,
+                dz: 0,
+                step: 1.0,
+                feed: 500.0,
+            },
+            Action::Home,
+            Action::HomeZ,
+            Action::Unlock,
+            Action::Probe,
+            Action::Mdi { line: "$X".into() },
+            Action::Macro { index: 0, name: None },
+            Action::CheckMode,
+        ] {
+            assert_eq!(check(&a, &g).unwrap_err(), RESET_FIRST, "{a:?}");
+        }
+        for a in [Action::Reset, Action::Stop, Action::Disconnect] {
             assert!(check(&a, &g).is_ok(), "{a:?}");
         }
     }

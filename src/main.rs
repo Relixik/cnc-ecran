@@ -149,6 +149,8 @@ struct App {
     homed: [bool; 3],
     /// Un `$H` est en file ou en cours (GRBL ne répond pas à `?` pendant l'origine : l'état affiché est figé).
     homing: bool,
+    /// ALARM:1/2 depuis le dernier démarrage de GRBL : il ignore toute ligne jusqu'au reset.
+    limit_alarm: bool,
     /// Message d'accueil reçu, premier état pas encore lu : une carte qui démarre en alarme a perdu sa position.
     after_boot: bool,
 }
@@ -714,6 +716,7 @@ fn gate(ui: &AppWindow, a: &App) -> Gate {
         out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
         homed: a.homed,
         homing: a.homing,
+        limit_alarm: a.limit_alarm,
     }
 }
 
@@ -1294,6 +1297,11 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
                 grbl::LINE_MAX
             ));
         }
+        if let Some(n) = grbl::forbidden_char_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : caractère que GRBL prendrait pour une commande temps réel (accent, ! ~ ?) hors commentaire. Fichier abîmé ? Régénère-le en FAO."
+            ));
+        }
         if let Some(s) = shared.as_mut() {
             s.job_file = Some(path.clone());
         }
@@ -1559,6 +1567,7 @@ fn main() -> Result<(), slint::PlatformError> {
         grbl_settings: std::collections::BTreeMap::new(),
         homed: [false; 3],
         homing: false,
+        limit_alarm: false,
         after_boot: false,
     }));
     {
@@ -2135,6 +2144,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         a.connected = false;
                         a.homed = [false; 3];
                         a.homing = false;
+                        a.limit_alarm = false;
                         a.wcs.clear();
                         a.job_starting = false;
                         a.jog_guard.stop();
@@ -2192,7 +2202,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         a.state = st.state;
                     }
-                    Ev::Welcome => a.after_boot = true,
+                    Ev::Welcome => {
+                        a.after_boot = true;
+                        a.limit_alarm = false;
+                    }
                     Ev::Modal(words) => {
                         if let Some(w) = words
                             .iter()
@@ -2265,6 +2278,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                     }
                     Ev::Alarm(n) => {
+                        if matches!(n, 1 | 2) {
+                            a.limit_alarm = true;
+                            // Le reset de l'alarme coupe la broche, et `$G` reste sans réponse jusqu'au RESET.
+                            ui.set_spindle_running(false);
+                        }
                         // Sauf échec de palpage, une alarme fait perdre la position.
                         if !matches!(n, 4 | 5) {
                             a.homed = [false; 3];

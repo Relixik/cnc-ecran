@@ -125,6 +125,8 @@ pub struct Sim {
     boot_until: Option<Instant>,
     /// `?` reçu pendant une prise d'origine : GRBL n'y répond qu'à la fin.
     status_pending: bool,
+    /// `ok` d'un `$H` : GRBL ne l'envoie, et ne lit la ligne suivante, qu'en fin de cycle.
+    homing_ok: bool,
     speed: f64,
     surface: Surface,
     soft_limits: bool,
@@ -164,6 +166,7 @@ impl Sim {
             last: Instant::now(),
             boot_until: None,
             status_pending: false,
+            homing_ok: false,
             speed: opts.speed,
             surface: opts.surface,
             soft_limits: opts.soft_limits,
@@ -320,6 +323,7 @@ impl Sim {
         self.hold = false;
         self.check = false;
         self.locked = false;
+        self.homing_ok = false;
         self.planned = self.pos;
         self.spindle = 0.0;
         self.absolute = true;
@@ -623,6 +627,7 @@ impl Sim {
                     to_switch: false,
                 });
                 self.planned = [0.0; 3];
+                self.homing_ok = true;
             }
             "HZ" => {
                 let mut t = self.planned;
@@ -634,6 +639,7 @@ impl Sim {
                     to_switch: false,
                 });
                 self.planned = t;
+                self.homing_ok = true;
             }
             "C" => {
                 if self.check {
@@ -654,11 +660,13 @@ impl Sim {
                 self.say("[VER:1.1h.20190825:SIMULATEUR]");
                 self.say("[OPT:V,15,128]");
             }
+            // shortcut: un S sans M3 compte comme broche en marche ; l'écran envoie toujours M3 S…
             "G" => self.say(&format!(
-                "[GC:G{} G54 G17 G{} G{} G94 M5 M9 T0 F{} S{}]",
+                "[GC:G{} G54 G17 G{} G{} G94 M{} M9 T0 F{} S{}]",
                 self.motion as f64 / 10.0,
                 if self.inches { 20 } else { 21 },
                 if self.absolute { 90 } else { 91 },
+                if self.spindle > 0.0 { 3 } else { 5 },
                 self.feed,
                 self.spindle
             )),
@@ -727,7 +735,11 @@ impl Sim {
     }
 
     fn process_lines(&mut self) {
-        while self.moves.len() < PLANNER {
+        if self.homing_ok && self.moves.is_empty() {
+            self.homing_ok = false;
+            self.say("ok");
+        }
+        while self.moves.len() < PLANNER && !self.homing_ok {
             let Some(l) = self.lines.pop_front() else { break };
             self.rx = self.rx.saturating_sub(l.len() + 1);
             let text = l.trim().to_string();
@@ -735,6 +747,7 @@ impl Sim {
                 self.record(|log| log.lines.push(text.clone()));
             }
             match self.exec(&text) {
+                Ok(()) if self.homing_ok => {}
                 Ok(()) => self.say("ok"),
                 Err(u32::MAX) => {}
                 Err(n) => self.say(&format!("error:{n}")),
@@ -854,6 +867,38 @@ G10L20P1Z20
         assert_eq!(s.wco[2], -30.0);
     }
 
+    /// GRBL runs `$H` to the end before answering it, and reads no other line meanwhile (`system_execute_line`
+    /// returns from `mc_homing_cycle` first): an early `ok` tells the link homing is over while `?` still gets no
+    /// answer, and its watchdog drops the board.
+    #[test]
+    fn homing_is_answered_when_the_cycle_ends() {
+        let mut s = Sim::with(
+            SimOptions {
+                speed: 100.0,
+                ..Default::default()
+            },
+            None,
+        );
+        drain(&mut s);
+        s.pos = [100.0, 0.0, 0.0];
+        s.planned = s.pos;
+        s.write_all(b"$H\nG0X5\n").unwrap();
+        let early = drain(&mut s);
+        assert!(!early.contains("ok"), "ok before the end of homing: {early:?}");
+        let t = Instant::now();
+        let mut buf = [0u8; 256];
+        loop {
+            assert!(t.elapsed() < Duration::from_secs(1), "homing never answered");
+            if let Ok(n) = s.read(&mut buf)
+                && String::from_utf8_lossy(&buf[..n]).contains("ok")
+            {
+                break;
+            }
+        }
+        // Read on the answer itself: the next line starts moving right after.
+        assert_eq!(s.pos[0], 0.0, "ok while still homing");
+    }
+
     /// Runs the simulator long enough for short moves to finish (time sped up).
     fn settle(s: &mut Sim) -> String {
         let t = Instant::now();
@@ -922,6 +967,19 @@ G10L20P1Z20
         s.write_all(b"$$\n").unwrap();
         let out = settle(&mut s);
         assert!(out.contains("$20=1") && out.contains("$21=0"), "{out}");
+    }
+
+    /// The screen's spindle state comes from `$G`: always answering M5 hid it on the PC.
+    #[test]
+    fn modal_report_follows_the_spindle() {
+        let mut s = Sim::new();
+        drain(&mut s);
+        s.write_all(b"M3S1000\n$G\n").unwrap();
+        let on = drain(&mut s);
+        assert!(on.contains(" M3 "), "{on}");
+        s.write_all(b"M5\n$G\n").unwrap();
+        let off = drain(&mut s);
+        assert!(off.contains(" M5 "), "{off}");
     }
 
     /// Plus de 127 octets non lus : GRBL perd les suivants, le journal le signale.

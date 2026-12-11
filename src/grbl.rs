@@ -160,6 +160,19 @@ pub fn too_long_line(text: &str) -> Option<(usize, usize)> {
     })
 }
 
+/// GRBL runs `!`, `~`, `?`, 0x18 and every byte >= 0x80 as real-time commands wherever they appear,
+/// and a line break would desync the link's character counting.
+pub fn forbidden_char(line: &str) -> bool {
+    line.bytes().any(|b| !(0x20..0x7f).contains(&b) || b"!~?".contains(&b))
+}
+
+/// First line (file numbering) whose sent part holds a byte GRBL would run as a real-time command.
+pub fn forbidden_char_line(text: &str) -> Option<usize> {
+    text.lines()
+        .enumerate()
+        .find_map(|(i, l)| clean_gcode_line(l).filter(|c| forbidden_char(c)).map(|_| i + 1))
+}
+
 /// Retire commentaires et espaces d'une ligne de G-code. Renvoie None si la ligne est vide.
 pub fn clean_gcode_line(line: &str) -> Option<String> {
     let mut out = String::with_capacity(line.len());
@@ -375,5 +388,22 @@ mod tests {
         assert_eq!(too_long_line(&ok), None);
         let bad = format!("G21\n\nG1 X{} F100", "1".repeat(80));
         assert_eq!(too_long_line(&bad), Some((3, 87)));
+    }
+
+    /// GRBL runs `!`, `~`, `?` and bytes >= 0x80 as real-time commands wherever they are: a damaged file would
+    /// pause, resume or toggle the coolant mid-job. Comments are stripped before sending, so they may hold them.
+    #[test]
+    fn realtime_bytes_in_a_file_are_found_with_their_line() {
+        assert_eq!(forbidden_char_line("G21\n(pièce n°2 ! ?)\nG0 X1 ; fin ~\n"), None);
+        assert_eq!(forbidden_char_line("G21\nG0 X1\nG1 X2! F100\n"), Some(3));
+        assert_eq!(forbidden_char_line("G1 Xé1"), Some(1));
+        assert_eq!(forbidden_char_line("G0 X1\tY2"), None, "tab is whitespace, removed");
+        for example in [
+            include_str!("../gcodes/exemple_carre.nc"),
+            include_str!("../gcodes/exemple_changement_outil.nc"),
+            include_str!("../gcodes/exemple_poche.nc"),
+        ] {
+            assert_eq!(forbidden_char_line(example), None);
+        }
     }
 }

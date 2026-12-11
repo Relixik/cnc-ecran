@@ -217,6 +217,8 @@ struct Worker {
     limit_lock: bool,
     /// Réponses encore attendues pour les lignes en vol lors de la dernière alarme.
     stale: usize,
+    /// Dernier rapport d'état : republié en « Alarm » sur une alarme, faute de rapport après ALARM:1/2.
+    last_status: Option<Status>,
 }
 
 pub fn spawn() -> io::Result<(Sender<Cmd>, Receiver<Ev>)> {
@@ -273,6 +275,7 @@ impl Worker {
             homing_shown: false,
             limit_lock: false,
             stale: 0,
+            last_status: None,
         }
     }
 
@@ -395,17 +398,23 @@ impl Worker {
                 })
         };
         match port {
-            Ok(p) => {
-                self.port = Some(p);
-                self.reset_state();
-                self.emit(Ev::Connected(name.to_string()));
-                // Ligne vide pour resynchroniser, puis premier état.
-                self.write_rt(b'\n');
-                self.write_rt(rt::STATUS);
-                self.request_config();
-            }
+            Ok(p) => self.attach(p, name),
             Err(e) => self.emit(Ev::Disconnected(Some(e))),
         }
+    }
+
+    fn attach(&mut self, p: Box<dyn Port>, name: &str) {
+        self.port = Some(p);
+        self.reset_state();
+        self.emit(Ev::Connected(name.to_string()));
+        // Ligne vide pour resynchroniser, puis premier état. GRBL y répond « ok » : elle compte comme une ligne
+        // en vol. Une carte qui redémarre à l'ouverture la perd, son message d'accueil vide alors `pending`.
+        self.write_rt(b'\n');
+        self.inflight = 1;
+        self.pending.push_back((1, Origin::User, 0));
+        self.user_sent.push_back(String::new());
+        self.write_rt(rt::STATUS);
+        self.request_config();
     }
 
     fn close(&mut self, why: Option<String>) {
@@ -433,6 +442,7 @@ impl Worker {
         self.homing_shown = false;
         self.limit_lock = false;
         self.stale = 0;
+        self.last_status = None;
     }
 
     fn write_rt(&mut self, b: u8) {
@@ -674,6 +684,12 @@ impl Worker {
                     up.starts_with('$') && !up.starts_with("$J=")
                 });
                 self.publish_homing(false);
+                if let Some(mut st) = self.last_status.clone() {
+                    st.state = "Alarm".into();
+                    st.feed = Some(0.0);
+                    st.spindle = Some(0.0);
+                    self.emit(Ev::Status(st));
+                }
                 // L'abandon en dernier : son message (raison précise, reprise possible) reste affiché.
                 self.emit(Ev::Alarm(n));
                 if self.job.take().is_some() {
@@ -711,6 +727,7 @@ impl Worker {
                     self.job = None;
                     self.emit(Ev::JobDone);
                 }
+                self.last_status = Some(st.clone());
                 self.emit(Ev::Status(st));
             }
             Line::Welcome(w) => {
@@ -720,6 +737,8 @@ impl Worker {
                 }
                 self.pending.clear();
                 self.user_sent.clear();
+                // Une suite de lignes manuelles supposait l'état d'avant le redémarrage.
+                self.user_q.clear();
                 self.inflight = 0;
                 self.eeprom_wait = false;
                 self.alarmed = false;
@@ -1372,6 +1391,26 @@ mod tests {
         }
     }
 
+    /// After ALARM:1/2 no status report comes until the reset, so the last one (Run, Jog) would stay the
+    /// machine state: the screen shows it moving and refuses RESET and unlock exactly when they are needed.
+    #[test]
+    fn limit_alarm_is_published_as_the_alarm_state() {
+        let (mut w, rx, port) = script_worker();
+        port.answer("<Run|MPos:5.000,0.000,0.000|FS:1000,12000>\r\n");
+        w.pump().unwrap();
+        port.answer("ALARM:1\r\n[MSG:Reset to continue]\r\n");
+        w.pump().unwrap();
+        let last = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                Ev::Status(st) => Some((st.state, st.feed, st.spindle)),
+                _ => None,
+            })
+            .last();
+        // The alarm's reset (`mc_reset`) also stops the spindle.
+        assert_eq!(last, Some(("Alarm".into(), Some(0.0), Some(0.0))));
+    }
+
     /// A failed probe (ALARM:5): the rest of the probe sequence is dropped, not sent to be refused with error:9,
     /// and the alarm stays the message shown.
     #[test]
@@ -1435,6 +1474,54 @@ mod tests {
             "{console:?}"
         );
         assert!(console.contains(&"[PRB:1.000,2.000,-3.000:1]"), "{console:?}");
+    }
+
+    /// GRBL answers `ok` to the empty resync line sent on connect: that `ok` must not be taken for the answer to
+    /// `$G`, else every later answer is one line early (a `$H` reported done while homing).
+    #[test]
+    fn resync_line_answer_is_counted() {
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Worker::new(tx);
+        let port = ScriptPort::default();
+        w.attach(Box::new(port.clone()), "test");
+        w.pump().unwrap();
+        assert_eq!(port.lines(), ["$G", "$$"]);
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+        assert_eq!(
+            w.user_sent.front().map(String::as_str),
+            Some("$G"),
+            "ok de la ligne vide pris pour $G"
+        );
+    }
+
+    /// The board reboots on its own (brown-out, USB) while a macro still has lines queued: they were meant for the
+    /// state before the reboot and are not sent to the fresh board.
+    #[test]
+    fn queued_manual_lines_are_dropped_on_a_reboot() {
+        let (mut w, _rx, port) = script_worker();
+        // 58 + 59 bytes fill the 127-byte buffer: the third line waits.
+        let (a, b) = (
+            format!("G1X1.{}F100", "0".repeat(48)),
+            format!("G0Y2.{}", "0".repeat(53)),
+        );
+        let c = format!("G91G0Z5.{}", "0".repeat(20));
+        for l in [&a, &b, &c] {
+            w.handle_cmd(Cmd::Send(l.clone()));
+        }
+        w.pump().unwrap();
+        assert_eq!(
+            port.lines(),
+            [a.clone(), b.clone()],
+            "la troisième ligne doit attendre de la place"
+        );
+        port.answer("\r\nGrbl 1.1h ['$' for help]\r\n");
+        w.pump().unwrap();
+        assert!(
+            !port.lines().contains(&c),
+            "ligne de la macro envoyée après le redémarrage"
+        );
+        assert!(port.lines().contains(&"$G".to_string()), "état modal pas relu");
     }
 
     #[test]
