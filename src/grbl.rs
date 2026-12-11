@@ -53,6 +53,10 @@ pub enum Line {
     Feedback(String),
     /// Réglage `$100=800.000`
     Setting(u32, String),
+    /// `[PRB:x,y,z:1]` : contact en coordonnées machine, et s'il a touché.
+    Probe([f64; 3], bool),
+    /// `[GC:G0 G54 …]` : mots de l'état modal.
+    Modal(Vec<String>),
     Other(String),
 }
 
@@ -96,6 +100,14 @@ pub fn parse_status(s: &str) -> Option<Status> {
     Some(st)
 }
 
+fn parse_prb(s: &str) -> Option<([f64; 3], bool)> {
+    let body = s.strip_prefix("[PRB:")?.strip_suffix(']')?;
+    let (pos, ok) = body.rsplit_once(':')?;
+    let mut v = pos.split(',').map(|s| s.trim().parse::<f64>());
+    let p = [v.next()?.ok()?, v.next()?.ok()?, v.next()?.ok()?];
+    Some((p, ok == "1"))
+}
+
 pub fn parse_line(raw: &str) -> Line {
     let s = raw.trim();
     if s == "ok" {
@@ -117,6 +129,12 @@ pub fn parse_line(raw: &str) -> Line {
     }
     if let Some(m) = s.strip_prefix("[MSG:").and_then(|m| m.strip_suffix(']')) {
         return Line::Msg(m.to_string());
+    }
+    if let Some((p, ok)) = parse_prb(s) {
+        return Line::Probe(p, ok);
+    }
+    if let Some(gc) = s.strip_prefix("[GC:").and_then(|g| g.strip_suffix(']')) {
+        return Line::Modal(gc.split_whitespace().map(String::from).collect());
     }
     if s.starts_with('[') {
         return Line::Feedback(s.to_string());
@@ -140,6 +158,19 @@ pub fn too_long_line(text: &str) -> Option<(usize, usize)> {
             .filter(|c| c.len() > LINE_MAX)
             .map(|c| (i + 1, c.len()))
     })
+}
+
+/// GRBL runs `!`, `~`, `?`, 0x18 and every byte >= 0x80 as real-time commands wherever they appear,
+/// and a line break would desync the link's character counting.
+pub fn forbidden_char(line: &str) -> bool {
+    line.bytes().any(|b| !(0x20..0x7f).contains(&b) || b"!~?".contains(&b))
+}
+
+/// First line (file numbering) whose sent part holds a byte GRBL would run as a real-time command.
+pub fn forbidden_char_line(text: &str) -> Option<usize> {
+    text.lines()
+        .enumerate()
+        .find_map(|(i, l)| clean_gcode_line(l).filter(|c| forbidden_char(c)).map(|_| i + 1))
 }
 
 /// Retire commentaires et espaces d'une ligne de G-code. Renvoie None si la ligne est vide.
@@ -273,6 +304,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn probe_and_modal_feedback() {
+        assert_eq!(
+            parse_line("[PRB:1.000,-2.500,-40.125:1]"),
+            Line::Probe([1.0, -2.5, -40.125], true)
+        );
+        assert_eq!(parse_line("[PRB:0,0,0:0]"), Line::Probe([0.0; 3], false));
+        assert!(matches!(parse_line("[PRB:x:1]"), Line::Feedback(_)));
+        assert_eq!(
+            parse_line("[GC:G0 G55 G17 G21 G90 G94 M3 M9 T0 F0 S0]"),
+            Line::Modal(
+                ["G0", "G55", "G17", "G21", "G90", "G94", "M3", "M9", "T0", "F0", "S0"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+    }
+
+    #[test]
     fn status_mpos_wco() {
         let l = parse_line("<Idle|MPos:1.000,-2.500,3.250|FS:0,0|WCO:0.000,1.000,2.000>");
         let Line::Status(s) = l else { panic!() };
@@ -339,5 +388,22 @@ mod tests {
         assert_eq!(too_long_line(&ok), None);
         let bad = format!("G21\n\nG1 X{} F100", "1".repeat(80));
         assert_eq!(too_long_line(&bad), Some((3, 87)));
+    }
+
+    /// GRBL runs `!`, `~`, `?` and bytes >= 0x80 as real-time commands wherever they are: a damaged file would
+    /// pause, resume or toggle the coolant mid-job. Comments are stripped before sending, so they may hold them.
+    #[test]
+    fn realtime_bytes_in_a_file_are_found_with_their_line() {
+        assert_eq!(forbidden_char_line("G21\n(pièce n°2 ! ?)\nG0 X1 ; fin ~\n"), None);
+        assert_eq!(forbidden_char_line("G21\nG0 X1\nG1 X2! F100\n"), Some(3));
+        assert_eq!(forbidden_char_line("G1 Xé1"), Some(1));
+        assert_eq!(forbidden_char_line("G0 X1\tY2"), None, "tab is whitespace, removed");
+        for example in [
+            include_str!("../gcodes/exemple_carre.nc"),
+            include_str!("../gcodes/exemple_changement_outil.nc"),
+            include_str!("../gcodes/exemple_poche.nc"),
+        ] {
+            assert_eq!(forbidden_char_line(example), None);
+        }
     }
 }

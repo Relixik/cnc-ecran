@@ -1,0 +1,24 @@
+#!/bin/sh
+# Rejects non-conventional subjects, subjects over 50 chars and AI attribution.
+msg_file="$1"
+subject=$(grep -v '^#' "$msg_file" | head -n 1)
+
+case "$subject" in
+    Merge\ *|Revert\ *|fixup!\ *|squash!\ *) exit 0 ;;
+esac
+
+if ! printf '%s' "$subject" | grep -Eq '^(feat|fix|refactor|perf|test|docs|style|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+'; then
+    echo "commit-msg: subject must be a conventional commit, e.g. 'feat(web): add file upload'" >&2
+    exit 1
+fi
+
+len=$(printf '%s' "$subject" | wc -m)
+if [ "$len" -gt 50 ]; then
+    echo "commit-msg: subject is $len chars, max 50" >&2
+    exit 1
+fi
+
+if grep -v '^#' "$msg_file" | grep -Eiq 'co-authored-by|generated with|🤖|claude|anthropic'; then
+    echo "commit-msg: AI attribution is not allowed in commit messages" >&2
+    exit 1
+fi

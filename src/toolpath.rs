@@ -2,6 +2,7 @@
 //! (projection orthographique, tracé anti-crénelé) dans une image RGB.
 //! Pas de GPU : tout est calculé au processeur, assez vite pour le CB1.
 
+use crate::gcode::words;
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::f32::consts::PI;
 
@@ -146,26 +147,6 @@ fn dist_to_seg(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
-fn words(l: &str) -> Vec<(u8, f64)> {
-    let b = l.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        let mut j = i + 1;
-        while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'-' || b[j] == b'+') {
-            j += 1;
-        }
-        if c.is_ascii_alphabetic()
-            && let Ok(v) = l[i + 1..j].parse::<f64>()
-        {
-            out.push((c.to_ascii_uppercase(), v));
-        }
-        i = j.max(i + 1);
-    }
-    out
-}
-
 /// Lit des lignes déjà nettoyées (`grbl::clean_gcode_line`).
 #[cfg(test)]
 pub fn parse(lines: &[String]) -> Toolpath {
@@ -292,7 +273,10 @@ fn f3(p: [f64; 3]) -> [f32; 3] {
 }
 
 /// Arc G2/G3 découpé en petits segments (même calcul que GRBL, y compris le format R).
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors GRBL's mc_arc parameters; a struct would only rename them"
+)]
 fn arc(
     segs: &mut Vec<Seg>,
     start: [f64; 3],
@@ -644,8 +628,9 @@ impl Renderer {
             }
             self.base = Some((*view, w, h, cv.buf));
             self.painted_done = done;
-        } else if done > self.painted_done {
-            let (_, _, _, buf) = self.base.as_mut().unwrap();
+        } else if done > self.painted_done
+            && let Some((_, _, _, buf)) = self.base.as_mut()
+        {
             let mut cv = Canvas {
                 buf: buf.clone(),
                 w: w as i32,
@@ -662,7 +647,8 @@ impl Renderer {
         }
 
         let mut out = Canvas {
-            buf: self.base.as_ref().unwrap().3.clone(),
+            // Infallible: `base` is set just above when it could not be reused, and reuse requires it.
+            buf: self.base.as_ref().expect("base drawn above").3.clone(),
             w: w as i32,
             h: h as i32,
         };

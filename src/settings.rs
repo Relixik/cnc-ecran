@@ -2,7 +2,7 @@
 //!
 //! Emplacement : `~/.config/cnc-ecran/` sur le CB1, `config/` à côté du projet sur PC.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Valeurs par défaut reprises de CNCjs (widget Probe).
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +12,8 @@ pub struct Settings {
     pub feed: f64,
     pub retract: f64,
     pub spindle: f64,
+    /// Un relais sur la sortie broche de GRBL commande la défonceuse ; sans lui, elle n'a que son interrupteur.
+    pub spindle_relay: bool,
     /// Autonivelage : pas demandé de la grille et marge autour de la zone de coupe (mm).
     pub grid_step: f64,
     pub grid_margin: f64,
@@ -33,6 +35,7 @@ impl Default for Settings {
             feed: 20.0,
             retract: 4.0,
             spindle: 10000.0,
+            spindle_relay: false,
             grid_step: 5.0,
             grid_margin: 0.5,
             surf_x: 100.0,
@@ -66,13 +69,21 @@ pub fn fmt_num(v: f64) -> String {
 }
 
 impl Settings {
-    fn path() -> PathBuf {
-        config_dir().join("reglages.txt")
+    fn path(dir: &Path) -> PathBuf {
+        dir.join("reglages.txt")
     }
 
     pub fn load() -> Self {
+        Self::load_from(&config_dir())
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        self.save_in(&config_dir())
+    }
+
+    fn load_from(dir: &Path) -> Self {
         let mut s = Settings::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+        let Ok(text) = std::fs::read_to_string(Self::path(dir)) else {
             return s;
         };
         for line in text.lines() {
@@ -84,6 +95,7 @@ impl Settings {
                 "palpage_vitesse" => s.feed = v,
                 "palpage_degagement" => s.retract = v,
                 "broche_vitesse" => s.spindle = v,
+                "broche_relais" => s.spindle_relay = v != 0.0,
                 "nivelage_pas" => s.grid_step = v,
                 "nivelage_marge" => s.grid_margin = v,
                 "surfacage_x" => s.surf_x = v,
@@ -99,8 +111,8 @@ impl Settings {
         s
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(config_dir())?;
+    fn save_in(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
         let text = format!(
             "# Réglages de l'écran CNC (modifiés depuis l'écran)\n\
              palpage_epaisseur_plaque = {}\n\
@@ -108,6 +120,8 @@ impl Settings {
              palpage_vitesse = {}\n\
              palpage_degagement = {}\n\
              broche_vitesse = {}\n\
+             # 1 si un relais sur la sortie broche de GRBL commande la défonceuse, 0 sinon\n\
+             broche_relais = {}\n\
              nivelage_pas = {}\n\
              nivelage_marge = {}\n\
              surfacage_x = {}\n\
@@ -122,6 +136,7 @@ impl Settings {
             fmt_num(self.feed),
             fmt_num(self.retract),
             fmt_num(self.spindle),
+            u8::from(self.spindle_relay),
             fmt_num(self.grid_step),
             fmt_num(self.grid_margin),
             fmt_num(self.surf_x),
@@ -132,7 +147,7 @@ impl Settings {
             fmt_num(self.surf_pass),
             fmt_num(self.surf_feed)
         );
-        std::fs::write(Self::path(), text)
+        std::fs::write(Self::path(dir), text)
     }
 
     /// Séquence de palpage Z, identique au mode « WCS » de CNCjs :
@@ -268,20 +283,31 @@ mod tests {
     #[test]
     fn save_and_reload() {
         let dir = std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
-        unsafe { std::env::set_var("CNC_CONFIG_DIR", &dir) };
         let s = Settings {
             plate: 15.35,
             depth: 12.0,
             feed: 25.0,
             retract: 3.0,
             spindle: 12000.0,
+            spindle_relay: true,
             grid_step: 4.0,
             grid_margin: 1.0,
             surf_x: 250.0,
             ..Settings::default()
         };
-        s.save().unwrap();
-        assert_eq!(Settings::load(), s);
+        s.save_in(&dir).unwrap();
+        assert_eq!(Settings::load_from(&dir), s);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The router has its own switch: without a relay on GRBL's spindle output, the spindle panel controls nothing.
+    #[test]
+    fn spindle_relay_is_off_unless_configured() {
+        assert!(!Settings::default().spindle_relay);
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-relay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(Settings::path(&dir), "broche_relais = 1\n").unwrap();
+        assert!(Settings::load_from(&dir).spindle_relay);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

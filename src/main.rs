@@ -95,6 +95,10 @@ struct App {
     flat_text: String,
     /// Zone X/Y des coupes (sous Z0) du programme chargé, calculée au chargement.
     cut_zone: Option<([f64; 2], [f64; 2])>,
+    /// Repères (G54…G59) choisis par le programme chargé.
+    prog_wcs: Vec<String>,
+    /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
+    wcs: String,
     /// Ligne proposée pour une reprise (index à partir de 0).
     resume_hint: Option<usize>,
     /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
@@ -143,6 +147,10 @@ struct App {
     /// Axes dont la prise d'origine a été faite depuis la connexion : sans elle, les cotes machine (G53, course)
     /// ne veulent rien dire.
     homed: [bool; 3],
+    /// Un `$H` est en file ou en cours (GRBL ne répond pas à `?` pendant l'origine : l'état affiché est figé).
+    homing: bool,
+    /// ALARM:1/2 depuis le dernier démarrage de GRBL : il ignore toute ligne jusqu'au reset.
+    limit_alarm: bool,
     /// Message d'accueil reçu, premier état pas encore lu : une carte qui démarre en alarme a perdu sa position.
     after_boot: bool,
 }
@@ -246,6 +254,7 @@ fn apply_settings(ui: &AppWindow, s: &Settings) {
         surf_values(s).map(|v| SharedString::from(fmt_num(v))).to_vec(),
     )));
     ui.set_surf_summary(s.surfacing().summary().into());
+    ui.set_spindle_relay(s.spindle_relay);
 }
 
 /// Surfacing fields in screen order (keypad targets 50 to 56).
@@ -422,72 +431,21 @@ fn human_size(n: u64) -> String {
     }
 }
 
-/// Résumé d'un programme : nombre de lignes et étendue des cotes en coordonnées pièce.
-/// Résumé court du programme (dimensions, profondeur, lignes) et bornes détaillées (affichées à l'appui).
-fn analyze(lines: &[String]) -> (String, String) {
-    let mut abs = true;
-    let mut cur = [0.0f64; 3];
-    let mut min = [f64::MAX; 3];
-    let mut max = [f64::MIN; 3];
-    for l in lines {
-        let b = l.as_bytes();
-        let mut i = 0;
-        let mut words: Vec<(u8, f64)> = Vec::new();
-        while i < b.len() {
-            let c = b[i];
-            let mut j = i + 1;
-            while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'-' || b[j] == b'+') {
-                j += 1;
-            }
-            if let Ok(v) = l[i + 1..j].parse::<f64>() {
-                words.push((c, v));
-            }
-            i = j.max(i + 1);
-        }
-        for &(c, v) in &words {
-            if c == b'G' && v == 90.0 {
-                abs = true;
-            }
-            if c == b'G' && v == 91.0 {
-                abs = false;
-            }
-        }
-        // G10/G28/G53/G92 ne décrivent pas un trajet en coordonnées pièce.
-        if words
-            .iter()
-            .any(|&(c, v)| c == b'G' && [10.0, 28.0, 30.0, 53.0, 92.0].contains(&v))
-        {
-            continue;
-        }
-        let mut moved = false;
-        for &(c, v) in &words {
-            let k = match c {
-                b'X' => 0,
-                b'Y' => 1,
-                b'Z' => 2,
-                _ => continue,
-            };
-            cur[k] = if abs { v } else { cur[k] + v };
-            moved = true;
-        }
-        if moved {
-            for k in 0..3 {
-                min[k] = min[k].min(cur[k]);
-                max[k] = max[k].max(cur[k]);
-            }
-        }
-    }
-    if min[0] > max[0] {
-        let n = format!("{} lignes", lines.len());
+/// Résumé court du programme (dimensions, profondeur, lignes) et bornes détaillées (affichées à l'appui), en mm,
+/// lus sur le parcours calculé (unités G20/G21, arcs).
+fn job_summary(tp: &Toolpath, lines: usize) -> (String, String) {
+    if tp.is_empty() {
+        let n = format!("{lines} lignes");
         return (n.clone(), n);
     }
+    let (min, max) = (tp.min, tp.max);
     let short = format!(
         "{:.0} × {:.0} × {:.0} mm  ·  Z mini {:.1}  ·  {} lignes",
         max[0] - min[0],
         max[1] - min[1],
         max[2] - min[2],
         min[2],
-        lines.len()
+        lines
     );
     let bounds = format!(
         "X {:.1} → {:.1}  ·  Y {:.1} → {:.1}  ·  Z {:.1} → {:.1} mm",
@@ -560,11 +518,28 @@ fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
 /// Explication en clair quand le programme chargé ne peut pas être lancé depuis le zéro actuel : il sort de la
 /// course, ou la course n'est pas connue. Vide si rien n'empêche le lancement.
 fn limits_problem(a: &App) -> String {
-    let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
-    match a.connected {
-        true => limits_text(&travel(a), bounds),
-        false => String::new(),
+    if !a.connected {
+        return String::new();
     }
+    let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
+    [wcs_text(&a.prog_wcs, &a.wcs), limits_text(&travel(a), bounds)]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
+/// usinerait ailleurs que ce qui a été vérifié.
+fn wcs_text(used: &[String], active: &str) -> String {
+    let other: Vec<&str> = used.iter().map(String::as_str).filter(|w| *w != active).collect();
+    if active.is_empty() || other.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Repère : le programme passe en {} alors que le repère actif est {active}. Choisis ce repère en haut de l'écran et fais-y tes zéros, ou retire la ligne du programme.",
+        other.join(", ")
+    )
 }
 
 fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>) -> String {
@@ -741,6 +716,8 @@ fn gate(ui: &AppWindow, a: &App) -> Gate {
         // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
         out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
         homed: a.homed,
+        homing: a.homing,
+        limit_alarm: a.limit_alarm,
     }
 }
 
@@ -761,14 +738,27 @@ fn free_step(text: &str) -> Result<f64, String> {
     }
 }
 
-fn jog_line(dx: i8, dy: i8, dz: i8, dist: f64, feed: f64) -> String {
+/// La défonceuse de la 4040-PRO MAX a son propre interrupteur : le M5 envoyé au M6 ne l'arrête pas.
+fn tool_change_text(tool: Option<u32>, line: usize) -> String {
+    let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
+    format!(
+        "Changement d'outil ({t}) à la ligne {line}. Coupez la défonceuse à son interrupteur : l'écran ne l'arrête pas. Remontez Z, changez la fraise, refaites le palpage Z (onglet Palpage), rallumez la défonceuse, puis REPRENDRE."
+    )
+}
+
+/// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
+fn jog_line(a: &App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
+    let delta = match (travel(a), a.wpos) {
+        (Travel::Known(lo, hi), Some(w)) => actions::jog_deltas(dir, dist, w.map(f64::from), lo, hi)?,
+        _ => dir.map(|d| f64::from(d) * dist),
+    };
     let mut s = String::from("$J=G91 G21");
-    for (name, d) in [("X", dx), ("Y", dy), ("Z", dz)] {
-        if d != 0 {
-            s += &format!(" {name}{:.3}", d as f64 * dist);
+    for (name, d) in ["X", "Y", "Z"].iter().zip(delta) {
+        if d != 0.0 {
+            s += &format!(" {name}{d:.3}");
         }
     }
-    s + &format!(" F{feed:.0}")
+    Ok(s + &format!(" F{feed:.0}"))
 }
 
 /// Pas et vitesse de jog de l'écran pour XY ou Z ; un index de pas négatif désigne le pas saisi au pavé.
@@ -849,12 +839,17 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             let _ = tx.send(Cmd::Disconnect);
         }
         Action::Jog { dx, dy, dz, step, feed } => {
-            send(&jog_line(dx, dy, dz, step, capped_feed(dx, dy, dz, feed, a.rates)));
+            send(&jog_line(
+                a,
+                [dx, dy, dz],
+                step,
+                capped_feed(dx, dy, dz, feed, a.rates),
+            )?);
         }
         Action::JogStart { dx, dy, dz, feed } => {
             let feed = capped_feed(dx, dy, dz, feed, a.rates);
             let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
-            send(&jog_line(dx, dy, dz, dist, feed));
+            send(&jog_line(a, [dx, dy, dz], dist, feed)?);
             if origin == Origin::Web {
                 a.jog_guard.start(Instant::now());
             }
@@ -867,8 +862,11 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             a.jog_guard.stop();
             let _ = tx.send(Cmd::Realtime(rt::JOG_CANCEL));
         }
-        Action::Home => send("$H"),
-        Action::HomeZ => send("$HZ"),
+        // Sans attendre `Ev::Homing` : un jog demandé entre-temps passerait le garde-fou.
+        Action::Home | Action::HomeZ => {
+            a.homing = true;
+            send(if matches!(action, Action::Home) { "$H" } else { "$HZ" });
+        }
         Action::Unlock => send("$X"),
         Action::Zero { x, y, z } => {
             // Un zéro X/Y rend la carte inutilisable : la surface ne compte plus.
@@ -897,11 +895,18 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             };
             send(&format!("G10 L20 P0 {axis}{}", fmt_num(value + surface)));
         }
-        Action::Goto { to } => send(match to {
-            Goto::Xy0 => "G90 G0 X0 Y0",
-            Goto::Z0 => "G90 G0 Z0",
-            Goto::ZTop => "G53 G0 Z0",
-        }),
+        Action::Goto { to } => {
+            if let Travel::Known(lo, hi) = travel(a)
+                && let Some(e) = actions::goto_refusal(to, lo, hi)
+            {
+                return Err(e);
+            }
+            send(match to {
+                Goto::Xy0 => "G90 G0 X0 Y0",
+                Goto::Z0 => "G90 G0 Z0",
+                Goto::ZTop => "G53 G0 Z0",
+            })
+        }
         Action::Wcs { name } => {
             if !["G54", "G55", "G56", "G57", "G58", "G59"].contains(&name.as_str()) {
                 return Err(format!("Repère inconnu : {name}"));
@@ -972,8 +977,9 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             a.stop_requested = a.job_running;
             let _ = tx.send(Cmd::Stop);
         }
+        // Un 0x18 direct pendant le freinage d'une pause (Hold:1) lève l'alarme 3 : la liaison attend l'arrêt.
         Action::Reset => {
-            let _ = tx.send(Cmd::Realtime(rt::RESET));
+            let _ = tx.send(Cmd::Stop);
         }
         Action::CheckMode => send("$C"),
         Action::LoadFile { path } => load_file(ui, a, path)?,
@@ -1172,11 +1178,6 @@ fn show_macros(ui: &AppWindow, macros: &[(String, Vec<String>)]) {
 }
 
 /// `$110=3000.000` → (110, "3000.000").
-fn grbl_setting(text: &str) -> Option<(u32, String)> {
-    let (n, v) = text.strip_prefix('$')?.split_once('=')?;
-    Some((n.parse().ok()?, v.trim().to_string()))
-}
-
 /// Libellé des réglages GRBL courants (les autres restent affichés avec leur seul numéro).
 fn grbl_setting_label(n: u32) -> &'static str {
     match n {
@@ -1246,14 +1247,6 @@ fn power_off() -> Result<(), String> {
     }
 }
 
-/// Ligne `[PRB:x,y,z:ok]` de GRBL : `Some(Some(z machine))` au contact, `Some(None)` sans contact.
-fn probe_contact_z(text: &str) -> Option<Option<f64>> {
-    let body = text.strip_prefix("[PRB:")?.strip_suffix(']')?;
-    let (pos, ok) = body.rsplit_once(':')?;
-    let z = pos.split(',').nth(2)?.trim().parse::<f64>().ok()?;
-    Some((ok == "1").then_some(z))
-}
-
 /// Encadré « Dernier palpage » : texte, et 0 aucun, 1 réussi, 2 échec.
 fn probe_summary(probe: Option<&(Instant, Result<f64, String>)>) -> (String, i32) {
     match probe {
@@ -1305,6 +1298,11 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
                 grbl::LINE_MAX
             ));
         }
+        if let Some(n) = grbl::forbidden_char_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : caractère que GRBL prendrait pour une commande temps réel (accent, ! ~ ?) hors commentaire. Fichier abîmé ? Régénère-le en FAO."
+            ));
+        }
         if let Some(s) = shared.as_mut() {
             s.job_file = Some(path.clone());
         }
@@ -1322,8 +1320,9 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
     set_msg(ui, &format!("{name} chargé"), false);
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(a.rates, a.accel);
-    (a.job_summary, a.job_bounds) = analyze(&lines);
+    (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
     a.cut_zone = gcode::cut_bounds(&lines);
+    a.prog_wcs = gcode::wcs_used(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
     a.resume_hint = match &a.pending_resume {
@@ -1359,6 +1358,7 @@ fn publish(ui: &AppWindow, a: &App) {
         feed: ui.get_feed_text().parse().unwrap_or(0.0),
         spindle: ui.get_spindle_text().parse().unwrap_or(0.0),
         spindle_running: ui.get_spindle_running(),
+        spindle_relay: a.settings.spindle_relay,
         ov: [pct(ui.get_ov_feed()), pct(ui.get_ov_rapid()), pct(ui.get_ov_spindle())],
         probe_contact: ui.get_probe_contact(),
         check_mode: ui.get_check_mode(),
@@ -1433,7 +1433,13 @@ fn main() -> Result<(), slint::PlatformError> {
     // `cnc-ecran --bench fichier.nc` : mesure le temps de lecture et de rendu du parcours.
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 3 && args[1] == "--bench" {
-        let text = std::fs::read_to_string(&args[2]).expect("lecture");
+        let text = match std::fs::read_to_string(&args[2]) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("{} : {e}", args[2]);
+                return Ok(());
+            }
+        };
         let t0 = Instant::now();
         let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
         let tp = toolpath::parse_from(&lines, [0.0; 3]);
@@ -1473,7 +1479,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let ui = AppWindow::new()?;
-    let (tx, rx) = link::spawn();
+    let (tx, rx) = link::spawn().map_err(|e| slint::PlatformError::Other(format!("thread grbl : {e}")))?;
     let (web_tx, web_rx) = std::sync::mpsc::channel::<web::WebReq>();
 
     let console = Rc::new(VecModel::<ConsoleLine>::default());
@@ -1487,7 +1493,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let (weak, hide_ok) = (ui.as_weak(), hide_ok.clone());
         move || {
             hide_ok.set(!hide_ok.get());
-            weak.unwrap().set_hide_ok(hide_ok.get());
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hide_ok(hide_ok.get());
+            }
             shown.reset();
         }
     });
@@ -1534,6 +1542,8 @@ fn main() -> Result<(), slint::PlatformError> {
         probe_run: None,
         flat_text: String::new(),
         cut_zone: None,
+        prog_wcs: Vec::new(),
+        wcs: String::new(),
         resume_hint: None,
         pending_resume: load_resume(),
         last_resume_save: (Instant::now(), usize::MAX),
@@ -1558,6 +1568,8 @@ fn main() -> Result<(), slint::PlatformError> {
         probe: None,
         grbl_settings: std::collections::BTreeMap::new(),
         homed: [false; 3],
+        homing: false,
+        limit_alarm: false,
         after_boot: false,
     }));
     {
@@ -1587,7 +1599,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let refresh_ports = {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let mut ports = link::list_ports();
             ports.push(SIM_PORT.to_string());
             let model: Vec<SharedString> = ports.iter().map(|p| p.into()).collect();
@@ -1655,7 +1667,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_edit({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |target| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             let s = &a.settings;
             let current = match target {
@@ -1703,17 +1715,23 @@ fn main() -> Result<(), slint::PlatformError> {
                     }
                 }
             }
-            weak.unwrap().set_keypad_value(a.keypad_value.clone().into());
+            if let Some(ui) = weak.upgrade() {
+                ui.set_keypad_value(a.keypad_value.clone().into());
+            }
         }
     });
     ui.on_keypad_cancel({
         let weak = ui.as_weak();
-        move || weak.unwrap().set_keypad_open(false)
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_keypad_open(false);
+            }
+        }
     });
     ui.on_keypad_ok({
         let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let (target, text, load) = {
                 let a = app.borrow();
                 (a.keypad_target, a.keypad_value.trim().to_string(), a.keypad_load)
@@ -1783,7 +1801,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_stop({
         let (weak, act) = (ui.as_weak(), act.clone());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             // Écran verrouillé pendant l'usinage : STOP devient PAUSE (le web n'est pas concerné).
             if ui.get_locked() {
                 if act(Action::Pause) {
@@ -1797,8 +1815,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_locked_touch({
         let weak = ui.as_weak();
         move || {
+            let Some(ui) = weak.upgrade() else { return };
             set_msg(
-                &weak.unwrap(),
+                &ui,
                 "Écran verrouillé : maintiens DÉVERROUILLER (en haut). PAUSE et STOP restent actifs.",
                 false,
             )
@@ -1813,7 +1832,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_jog({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (step, feed) = jog_params(&weak.unwrap(), dz != 0);
+            let Some(ui) = weak.upgrade() else { return };
+            let (step, feed) = jog_params(&ui, dz != 0);
             act(Action::Jog {
                 dx: dx as i8,
                 dy: dy as i8,
@@ -1826,7 +1846,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_jog_start({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dx, dy, dz| {
-            let (_, feed) = jog_params(&weak.unwrap(), dz != 0);
+            let Some(ui) = weak.upgrade() else { return };
+            let (_, feed) = jog_params(&ui, dz != 0);
             act(Action::JogStart {
                 dx: dx as i8,
                 dy: dy as i8,
@@ -1838,7 +1859,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_jog_z({
         let (weak, act) = (ui.as_weak(), act.clone());
         move |dz, step| {
-            let (_, feed) = jog_params(&weak.unwrap(), true);
+            let Some(ui) = weak.upgrade() else { return };
+            let (_, feed) = jog_params(&ui, true);
             act(Action::Jog {
                 dx: 0,
                 dy: 0,
@@ -1898,13 +1920,17 @@ fn main() -> Result<(), slint::PlatformError> {
     refresh_files(&ui, &mut app.borrow_mut());
     ui.on_refresh_files({
         let (app, weak) = (app.clone(), ui.as_weak());
-        move || refresh_files(&weak.unwrap(), &mut app.borrow_mut())
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_files(&ui, &mut app.borrow_mut());
+            }
+        }
     });
 
     ui.on_load_file({
         let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move |i| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             if ui.get_files_root() != 2 {
                 let path = app.borrow().files.get(i as usize).cloned();
                 if let Some(path) = path {
@@ -1928,7 +1954,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_select_file({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |i| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let a = app.borrow();
             let detail = match (ui.get_files_root(), a.files.get(i as usize), a.history.get(i as usize)) {
                 (2, _, Some(r)) => {
@@ -1954,7 +1980,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_power_off({
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             if app.borrow().job_running {
                 set_msg(&ui, "Impossible pendant un usinage", true);
                 return;
@@ -1968,7 +1994,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_delete_file({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |i| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
             let Some(path) = a.files.get(i as usize).cloned().filter(|_| ui.get_files_root() == 0) else {
                 return;
@@ -1994,12 +2020,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
             let a = app.borrow();
-            if !a.job_bounds.is_empty() {
-                set_msg(
-                    &weak.unwrap(),
-                    &format!("Bornes du programme : {}", a.job_bounds),
-                    false,
-                );
+            if !a.job_bounds.is_empty()
+                && let Some(ui) = weak.upgrade()
+            {
+                set_msg(&ui, &format!("Bornes du programme : {}", a.job_bounds), false);
             }
         }
     });
@@ -2008,7 +2032,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
             if app.borrow().job_running {
-                set_msg(&weak.unwrap(), "Impossible pendant un usinage", true);
+                if let Some(ui) = weak.upgrade() {
+                    set_msg(&ui, "Impossible pendant un usinage", true);
+                }
                 return;
             }
             std::process::exit(0);
@@ -2026,7 +2052,8 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_path_size({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |w, h| {
-            let sf = weak.unwrap().window().scale_factor();
+            let Some(ui) = weak.upgrade() else { return };
+            let sf = ui.window().scale_factor();
             let px = ((w * sf).round().max(1.0) as u32, (h * sf).round().max(1.0) as u32);
             let mut a = app.borrow_mut();
             if a.path_px != px {
@@ -2045,7 +2072,9 @@ fn main() -> Result<(), slint::PlatformError> {
             a.view.pitch = pitch;
             a.path_fit = true;
             a.path_dirty = true;
-            weak.unwrap().set_path_view(i);
+            if let Some(ui) = weak.upgrade() {
+                ui.set_path_view(i);
+            }
         }
     });
     ui.on_path_zoom({
@@ -2060,7 +2089,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_path_drag({
         let (app, weak) = (app.clone(), ui.as_weak());
         move |dx, dy| {
-            let ui = weak.unwrap();
+            let Some(ui) = weak.upgrade() else { return };
             let sf = ui.window().scale_factor();
             let mut a = app.borrow_mut();
             if ui.get_path_pan_mode() == 1 {
@@ -2083,7 +2112,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
 
-            let files_dirty = a.shared.lock().map(|mut s| std::mem::take(&mut s.files_dirty)).unwrap_or(false);
+            let files_dirty = a
+                .shared
+                .lock()
+                .map(|mut s| std::mem::take(&mut s.files_dirty))
+                .unwrap_or(false);
             if files_dirty {
                 refresh_files(&ui, &mut a);
             }
@@ -2108,9 +2141,13 @@ fn main() -> Result<(), slint::PlatformError> {
                             connected_msg(a.pending_resume.as_ref(), a.job.is_some(), a.web_error.as_deref(), &p);
                         set_msg(&ui, &text, error);
                     }
+                    Ev::Homing(h) => a.homing = h,
                     Ev::Disconnected(why) => {
                         a.connected = false;
                         a.homed = [false; 3];
+                        a.homing = false;
+                        a.limit_alarm = false;
+                        a.wcs.clear();
                         a.job_starting = false;
                         a.jog_guard.stop();
                         a.wpos = None;
@@ -2167,62 +2204,87 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         a.state = st.state;
                     }
-                    Ev::Console { text, out } => {
-                        if !out && text.starts_with("Grbl ") {
-                            a.after_boot = true;
+                    Ev::Welcome => {
+                        a.after_boot = true;
+                        a.limit_alarm = false;
+                    }
+                    Ev::Modal(words) => {
+                        if let Some(w) = words
+                            .iter()
+                            .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(&w.as_str()))
+                        {
+                            ui.set_wcs(w.as_str().into());
+                            a.wcs = w.clone();
                         }
-                        if let Some(gc) = text.strip_prefix("[GC:") {
-                            let words: Vec<&str> = gc.trim_end_matches(']').split_whitespace().collect();
-                            if let Some(w) = words.iter().find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(w)) {
-                                ui.set_wcs((*w).into());
+                        ui.set_spindle_running(words.iter().any(|w| w == "M3" || w == "M4"));
+                    }
+                    Ev::Setting(n, v) => {
+                        let num = v.trim().parse::<f32>().ok();
+                        match (n, num) {
+                            (23, Some(d)) => {
+                                a.homing_dir = d as u32;
+                                a.path_dirty = true;
                             }
-                            ui.set_spindle_running(words.iter().any(|w| *w == "M3" || *w == "M4"));
-                        }
-                        if let Some(v) = text.strip_prefix("$23=").and_then(|v| v.trim().parse::<u32>().ok()) {
-                            a.homing_dir = v;
-                            a.path_dirty = true;
-                        }
-                        for (k, key) in ["$110=", "$111=", "$112=", "$120=", "$121=", "$122="].iter().enumerate() {
-                            if let Some(v) = text.strip_prefix(key).and_then(|v| v.trim().parse::<f32>().ok()) {
-                                if k < 3 { a.rates[k] = v } else { a.accel[k - 3] = v }
+                            (110..=112 | 120..=122, Some(r)) => {
+                                if n < 120 {
+                                    a.rates[(n - 110) as usize] = r;
+                                } else {
+                                    a.accel[(n - 120) as usize] = r;
+                                }
                                 if !a.tp.is_empty() {
                                     a.est = a.tp.remaining_times(a.rates, a.accel);
                                     ui.set_loaded_info(job_info(&a).into());
                                 }
                             }
-                        }
-                        if let Some((n, v)) = grbl_setting(&text) {
-                            a.grbl_settings.insert(n, v);
-                            ui.set_grbl_settings(settings_rows(&a.grbl_settings));
-                        }
-                        for (k, key) in ["$130=", "$131=", "$132="].iter().enumerate() {
-                            if let Some(v) = text.strip_prefix(key).and_then(|v| v.parse::<f32>().ok()) {
-                                a.travel[k] = Some(v);
+                            (130..=132, Some(t)) => {
+                                a.travel[(n - 130) as usize] = Some(t);
                                 a.renderer.invalidate();
                                 a.path_dirty = true;
                             }
+                            _ => {}
                         }
-                        if autolevel::on_console(&mut a, &text) {
-                            // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
-                        } else if let Some(z) = probe_contact_z(&text) {
-                            let ok = z.is_some();
-                            a.probe = Some((Instant::now(), z.ok_or_else(|| "aucun contact".to_string())));
-                            if ok {
+                        a.grbl_settings.insert(n, v);
+                        ui.set_grbl_settings(settings_rows(&a.grbl_settings));
+                    }
+                    Ev::Probe(p, touched) => {
+                        // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
+                        if !autolevel::on_probe(&mut a, p, touched) {
+                            a.probe = Some((
+                                Instant::now(),
+                                if touched { Ok(p[2]) } else { Err("aucun contact".into()) },
+                            ));
+                            if touched {
                                 set_msg(&ui, "Palpage réussi : zéro Z réglé sur le dessus de la plaque", false);
                             } else {
                                 set_msg(&ui, "Palpage : aucun contact", true);
                             }
                         }
-                        let kind = if out { 1 } else if text.starts_with("Erreur") || text.starts_with("Alarme") { 2 } else { 0 };
+                    }
+                    Ev::Console { text, out } => {
+                        let kind = if out {
+                            1
+                        } else if text.starts_with("Erreur") || text.starts_with("Alarme") {
+                            2
+                        } else {
+                            0
+                        };
                         if let Ok(mut s) = a.shared.lock() {
                             s.push_console(text.clone(), kind as u8);
                         }
-                        a.console.push(ConsoleLine { text: text.into(), kind });
+                        a.console.push(ConsoleLine {
+                            text: text.into(),
+                            kind,
+                        });
                         if a.console.row_count() > CONSOLE_MAX {
                             a.console.remove(0);
                         }
                     }
                     Ev::Alarm(n) => {
+                        if matches!(n, 1 | 2) {
+                            a.limit_alarm = true;
+                            // Le reset de l'alarme coupe la broche, et `$G` reste sans réponse jusqu'au RESET.
+                            ui.set_spindle_running(false);
+                        }
                         // Sauf échec de palpage, une alarme fait perdre la position.
                         if !matches!(n, 4 | 5) {
                             a.homed = [false; 3];
@@ -2288,9 +2350,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ev::ToolChange { tool, line } => {
                         let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
                         ui.set_job_suspended(true);
-                        ui.set_tool_change_text(
-                            format!("Changement d'outil ({t}) à la ligne {line}. Broche arrêtée. Remontez Z, changez la fraise, refaites le palpage Z (onglet Palpage), puis reprenez.").into(),
-                        );
+                        ui.set_tool_change_text(tool_change_text(tool, line).into());
                         ui.set_page(2);
                         set_msg(&ui, &format!("Changement d'outil : installez l'outil {t}"), false);
                     }
@@ -2325,7 +2385,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ev::JobAborted(why) => {
                         a.job_running = false;
                         ui.set_locked(false);
-                        let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(a.job_first);
+                        let line =
+                            a.tp.segs
+                                .get(a.exec_seg)
+                                .map(|s| s.line as usize)
+                                .unwrap_or(a.job_first);
                         a.resume_hint = Some(line);
                         if let Some(p) = a.job_path.clone() {
                             save_resume(&p, line);
@@ -2334,7 +2398,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_job_suspended(false);
                         a.job_end = Some(Instant::now());
                         ui.set_job_running(false);
-                        set_msg(&ui, &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1), true);
+                        set_msg(
+                            &ui,
+                            &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1),
+                            true,
+                        );
                         let result = if a.stop_requested { "arrêté" } else { "interrompu" };
                         record_history(&mut a, result, &why, Some(line + 1));
                     }
@@ -2382,10 +2450,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     "terminé".to_string()
                 } else if a.job_running && !a.est.is_empty() {
                     // Estimation corrigée par la vitesse réellement observée depuis le début.
-                    let start_seg = a.tp.segs.iter().position(|s| s.line as usize >= a.job_first).unwrap_or(0);
+                    let start_seg =
+                        a.tp.segs
+                            .iter()
+                            .position(|s| s.line as usize >= a.job_first)
+                            .unwrap_or(0);
                     let left = a.est[a.exec_seg.min(a.est.len() - 1)];
                     let done_est = a.est[start_seg] - left;
-                    let ratio = if done_est > 5.0 { (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0) } else { 1.0 };
+                    let ratio = if done_est > 5.0 {
+                        (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0)
+                    } else {
+                        1.0
+                    };
                     format!("≈ {}", fmt_duration(Duration::from_secs_f32(left * ratio)))
                 } else {
                     "-".to_string()
@@ -2393,7 +2469,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_progress_left(left.into());
             }
 
-            let warn = if a.job_running { String::new() } else { limits_problem(&a) };
+            let warn = if a.job_running {
+                String::new()
+            } else {
+                limits_problem(&a)
+            };
             if warn != a.job_warning {
                 ui.set_job_warning(warn.clone().into());
                 a.job_warning = warn;
@@ -2450,6 +2530,46 @@ fn main() -> Result<(), slint::PlatformError> {
 mod tests {
     use super::*;
 
+    /// A program in inches (G20): the dimensions shown are in mm, like the toolpath.
+    #[test]
+    fn job_summary_follows_program_units() {
+        let lines: Vec<String> = ["G20 G90", "G0 X0 Y0 Z0.2", "G1 Z-0.1 F10", "X2 Y1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (short, bounds) = job_summary(&toolpath::parse_from(&lines, [0.0; 3]), lines.len());
+        assert!(
+            short.starts_with("51 × 25 × 8 mm") && short.contains("Z mini -2.5"),
+            "{short}"
+        );
+        assert!(bounds.contains("X 0.0 → 50.8"), "{bounds}");
+        let (short, _) = job_summary(&toolpath::parse_from(&[], [0.0; 3]), 0);
+        assert_eq!(short, "0 lignes");
+    }
+
+    /// The limits check uses the active work offset: a program that switches to another one would be checked
+    /// against the wrong origin.
+    #[test]
+    fn program_in_another_work_system_is_flagged() {
+        let used = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let t = wcs_text(&used(&["G54"]), "G55");
+        assert!(t.contains("G54") && t.contains("G55"), "{t}");
+        assert!(wcs_text(&used(&["G55"]), "G55").is_empty());
+        assert!(wcs_text(&[], "G55").is_empty());
+        assert!(!wcs_text(&used(&["G55", "G56"]), "G55").is_empty());
+        // Active system not read yet ($G): nothing to compare.
+        assert!(wcs_text(&used(&["G54"]), "").is_empty());
+    }
+
+    /// The 4040-PRO MAX router has its own power switch: M5 does not stop it, so the banner must not say it stopped.
+    #[test]
+    fn tool_change_banner_asks_to_switch_the_router_off() {
+        let t = tool_change_text(Some(2), 120);
+        assert!(t.contains("T2") && t.contains("ligne 120"), "{t}");
+        assert!(t.contains("interrupteur"), "{t}");
+        assert!(!t.contains("Broche arrêtée"), "{t}");
+    }
+
     #[test]
     fn jog_feed_is_capped_by_the_slowest_moving_axis() {
         let rates = [3000.0, 2500.0, 1000.0];
@@ -2465,11 +2585,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_report_gives_the_contact_z() {
-        assert_eq!(probe_contact_z("[PRB:-12.000,-3.500,-42.135:1]"), Some(Some(-42.135)));
-        assert_eq!(probe_contact_z("[PRB:0.000,0.000,-10.000:0]"), Some(None));
-        assert_eq!(probe_contact_z("[GC:G0 G54]"), None);
-        assert_eq!(probe_contact_z("[PRB:abc:1]"), None);
+    fn probe_summary_tells_contact_from_miss() {
         let at = Instant::now();
         assert_eq!(probe_summary(None).1, 0);
         assert_eq!(probe_summary(Some(&(at, Ok(-42.135)))).1, 1);

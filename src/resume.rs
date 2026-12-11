@@ -14,8 +14,7 @@ pub struct Resume {
 }
 
 fn fmt(v: f32) -> String {
-    let s = format!("{v:.3}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
+    crate::settings::fmt_num(f64::from(v))
 }
 
 /// `n` : index (à partir de 0) de la première ligne à exécuter. `raise` : hauteur de remontée en Z pièce ; `None`

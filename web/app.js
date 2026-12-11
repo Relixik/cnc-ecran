@@ -85,6 +85,8 @@ function button(label, action, rule, cls = "", iconName = "") {
   return rule ? guard(b, rule) : b;
 }
 const confirmed = (question, action) => () => (confirm(question) ? action : null);
+// The 4040-PRO MAX router has its own power switch: the screen cannot turn it back on after a tool change.
+const ROUTER_ON = "La défonceuse tourne ?\nElle a son propre interrupteur : rallume-la avant de reprendre l'usinage.";
 
 // --- Pop-up menus ---
 let openMenu = null;
@@ -149,6 +151,8 @@ function render(s) {
   });
   $("feed").textContent = s.feed.toFixed(0);
   $("spindle").textContent = s.spindle.toFixed(0);
+  // Without a relay GRBL's spindle output drives nothing: the router has only its own switch.
+  $("spindle").parentElement.hidden = !s.spindle_relay;
 
   $("job-name").textContent = s.job_name || "aucun programme";
   $("job-info").textContent = s.job_info;
@@ -990,13 +994,13 @@ function setupControls() {
 
   c.appendChild(levelPanel());
   c.appendChild(surfacingPanel());
-  c.appendChild(
-    foldPanel(
-      "Broche",
-      rowOf(button("Marche", { action: "spindle_on", cw: true }, can.cmd, "ok", "play"), button("Arrêt", { action: "spindle_off" }, can.manual, "", "cancel")),
-      textOf("hint", "Vitesse réglée par la molette du moteur."),
-    ),
+  const spindle = foldPanel(
+    "Broche",
+    rowOf(button("Marche", { action: "spindle_on", cw: true }, can.cmd, "ok", "play"), button("Arrêt", { action: "spindle_off" }, can.manual, "", "cancel")),
+    textOf("hint", "Vitesse réglée par la molette du moteur."),
   );
+  renderHooks.push((s) => (spindle.hidden = !s.spindle_relay));
+  c.appendChild(spindle);
   c.appendChild(foldPanel("Macros", macrosPanel()));
   const check = button("Mode test ($C)", { action: "check_mode" }, (s) => s.connected && !s.job_running && (can.idle(s) || s.check_mode), "", "test");
   renderHooks.push((s) => {
@@ -1019,7 +1023,7 @@ function setupControls() {
           if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
         },
       },
-      { label: "Après changement d'outil", disabled: !can.toolChange(snap), run: () => act({ action: "resume_tool_change" }) },
+      { label: "Après changement d'outil", disabled: !can.toolChange(snap), run: () => confirm(ROUTER_ON) && act({ action: "resume_tool_change" }) },
     ]);
   $("exec").append(
     button("Lancer", () => ({ action: "start_job", load: snap.load_id }), can.start, "ok big", "play"),
@@ -1028,7 +1032,9 @@ function setupControls() {
     button("STOP", { action: "stop" }, (s) => s.connected, "stop", "stop"),
     resumeMenu,
   );
-  $("tool-change").appendChild(button("Reprendre", { action: "resume_tool_change" }, can.toolChange, "primary", "play"));
+  $("tool-change").appendChild(
+    button("Reprendre", confirmed(ROUTER_ON, { action: "resume_tool_change" }), can.toolChange, "primary", "play"),
+  );
 
   // Overrides: feed around its current value (click = back to 100 %), rapids 25/50/100. No spindle override: the
   // spindle speed is set by the motor's dial.

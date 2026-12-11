@@ -77,9 +77,15 @@ Si le voyant ne s'allume pas : ne lance **pas** de palpage, la fraise descendrai
 
 ### 2.4 La broche (molette)
 
-Sur la 4040-PRO MAX, la vitesse se règle à la **molette du moteur**.
-Si les boutons MARCHE / ARRÊT de l'écran n'agissent pas sur ta broche, allume-la et
-éteins-la à la main : **toujours avant de lancer l'usinage et après la fin**.
+Sur la 4040-PRO MAX, la défonceuse a **son propre interrupteur** et la vitesse se règle à
+sa **molette**. L'écran ne l'allume ni ne l'éteint : fais-le à la main, **toujours avant de
+lancer l'usinage, après la fin, et avant de toucher la fraise**. STOP arrête les
+déplacements, pas la fraise.
+
+Sans relais, le panneau **Défonceuse** n'affiche que l'avance, et le web ne montre pas de
+panneau Broche. Si un jour un relais branché sur la sortie broche de la carte commande la
+défonceuse, mets `broche_relais = 1` dans `~/.config/cnc-ecran/reglages.txt` sur le CB1,
+puis redémarre le logiciel : les boutons MARCHE / ARRÊT et l'état de la broche apparaissent.
 
 ---
 
@@ -139,6 +145,9 @@ Page **Tableau** :
    - **Pas à pas** : chaque appui avance du pas choisi.
    - **Continu (maintenir)** : la machine bouge tant que tu gardes le doigt appuyé.
    - Utilise **Z+ / Z−** pour descendre près de la pièce et bien viser, puis remonte.
+   - Une fois l'origine machine faite, la machine s'arrête au **bout de sa course** au lieu
+     d'aller taper la butée : un pas trop grand est raccourci, et un appui vers une butée déjà
+     atteinte est refusé. **ALLER À X0 Y0 / Z0** est refusé si le zéro est hors course.
 3. Appuie sur **ZÉRO XY**. Les positions X et Y affichent 0.000.
 
 > Le petit bouton **0** à droite de chaque axe fait le zéro d'un seul axe.
@@ -189,7 +198,7 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 ### Étape 6 — Lancer
 
 1. Lunettes, aspiration, mains hors de la zone.
-2. Allume la **broche** (molette ou bouton MARCHE) et règle sa vitesse.
+2. Allume la **défonceuse** à son interrupteur et règle sa vitesse à la molette.
 3. **Usinage** → **DÉMARRER**.
 4. Suis la progression : la partie **rouge** est usinée, le point blanc et rouge est la fraise,
    avec le temps écoulé et le temps restant estimé.
@@ -208,14 +217,16 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 
 ### Étape 7 — Changement d'outil (si le programme en contient, M6)
 
-1. L'usinage se met en attente, la broche est coupée, un bandeau orange s'affiche.
+1. L'usinage se met en attente et un bandeau orange s'affiche. **La défonceuse tourne
+   toujours** : coupe-la à son interrupteur avant de toucher la fraise.
 2. **Tableau** → **Z EN HAUT**, change la fraise.
 3. **Palpage** → refais le **zéro Z** avec la plaque (la nouvelle fraise n'a pas la même longueur).
    **Ne refais pas le zéro X/Y.** Avec l'autonivelage actif, pose la plaque n'importe où
    sur le PCB : l'écran tient compte de la carte (voir section 9).
-4. Retire la plaque, puis **Usinage** → **REPRENDRE** (la broche est relancée si
-   l'écran la commande ; sinon, rallume-la à la main avant). L'écran remet d'abord l'état
-   du programme (G0/G1, avance, G90…) que le palpage a modifié.
+4. Retire la plaque, **rallume la défonceuse**, puis **Usinage** → **REPRENDRE** →
+   **CONFIRMER** (second appui : il confirme que la fraise tourne ; sur le PC, une question
+   le demande). L'écran remet d'abord l'état du programme (G0/G1, avance, G90…) que le
+   palpage a modifié.
 
 > Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y et les
 > commandes `$` : ils décaleraient la suite de l'usinage.
@@ -238,7 +249,7 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
 | Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine (après la prise d'origine seulement) |
 | PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
-| MARCHE / ARRÊT | `M3` / `M5` | Broche (si la carte la commande) |
+| MARCHE / ARRÊT | `M3` / `M5` | Broche, avec un relais seulement (`broche_relais = 1`, voir 2.4) |
 
 ---
 
@@ -246,9 +257,10 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 
 | Message / situation | Que faire |
 |---|---|
-| Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. **DÉBLOQUER**, puis **PRISE D'ORIGINE**. |
+| Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. Après un fin de course (alarme 1 ou 2), GRBL ne répond plus : **Machine → RESET DU CONTRÔLEUR** d'abord. Puis **DÉBLOQUER** et **PRISE D'ORIGINE**. |
 | **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
 | Avertissement orange « Prise d'origine pas faite » | **PRISE D'ORIGINE** (barre du haut). Tes zéros pièce sont conservés. |
+| Avertissement orange « Repère : le programme passe en G54… » | Le fichier choisit un autre repère que celui de l'écran. Choisis ce repère (titre « repère G5x › ») et fais-y tes zéros, ou retire la ligne G54…G59 du fichier en FAO. |
 | Avertissement orange « Course machine pas encore lue » | Attends quelques secondes après la connexion ; si ça reste : **Machine → ACTUALISER → CONNECTER**. |
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |

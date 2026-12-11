@@ -13,6 +13,12 @@ si aucune machine n'est branchée. Les G-code sont lus dans `gcodes/`.
 
     cargo test
 
+Une fois par clone, activer le hook de messages de commit :
+
+    git config core.hooksPath .githooks
+
+Manuel utilisateur : `manuel/MANUEL.md`.
+
 ## Installer sur le CB1
 
     powershell -File deploy\deployer.ps1
