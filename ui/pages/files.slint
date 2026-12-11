@@ -1,0 +1,166 @@
+// Fichiers : dossier gcodes, clé USB, historique.
+
+import { ListView } from "std-widgets.slint";
+import { Icons } from "../icons.slint";
+import { Pal } from "../theme.slint";
+import { Icon, Btn, Panel, Segmented, Caption } from "../widgets.slint";
+import { FileEntry } from "../types.slint";
+
+export component FilesPage inherits VerticalLayout {
+    in property <bool> usb-available;
+    in-out property <int> files-root;
+    in property <string> files-dir;
+    in-out property <int> files-sort;
+    in property <[FileEntry]> files;
+    in-out property <int> selected-file;
+    in-out property <bool> delete-armed;
+    in property <image> preview-image;
+    in property <string> selected-detail;
+    in property <bool> job-running;
+    in-out property <int> page;
+    callback refresh-files();
+    callback select-file(int);
+    callback load-file(int);
+    callback delete-file(int);
+
+    padding: 8px;
+    Panel {
+        title: "Fichiers G-code";
+        icon: Icons.files;
+        VerticalLayout {
+            padding: 8px;
+            spacing: 8px;
+            HorizontalLayout {
+                height: 40px;
+                spacing: 8px;
+                if root.usb-available: Segmented {
+                    width: 360px;
+                    values: ["Dossier gcodes", "Clé USB", "Historique"];
+                    current: root.files-root;
+                    changed current => { root.files-root = self.current; root.refresh-files(); }
+                }
+                if !root.usb-available: Segmented {
+                    width: 260px;
+                    values: ["Dossier gcodes", "Historique"];
+                    current: root.files-root == 2 ? 1 : 0;
+                    changed current => { root.files-root = self.current == 1 ? 2 : 0; root.refresh-files(); }
+                }
+                Caption { text: root.files-dir; overflow: elide; }
+                if root.files-root != 2: Segmented {
+                    width: 150px;
+                    values: ["Date", "Nom"];
+                    current: root.files-sort;
+                    changed current => { root.files-sort = self.current; root.refresh-files(); }
+                }
+                Btn { width: 140px; text: "ACTUALISER"; icon: Icons.refresh; clicked => { root.refresh-files(); } }
+            }
+            HorizontalLayout {
+              spacing: 8px;
+              ListView {
+                for f[i] in root.files: Rectangle {
+                    height: 60px;
+                    background: i == root.selected-file ? #d4121633 : (fta.pressed ? #2a2a2a : transparent);
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Pal.line;
+                    }
+                    Rectangle {
+                        x: 0px;
+                        width: 5px;
+                        background: i == root.selected-file ? Pal.primary : transparent;
+                    }
+                    HorizontalLayout {
+                        padding-left: 14px;
+                        padding-right: 16px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            Icon { commands: Icons.file; s: 22px; fill: i == root.selected-file ? Pal.primary : Pal.dim; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            Text { text: f.name; color: Pal.text; font-size: 17px; font-weight: i == root.selected-file ? 500 : 400; overflow: elide; }
+                            Text { text: f.info; color: Pal.dim; font-size: 13px; overflow: elide; }
+                        }
+                        if f.badge != "": VerticalLayout {
+                            alignment: center;
+                            Rectangle {
+                                height: 24px;
+                                width: bt.preferred-width + 16px;
+                                border-radius: 12px;
+                                property <bool> loaded: f.badge == "chargé";
+                                background: self.loaded ? Pal.info.with-alpha(0.3) : Pal.warning.with-alpha(0.3);
+                                border-width: 1px;
+                                border-color: self.loaded ? Pal.info : Pal.warning;
+                                bt := Text { text: f.badge; color: Pal.text; font-size: 12px; font-weight: 500; }
+                            }
+                        }
+                    }
+                    fta := TouchArea {
+                        clicked => {
+                            root.selected-file = i;
+                            root.delete-armed = false;
+                            root.select-file(i);
+                        }
+                    }
+                }
+              }
+              // Aperçu du fichier choisi, dans la place libre à droite
+              if root.selected-file >= 0: VerticalLayout {
+                width: 300px;
+                spacing: 6px;
+                Rectangle {
+                    height: 220px;
+                    border-radius: 4px;
+                    background: #161616;
+                    clip: true;
+                    Image { width: parent.width; height: parent.height; source: root.preview-image; image-fit: contain; }
+                }
+                Caption { text: root.selected-detail; color: Pal.text; wrap: word-wrap; }
+                Rectangle { }
+              }
+            }
+            if root.files.length == 0: Caption {
+                text: root.files-root == 2 ? "Aucun usinage enregistré." : "Aucun fichier G-code (.nc, .gcode, .ngc, .tap) dans ce dossier.";
+                horizontal-alignment: center;
+            }
+            HorizontalLayout {
+              height: 54px;
+              spacing: 8px;
+              Btn {
+                text: root.selected-file < 0 ? (root.files-root == 2 ? "CHOISISSEZ UN USINAGE DANS LA LISTE" : "CHOISISSEZ UN FICHIER DANS LA LISTE")
+                    : (root.files-root == 2 ? "RECHARGER " : "CHARGER ") + root.files[root.selected-file].name;
+                icon: Icons.job;
+                size: 15px;
+                bg: Pal.primary;
+                enabled: root.selected-file >= 0 && !root.job-running;
+                clicked => {
+                    root.load-file(root.selected-file);
+                    root.page = 2;
+                }
+              }
+              // Destructif : contour rouge, second appui dans les 4 s (la clé USB est en lecture seule)
+              if root.files-root == 0 && root.selected-file >= 0: Btn {
+                width: 200px;
+                text: root.delete-armed ? "CONFIRMER LA SUPPRESSION" : "SUPPRIMER";
+                icon: Icons.close;
+                size: 13px;
+                bg: root.delete-armed ? Pal.error : Pal.surface;
+                fg: root.delete-armed ? white : Pal.error;
+                border-width: 1px;
+                border-color: Pal.error;
+                clicked => {
+                    if (root.delete-armed) {
+                        root.delete-armed = false;
+                        root.delete-file(root.selected-file);
+                    } else {
+                        root.delete-armed = true;
+                    }
+                }
+              }
+            }
+        }
+    }
+}

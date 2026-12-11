@@ -78,7 +78,11 @@ série). Une fois la page web validée, le supprimer à la main sur le CB1 :
 - `src/actions/` : actions et garde-fous communs à l'écran et au web
 - `src/shared.rs` : état publié pour le web ; `src/settings.rs` : réglages ; `src/surfacing.rs` : surfaçage
 - `src/testutil/` : données communes aux tests
-- `ui/main.slint` : interface
+- `ui/` : interface Slint
+  - `main.slint` : fenêtre, barres de navigation et du haut, fenêtres superposées (pavé, macros, repère…)
+  - `pages/` : une page par fichier ; chaque page déclare les propriétés et rappels qu'elle utilise, liés à
+    la fenêtre dans `main.slint`
+  - `widgets.slint`, `theme.slint`, `types.slint`, `icons.slint` : composants, palette, structures, icônes
 
 ## Sécurité
 

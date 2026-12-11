@@ -1,7 +1,7 @@
 //! Machine actions shared by the touchscreen and the web UI, and the guard rules that decide
 //! whether an action is allowed in the current machine state.
 //!
-//! The rules mirror the `enabled:` conditions of the screen buttons (`ui/main.slint`), so both
+//! The rules mirror the `enabled:` conditions of the screen buttons (`ui/`), so both
 //! interfaces obey the same guards. User-facing messages are French.
 
 use std::path::PathBuf;

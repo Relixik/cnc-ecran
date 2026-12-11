@@ -115,34 +115,50 @@ fn connection_keeps_the_web_server_error_visible() {
     );
 }
 
-/// Chaque bouton de l'écran doit tomber sur l'action qui porte son garde-fou : un texte de `main.slint`
-/// non reconnu deviendrait `Mdi`, permis pendant un déplacement.
+/// Chaque bouton de l'écran doit tomber sur l'action qui porte son garde-fou : un texte de `ui/` non reconnu
+/// deviendrait `Mdi`, permis pendant un déplacement.
 #[test]
 fn screen_buttons_map_to_guarded_actions() {
-    let slint = include_str!("../../ui/main.slint");
+    let sources = [
+        include_str!("../../ui/main.slint"),
+        include_str!("../../ui/pages/console.slint"),
+        include_str!("../../ui/pages/dashboard.slint"),
+        include_str!("../../ui/pages/files.slint"),
+        include_str!("../../ui/pages/job.slint"),
+        include_str!("../../ui/pages/leveling.slint"),
+        include_str!("../../ui/pages/machine.slint"),
+        include_str!("../../ui/pages/probe.slint"),
+        include_str!("../../ui/pages/surfacing.slint"),
+    ];
     let quoted = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
     let mut commands = Vec::new();
-    for (i, l) in slint.lines().enumerate() {
-        let Some(arg) = l
-            .split("root.command(")
-            .nth(1)
-            .and_then(|r| r.rsplit_once(')'))
-            .map(|(a, _)| a)
-        else {
-            continue;
-        };
-        if arg.contains("a.name") {
-            commands.extend(["X", "Y", "Z"].map(|a| arg.replace("\" + a.name + \"", a).replace('"', "")));
-        } else if arg.contains('"') {
-            commands.extend(quoted(arg));
-        } else {
-            // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus.
-            let list = slint
-                .lines()
-                .take(i)
-                .filter(|f| f.contains(&format!("for {arg} in [")))
-                .last();
-            commands.extend(quoted(list.expect("valeurs de la boucle")));
+    for slint in sources {
+        for (i, l) in slint.lines().enumerate() {
+            // `main.slint` relaie le rappel d'une page vers la fenêtre : ce n'est pas un bouton.
+            if l.trim_start().starts_with("command(") {
+                continue;
+            }
+            let Some(arg) = l
+                .split("root.command(")
+                .nth(1)
+                .and_then(|r| r.rsplit_once(')'))
+                .map(|(a, _)| a)
+            else {
+                continue;
+            };
+            if arg.contains("a.name") {
+                commands.extend(["X", "Y", "Z"].map(|a| arg.replace("\" + a.name + \"", a).replace('"', "")));
+            } else if arg.contains('"') {
+                commands.extend(quoted(arg));
+            } else {
+                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus.
+                let list = slint
+                    .lines()
+                    .take(i)
+                    .filter(|f| f.contains(&format!("for {arg} in [")))
+                    .last();
+                commands.extend(quoted(list.expect("valeurs de la boucle")));
+            }
         }
     }
     assert!(commands.len() > 15, "{commands:?}");
