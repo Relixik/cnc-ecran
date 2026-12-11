@@ -254,6 +254,7 @@ fn apply_settings(ui: &AppWindow, s: &Settings) {
         surf_values(s).map(|v| SharedString::from(fmt_num(v))).to_vec(),
     )));
     ui.set_surf_summary(s.surfacing().summary().into());
+    ui.set_spindle_relay(s.spindle_relay);
 }
 
 /// Surfacing fields in screen order (keypad targets 50 to 56).
@@ -1357,6 +1358,7 @@ fn publish(ui: &AppWindow, a: &App) {
         feed: ui.get_feed_text().parse().unwrap_or(0.0),
         spindle: ui.get_spindle_text().parse().unwrap_or(0.0),
         spindle_running: ui.get_spindle_running(),
+        spindle_relay: a.settings.spindle_relay,
         ov: [pct(ui.get_ov_feed()), pct(ui.get_ov_rapid()), pct(ui.get_ov_spindle())],
         probe_contact: ui.get_probe_contact(),
         check_mode: ui.get_check_mode(),

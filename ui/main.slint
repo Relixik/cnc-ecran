@@ -379,6 +379,8 @@ export component AppWindow inherits Window {
     in property <string> feed-text: "0";
     in property <string> spindle-text: "0";
     in property <bool> spindle-running: false;
+    // Relais sur la sortie broche de GRBL : sans lui, la défonceuse n'a que son interrupteur.
+    in property <bool> spindle-relay: false;
     in property <string> ov-feed: "100%";
     in property <string> ov-rapid: "100%";
     in property <string> ov-spindle: "100%";
@@ -834,23 +836,26 @@ export component AppWindow inherits Window {
                                 }
                             }
                             Panel {
-                                title: "Broche";
+                                title: root.spindle-relay ? "Broche" : "Défonceuse";
                                 icon: Icons.spindle;
                                 VerticalLayout {
                                     padding: 8px;
                                     spacing: 8px;
                                     HorizontalLayout {
                                         spacing: 6px;
-                                        Stat { label: "État"; value: root.spindle-running ? "En marche" : "Arrêtée"; }
+                                        if root.spindle-relay: Stat { label: "État"; value: root.spindle-running ? "En marche" : "Arrêtée"; }
                                         Stat { label: "Avance"; value: root.feed-text + " mm/min"; }
                                     }
-                                    HorizontalLayout {
+                                    if root.spindle-relay: HorizontalLayout {
                                         height: 44px;
                                         spacing: 6px;
                                         Btn { text: "MARCHE"; icon: Icons.play; bg: Pal.success; enabled: root.can-cmd; clicked => { root.spindle-on(true); } }
                                         Btn { text: "ARRÊT"; icon: Icons.cancel; enabled: root.manual; clicked => { root.command("M5"); } }
                                     }
-                                    Caption { text: "Vitesse réglée par la molette du moteur."; }
+                                    Caption {
+                                        text: root.spindle-relay ? "Vitesse réglée par la molette du moteur."
+                                            : "Pas de relais : allume et coupe la défonceuse à son interrupteur.";
+                                    }
                                 }
                             }
                         }

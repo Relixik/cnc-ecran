@@ -78,9 +78,14 @@ Si le voyant ne s'allume pas : ne lance **pas** de palpage, la fraise descendrai
 ### 2.4 La broche (molette)
 
 Sur la 4040-PRO MAX, la défonceuse a **son propre interrupteur** et la vitesse se règle à
-sa **molette**. Les boutons MARCHE / ARRÊT de l'écran ne l'arrêtent pas : allume-la et
-éteins-la à la main, **toujours avant de lancer l'usinage, après la fin, et avant de
-toucher la fraise**. STOP arrête les déplacements, pas la fraise.
+sa **molette**. L'écran ne l'allume ni ne l'éteint : fais-le à la main, **toujours avant de
+lancer l'usinage, après la fin, et avant de toucher la fraise**. STOP arrête les
+déplacements, pas la fraise.
+
+Sans relais, le panneau **Défonceuse** n'affiche que l'avance, et le web ne montre pas de
+panneau Broche. Si un jour un relais branché sur la sortie broche de la carte commande la
+défonceuse, mets `broche_relais = 1` dans `~/.config/cnc-ecran/reglages.txt` sur le CB1,
+puis redémarre le logiciel : les boutons MARCHE / ARRÊT et l'état de la broche apparaissent.
 
 ---
 
@@ -244,7 +249,7 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
 | Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine (après la prise d'origine seulement) |
 | PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
-| MARCHE / ARRÊT | `M3` / `M5` | Broche (si la carte la commande) |
+| MARCHE / ARRÊT | `M3` / `M5` | Broche, avec un relais seulement (`broche_relais = 1`, voir 2.4) |
 
 ---
 

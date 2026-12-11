@@ -151,6 +151,8 @@ function render(s) {
   });
   $("feed").textContent = s.feed.toFixed(0);
   $("spindle").textContent = s.spindle.toFixed(0);
+  // Without a relay GRBL's spindle output drives nothing: the router has only its own switch.
+  $("spindle").parentElement.hidden = !s.spindle_relay;
 
   $("job-name").textContent = s.job_name || "aucun programme";
   $("job-info").textContent = s.job_info;
@@ -992,13 +994,13 @@ function setupControls() {
 
   c.appendChild(levelPanel());
   c.appendChild(surfacingPanel());
-  c.appendChild(
-    foldPanel(
-      "Broche",
-      rowOf(button("Marche", { action: "spindle_on", cw: true }, can.cmd, "ok", "play"), button("Arrêt", { action: "spindle_off" }, can.manual, "", "cancel")),
-      textOf("hint", "Vitesse réglée par la molette du moteur."),
-    ),
+  const spindle = foldPanel(
+    "Broche",
+    rowOf(button("Marche", { action: "spindle_on", cw: true }, can.cmd, "ok", "play"), button("Arrêt", { action: "spindle_off" }, can.manual, "", "cancel")),
+    textOf("hint", "Vitesse réglée par la molette du moteur."),
   );
+  renderHooks.push((s) => (spindle.hidden = !s.spindle_relay));
+  c.appendChild(spindle);
   c.appendChild(foldPanel("Macros", macrosPanel()));
   const check = button("Mode test ($C)", { action: "check_mode" }, (s) => s.connected && !s.job_running && (can.idle(s) || s.check_mode), "", "test");
   renderHooks.push((s) => {

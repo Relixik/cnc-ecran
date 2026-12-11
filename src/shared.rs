@@ -23,6 +23,8 @@ pub struct Snapshot {
     pub feed: f64,
     pub spindle: f64,
     pub spindle_running: bool,
+    /// A relay on GRBL's spindle output drives the router: without it the spindle panel is hidden.
+    pub spindle_relay: bool,
     /// Feed, rapid, spindle overrides (%).
     pub ov: [u32; 3],
     pub probe_contact: bool,

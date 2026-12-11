@@ -116,7 +116,10 @@ pub struct Sim {
     /// Mode de mouvement modal, G×10 (0, 10, 20, 30, 382…).
     motion: i32,
     feed: f64,
+    /// Dernier S programmé : GRBL le garde après M5.
     spindle: f64,
+    /// Broche modale : 3, 4, ou 5 (arrêtée).
+    spindle_mode: u8,
     ov_feed: u32,
     ov_spindle: u32,
     wco_count: u32,
@@ -159,6 +162,7 @@ impl Sim {
             motion: 0,
             feed: 0.0,
             spindle: 0.0,
+            spindle_mode: 5,
             ov_feed: 100,
             ov_spindle: 100,
             wco_count: 0,
@@ -294,7 +298,7 @@ impl Sim {
             p[1],
             p[2],
             f,
-            self.spindle
+            if self.spindle_mode == 5 { 0.0 } else { self.spindle }
         );
         if self.touching() {
             s += "|Pn:P";
@@ -326,6 +330,7 @@ impl Sim {
         self.homing_ok = false;
         self.planned = self.pos;
         self.spindle = 0.0;
+        self.spindle_mode = 5;
         self.absolute = true;
         self.inches = false;
         self.motion = 0;
@@ -507,7 +512,10 @@ impl Sim {
         let scale = if self.inches { 25.4 } else { 1.0 };
         for &(c, v) in &w {
             match (c, (v * 10.0).round() as i32) {
-                ('M', 50) => self.spindle = 0.0,
+                ('M', 30) => self.spindle_mode = 3,
+                ('M', 40) => self.spindle_mode = 4,
+                // M2 et M30 arrêtent la broche comme M5.
+                ('M', 50 | 20 | 300) => self.spindle_mode = 5,
                 ('F', _) => self.feed = v * scale,
                 ('S', _) => self.spindle = v,
                 _ => {}
@@ -660,13 +668,12 @@ impl Sim {
                 self.say("[VER:1.1h.20190825:SIMULATEUR]");
                 self.say("[OPT:V,15,128]");
             }
-            // shortcut: un S sans M3 compte comme broche en marche ; l'écran envoie toujours M3 S…
             "G" => self.say(&format!(
                 "[GC:G{} G54 G17 G{} G{} G94 M{} M9 T0 F{} S{}]",
                 self.motion as f64 / 10.0,
                 if self.inches { 20 } else { 21 },
                 if self.absolute { 90 } else { 91 },
-                if self.spindle > 0.0 { 3 } else { 5 },
+                self.spindle_mode,
                 self.feed,
                 self.spindle
             )),
@@ -978,8 +985,18 @@ G10L20P1Z20
         let on = drain(&mut s);
         assert!(on.contains(" M3 "), "{on}");
         s.write_all(b"M5\n$G\n").unwrap();
-        let off = drain(&mut s);
-        assert!(off.contains(" M5 "), "{off}");
+        let mut off = drain(&mut s);
+        s.write_all(b"?").unwrap();
+        off += &drain(&mut s);
+        assert!(off.contains(" M5 ") && off.contains("FS:0,0"), "{off}");
+        // GRBL keeps the last S: M3 alone turns the spindle back on.
+        s.write_all(b"M3\n$G\n").unwrap();
+        let again = drain(&mut s);
+        assert!(again.contains(" M3 ") && again.contains("S1000]"), "{again}");
+        // A program end stops it.
+        s.write_all(b"M30\n$G\n").unwrap();
+        let end = drain(&mut s);
+        assert!(end.contains(" M5 "), "{end}");
     }
 
     /// Plus de 127 octets non lus : GRBL perd les suivants, le journal le signale.
