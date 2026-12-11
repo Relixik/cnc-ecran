@@ -1,0 +1,30 @@
+// Structures échangées avec Rust, et la définition des boutons de jog.
+
+export struct AxisInfo {
+    name: string,
+    work: string,
+    machine: string,
+}
+
+export struct FileEntry {
+    name: string,
+    info: string,
+    // « chargé », « interrompu L20 »… (vide : aucun)
+    badge: string,
+}
+
+// kind : 0 reçu, 1 envoyé, 2 erreur
+export struct ConsoleLine {
+    text: string,
+    kind: int,
+}
+
+export struct JogDef {
+    icon: string,
+    label: string,
+    dx: int,
+    dy: int,
+    dz: int,
+    col: int,
+    row: int,
+}

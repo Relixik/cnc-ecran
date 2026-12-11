@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::actions::Action;
-use crate::files::{self, Root, Roots};
+use crate::job::files::{self, Root, Roots};
+use crate::job::history;
+use crate::settings;
 use crate::shared::SharedRef;
-use crate::{history, settings};
 
 const HTTP_THREADS: usize = 4;
 const SSE_MAX: usize = 4;
@@ -26,22 +27,25 @@ const SSE_PING: Duration = Duration::from_secs(5);
 const UI_TIMEOUT: Duration = Duration::from_secs(2);
 const BODY_MAX: u64 = 64 * 1024;
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_CSS: &str = include_str!("../web/app.css");
-const APP_JS: &str = include_str!("../web/app.js");
-const VIEW3D_JS: &str = include_str!("../web/view3d.js");
-const GCODE_JS: &str = include_str!("../web/gcode.js");
-const ICONS_SLINT: &str = include_str!("../ui/icons.slint");
+const INDEX_HTML: &str = include_str!("../../web/index.html");
+const APP_CSS: &str = include_str!("../../web/app.css");
+const APP_JS: &str = include_str!("../../web/app.js");
+const VIEW3D_JS: &str = include_str!("../../web/view3d.js");
+const GCODE_JS: &str = include_str!("../../web/gcode.js");
+const ICONS_SLINT: &str = include_str!("../../ui/icons.slint");
 const FONTS: [(&str, &[u8]); 3] = [
     (
         "/fonts/Roboto-Regular.ttf",
-        include_bytes!("../ui/fonts/Roboto-Regular.ttf"),
+        include_bytes!("../../ui/fonts/Roboto-Regular.ttf"),
     ),
     (
         "/fonts/Roboto-Medium.ttf",
-        include_bytes!("../ui/fonts/Roboto-Medium.ttf"),
+        include_bytes!("../../ui/fonts/Roboto-Medium.ttf"),
     ),
-    ("/fonts/Roboto-Bold.ttf", include_bytes!("../ui/fonts/Roboto-Bold.ttf")),
+    (
+        "/fonts/Roboto-Bold.ttf",
+        include_bytes!("../../ui/fonts/Roboto-Bold.ttf"),
+    ),
 ];
 
 /// An action from a browser, executed on the UI thread; the result goes back on `reply`, with the
@@ -467,335 +471,4 @@ fn stream_events(w: &mut dyn Write, shared: &SharedRef) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
-    use std::path::PathBuf;
-    use std::sync::mpsc;
-    use std::time::Duration;
-
-    /// Starts a server on a free port; the fake UI thread answers every action with `reply`.
-    fn server(reply: Result<(), String>) -> u16 {
-        // Its own folder: tests run in parallel and each one empties its folder first.
-        static N: AtomicUsize = AtomicUsize::new(0);
-        server_with(reply, &format!("default{}", N.fetch_add(1, Ordering::SeqCst))).0
-    }
-
-    /// Same, with its own empty `gcodes` folder; also returns the folder, the received actions and the shared state.
-    fn server_with(reply: Result<(), String>, name: &str) -> (u16, PathBuf, mpsc::Receiver<Action>, SharedRef) {
-        let dir = std::env::temp_dir().join(format!("cnc-web-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (tx, rx) = mpsc::channel::<WebReq>();
-        let (seen_tx, seen) = mpsc::channel();
-        std::thread::spawn(move || {
-            for r in rx {
-                let _ = seen_tx.send(r.action);
-                let _ = r.reply.send(reply.clone().map(|()| 7));
-            }
-        });
-        let roots = Roots {
-            gcodes: dir.clone(),
-            usb: None,
-        };
-        let shared = SharedRef::default();
-        let port = start("127.0.0.1:0", shared.clone(), tx, roots, dir.join("config")).unwrap();
-        (port, dir, seen, shared)
-    }
-
-    #[test]
-    fn history_lists_and_reloads_inside_roots_only() {
-        let (port, dir, seen, _) = server_with(Ok(()), "history");
-        std::fs::write(dir.join("h.nc"), "G0 X1").unwrap();
-        let rec = |start: u64, path: PathBuf| crate::history::Record {
-            start,
-            file: "h.nc".into(),
-            path: path.display().to_string(),
-            seconds: 5,
-            result: "interrompu".into(),
-            reason: "liaison fermée".into(),
-            line: Some(3),
-        };
-        crate::history::append(&dir.join("config"), &rec(1, std::env::temp_dir().join("ailleurs.nc"))).unwrap();
-        crate::history::append(&dir.join("config"), &rec(2, dir.join("h.nc"))).unwrap();
-        let r = request(port, "GET", "/api/history", "");
-        assert!(r.contains("\"result\":\"interrompu\""), "{r}");
-        let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        // The page resumes against this program, not whatever is loaded when the line is typed.
-        assert!(r.contains("\"load\":7"), "{r}");
-        let Ok(Action::LoadFile { path }) = seen.recv_timeout(Duration::from_secs(1)) else {
-            panic!("no load")
-        };
-        assert_eq!(path, dir.join("h.nc").canonicalize().unwrap());
-        let r = request(port, "POST", "/api/history/reload", r#"{"start":1}"#);
-        assert!(r.starts_with("HTTP/1.1 409"), "{r}");
-        // A job finished since the table was drawn: a position would now point at another record.
-        crate::history::append(&dir.join("config"), &rec(3, std::env::temp_dir().join("autre.nc"))).unwrap();
-        let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    }
-
-    #[test]
-    fn job_file_is_the_raw_gcode() {
-        let (port, dir, _, shared) = server_with(Ok(()), "jobfile");
-        let r = request(port, "GET", "/api/job/file", "");
-        assert!(r.starts_with("HTTP/1.1 404"), "{r}");
-        let text = "G0 X1 (début)
-G1 Y1 F100
-";
-        std::fs::write(dir.join("j.nc"), text).unwrap();
-        shared.lock().unwrap().job_file = Some(dir.join("j.nc"));
-        let r = request(port, "GET", "/api/job/file", "");
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(r.ends_with(text), "{r}");
-    }
-
-    #[test]
-    fn attachment_name_cannot_inject_headers() {
-        let n = attachment_name(std::path::Path::new("a\r\nX-Y: z\"é.nc"));
-        assert_eq!(n, "a__X-Y: z__.nc");
-    }
-
-    #[test]
-    fn query_decodes_percent() {
-        let q = query("/x?path=bo%C3%AEte%2Fa+b.nc&replace=1");
-        assert_eq!(q.get("path").map(String::as_str), Some("boîte/a b.nc"));
-        assert_eq!(q.get("replace").map(String::as_str), Some("1"));
-    }
-
-    #[test]
-    fn upload_list_load_and_traversal() {
-        let (port, dir, seen, _) = server_with(Ok(()), "files");
-        let r = request(port, "PUT", "/api/files/upload?path=a.nc", "G0 X1");
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        let r = request(port, "PUT", "/api/files/upload?path=a.nc", "G0 X2");
-        assert!(r.starts_with("HTTP/1.1 409"), "{r}");
-        let r = request(port, "GET", "/api/files?root=gcodes&path=", "");
-        assert!(r.contains("\"name\":\"a.nc\""), "{r}");
-        let r = request(port, "GET", "/api/files/download?root=gcodes&path=..%2F..%2Fx.nc", "");
-        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
-        let r = request(port, "POST", "/api/files/load", r#"{"root":"gcodes","path":"a.nc"}"#);
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        let Ok(Action::LoadFile { path }) = seen.recv_timeout(Duration::from_secs(1)) else {
-            panic!("no load")
-        };
-        assert_eq!(path, dir.join("a.nc").canonicalize().unwrap());
-    }
-
-    fn connect(port: u16) -> TcpStream {
-        let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        s
-    }
-
-    fn request(port: u16, method: &str, path: &str, body: &str) -> String {
-        request_typed(port, method, path, "application/json", body)
-    }
-
-    fn request_typed(port: u16, method: &str, path: &str, content_type: &str, body: &str) -> String {
-        let mut s = connect(port);
-        write!(
-            s,
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = Vec::new();
-        let _ = s.read_to_end(&mut out);
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    /// Reads an open stream until `needle` shows up (SSE never closes).
-    fn read_until(s: &mut TcpStream, needle: &str) -> String {
-        let mut out = String::new();
-        let mut buf = [0u8; 4096];
-        while !out.contains(needle) {
-            match s.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
-            }
-        }
-        out
-    }
-
-    fn open_sse(port: u16) -> (TcpStream, String) {
-        let mut s = connect(port);
-        write!(s, "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
-        let head = read_until(&mut s, "event: state");
-        (s, head)
-    }
-
-    #[test]
-    fn serves_index() {
-        let r = request(server(Ok(())), "GET", "/", "");
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(r.contains("<html lang=\"fr\">"));
-    }
-
-    #[test]
-    fn icons_js_contains_stop() {
-        let r = request(server(Ok(())), "GET", "/icons.js", "");
-        assert!(r.contains("stop:\"M13 13H11V7"), "{r}");
-    }
-
-    #[test]
-    fn slow_transfers_do_not_hold_up_actions() {
-        let port = server(Ok(()));
-        // Uploads whose body never arrives, like a big file over a weak Wi-Fi.
-        let _stuck: Vec<TcpStream> = (0..HTTP_THREADS + 1)
-            .map(|i| {
-                let mut s = connect(port);
-                write!(
-                    s,
-                    "PUT /api/files/upload?path=s{i}.nc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\n\r\nG0"
-                )
-                .unwrap();
-                s
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(200));
-        let r = request(port, "POST", "/api/action", r#"{"action":"stop"}"#);
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    }
-
-    #[test]
-    fn cut_upload_leaves_no_file() {
-        let (port, dir, _, _) = server_with(Ok(()), "cut-upload");
-        std::fs::write(dir.join("old.nc"), "G0 X120.5").unwrap();
-        for path in ["new.nc", "old.nc&replace=1"] {
-            let mut s = connect(port);
-            write!(
-                s,
-                "PUT /api/files/upload?path={path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\nG0 X12"
-            )
-            .unwrap();
-            // The tab is closed mid-transfer. Over 1 KB, tiny_http streams the body instead of reading it first.
-            s.shutdown(std::net::Shutdown::Write).unwrap();
-            let mut out = String::new();
-            let _ = s.read_to_string(&mut out);
-            assert!(!out.starts_with("HTTP/1.1 200"), "{path}: {out}");
-        }
-        assert!(!dir.join("new.nc").exists());
-        assert_eq!(std::fs::read_to_string(dir.join("old.nc")).unwrap(), "G0 X120.5");
-    }
-
-    #[test]
-    fn upload_cannot_replace_a_file_loaded_meanwhile() {
-        let (port, dir, _, shared) = server_with(Ok(()), "loaded-meanwhile");
-        let job = dir.join("job.nc");
-        std::fs::write(&job, "G0 X1").unwrap();
-        let mut s = connect(port);
-        write!(
-            s,
-            "PUT /api/files/upload?path=job.nc&replace=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: 5\r\n\r\nG0"
-        )
-        .unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        // The screen loads the file while the body is still on its way (the snapshot is published later).
-        shared.lock().unwrap().job_file = Some(job.clone());
-        write!(s, " X9").unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
-        assert!(out.starts_with("HTTP/1.1 409"), "{out}");
-        assert_eq!(std::fs::read_to_string(&job).unwrap(), "G0 X1");
-    }
-
-    #[test]
-    fn post_without_json_type_is_refused() {
-        let (port, _, seen, _) = server_with(Ok(()), "csrf");
-        // What another site can send without a CORS preflight.
-        let r = request_typed(
-            port,
-            "POST",
-            "/api/action",
-            "text/plain",
-            r#"{"action":"spindle_on","cw":true}"#,
-        );
-        assert!(r.starts_with("HTTP/1.1 415"), "{r}");
-        assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
-    }
-
-    #[test]
-    fn action_refused_returns_409() {
-        let r = request(
-            server(Err("Machine déconnectée".into())),
-            "POST",
-            "/api/action",
-            r#"{"action":"start_job","load":0}"#,
-        );
-        assert!(r.starts_with("HTTP/1.1 409"), "{r}");
-        assert!(r.contains("\"error\":\"Machine déconnectée\""), "{r}");
-    }
-
-    #[test]
-    fn action_accepted_returns_200() {
-        let r = request(server(Ok(())), "POST", "/api/action", r#"{"action":"pause"}"#);
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    }
-
-    #[test]
-    fn load_file_with_raw_path_is_refused() {
-        let body = r#"{"action":"load_file","path":"/etc/passwd"}"#;
-        let r = request(server(Ok(())), "POST", "/api/action", body);
-        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
-    }
-
-    #[test]
-    fn bad_json_is_400() {
-        let r = request(server(Ok(())), "POST", "/api/action", "{");
-        assert!(r.starts_with("HTTP/1.1 400"), "{r}");
-    }
-
-    /// Raw request with its own `Host` header; returns the status line.
-    fn status_for_host(port: u16, method: &str, path: &str, host: &str) -> String {
-        let mut s = connect(port);
-        let body = r#"{"action":"spindle_on","cw":true}"#;
-        write!(
-            s,
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
-        out.lines().next().unwrap_or_default().to_string()
-    }
-
-    #[test]
-    fn only_ip_or_localhost_hosts_are_served() {
-        let (port, _, seen, _) = server_with(Ok(()), "host");
-        // DNS rebinding: an attacker's name made to point at the CB1.
-        for (method, path) in [("POST", "/api/action"), ("GET", "/api/state"), ("GET", "/")] {
-            let r = status_for_host(port, method, path, "evil.example:80");
-            assert!(r.starts_with("HTTP/1.1 403"), "{method} {path}: {r}");
-        }
-        assert!(seen.recv_timeout(Duration::from_millis(200)).is_err());
-        for host in [
-            "192.168.1.50",
-            "192.168.1.50:80",
-            "localhost:8000",
-            "LOCALHOST",
-            "[::1]:8000",
-        ] {
-            let r = status_for_host(port, "GET", "/api/state", host);
-            assert!(r.starts_with("HTTP/1.1 200"), "{host}: {r}");
-        }
-    }
-
-    #[test]
-    fn sse_sends_state_first() {
-        let (_s, head) = open_sse(server(Ok(())));
-        assert!(head.contains("text/event-stream"), "{head}");
-        assert!(head.contains("event: state"), "{head}");
-    }
-
-    #[test]
-    fn sse_limit_is_4() {
-        let port = server(Ok(()));
-        let _open: Vec<_> = (0..4).map(|_| open_sse(port)).collect();
-        let r = request(port, "GET", "/api/events", "");
-        assert!(r.starts_with("HTTP/1.1 503"), "{r}");
-    }
-}
+mod tests;

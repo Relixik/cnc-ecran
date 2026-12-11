@@ -1,0 +1,269 @@
+//! L'application de l'écran : l'état partagé par les rappels de l'interface et la boucle d'événements GRBL.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use slint::VecModel;
+
+use crate::actions::JogGuard;
+use crate::job::history;
+use crate::job::toolpath::{Renderer, Toolpath, View};
+use crate::leveling::heightmap;
+use crate::machine::grbl::Pos;
+use crate::machine::link::Cmd;
+use crate::settings::{self, Settings};
+use crate::shared::SharedRef;
+use crate::web::{self, WebReq};
+use crate::{AppWindow, ConsoleLine};
+
+pub mod autolevel;
+mod callbacks;
+mod events;
+mod file_list;
+mod format;
+mod job;
+mod path_view;
+mod perform;
+mod publish;
+mod settings_view;
+#[cfg(test)]
+mod tests;
+
+pub use callbacks::{console, wire};
+pub use events::start;
+
+/// L'état de l'application, propriété du thread de l'interface.
+pub type AppRef = Rc<RefCell<App>>;
+
+use job::load_resume;
+use publish::set_msg;
+use settings_view::{apply_settings, show_macros};
+
+pub(super) struct App {
+    tx: Sender<Cmd>,
+    connected: bool,
+    /// Reconnexion automatique tant que l'utilisateur n'a pas déconnecté à la main.
+    auto_connect: bool,
+    last_scan: Instant,
+    wco: Pos,
+    state: String,
+    ports: Vec<String>,
+    files: Vec<PathBuf>,
+    job: Option<(String, Vec<String>)>,
+    job_running: bool,
+    job_start: Option<Instant>,
+    job_end: Option<Instant>,
+    progress: (usize, usize),
+    console: Rc<VecModel<ConsoleLine>>,
+    settings: Settings,
+    macros: Vec<(String, Vec<String>)>,
+    /// Champ en cours d'édition au pavé (voir `edit_title`) et saisie en cours.
+    keypad_target: i32,
+    keypad_value: String,
+    /// Premier appui après ouverture : remplace la valeur affichée au lieu de la compléter.
+    keypad_fresh: bool,
+    /// Vue 3D du parcours.
+    tp: Toolpath,
+    view: View,
+    renderer: Renderer,
+    path_px: (u32, u32),
+    path_dirty: bool,
+    path_fit: bool,
+    path_last: (Option<usize>, Option<[f32; 3]>),
+    /// Vitesses max ($110-$112, mm/min) et accélérations ($120-$122, mm/s²) pour l'estimation.
+    rates: [f32; 3],
+    accel: [f32; 3],
+    /// Temps restant estimé depuis chaque segment du programme chargé.
+    est: Vec<f32>,
+    /// Résumé du fichier chargé (sans la durée) et ses bornes détaillées.
+    job_summary: String,
+    job_bounds: String,
+    job_path: Option<PathBuf>,
+    /// Usinage en cours : première ligne du programme exécutée (reprise), et lignes du programme acquittées.
+    job_first: usize,
+    sent_line: usize,
+    /// Carte de hauteurs du PCB (autonivelage), appliquée seulement si `level_on`.
+    map: Option<heightmap::Map>,
+    level_on: bool,
+    /// Palpage de grille ou contrôle de planéité en cours (envoyé comme un usinage).
+    probe_run: Option<autolevel::ProbeRun>,
+    /// Résultat du dernier contrôle de planéité.
+    flat_text: String,
+    /// Zone X/Y des coupes (sous Z0) du programme chargé, calculée au chargement.
+    cut_zone: Option<([f64; 2], [f64; 2])>,
+    /// Repères (G54…G59) choisis par le programme chargé.
+    prog_wcs: Vec<String>,
+    /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
+    wcs: String,
+    /// Ligne proposée pour une reprise (index à partir de 0).
+    resume_hint: Option<usize>,
+    /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
+    pending_resume: Option<(PathBuf, usize)>,
+    last_resume_save: (Instant, usize),
+    /// Avertissement « hors limites » affiché sur la page Usinage.
+    job_warning: String,
+    /// Segment du parcours où se trouve la fraise pendant l'usinage.
+    exec_seg: usize,
+    path_env: Option<([f32; 3], [f32; 3])>,
+    wpos: Option<[f32; 3]>,
+    has_wco: bool,
+    /// Course machine ($130, $131, $132), lue avec `$$` à la connexion.
+    travel: [Option<f32>; 3],
+    /// $23 : axes dont l'origine est côté négatif (bit à 1).
+    homing_dir: u32,
+    /// Dernière position machine connue.
+    mpos: [f32; 3],
+    /// État publié pour l'interface web.
+    shared: SharedRef,
+    /// Change à chaque chargement de programme (le navigateur recharge le parcours).
+    job_id: u64,
+    /// Serveur web absent (port occupé) : rappelé à chaque connexion.
+    web_error: Option<String>,
+    /// Change à chaque chargement seulement : LANCER et la reprise refusent un programme chargé entre-temps.
+    load_id: u64,
+    /// `load_id` à l'ouverture du pavé, pour la reprise à une ligne.
+    keypad_load: u64,
+    files_rev: u64,
+    history_rev: u64,
+    /// Coupe-circuit des déplacements continus lancés depuis le web.
+    jog_guard: JogGuard,
+    /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
+    job_started_at: u64,
+    stop_requested: bool,
+    /// Lignes envoyées à la liaison, `JobStarted` pas encore reçu : compte comme un usinage pour les garde-fous.
+    job_starting: bool,
+    /// Broches actives du dernier rapport (`Pn:` : X Y Z fins de course, P sonde, D porte…).
+    pins: String,
+    /// Historique affiché sur l'écran, le plus récent d'abord.
+    history: Vec<history::Record>,
+    /// Dernier palpage : quand, et Z machine du contact ou la raison de l'échec.
+    probe: Option<(Instant, Result<f64, String>)>,
+    /// Réglages GRBL lus avec `$$` (numéro → valeur), affichés en lecture sur la page Machine.
+    grbl_settings: std::collections::BTreeMap<u32, String>,
+    /// Axes dont la prise d'origine a été faite depuis la connexion : sans elle, les cotes machine (G53, course)
+    /// ne veulent rien dire.
+    homed: [bool; 3],
+    /// Un `$H` est en file ou en cours (GRBL ne répond pas à `?` pendant l'origine : l'état affiché est figé).
+    homing: bool,
+    /// ALARM:1/2 depuis le dernier démarrage de GRBL : il ignore toute ligne jusqu'au reset.
+    limit_alarm: bool,
+    /// Message d'accueil reçu, premier état pas encore lu : une carte qui démarre en alarme a perdu sa position.
+    after_boot: bool,
+}
+
+/// Ce que l'écran sait de la course machine, en repère pièce.
+#[derive(Debug, PartialEq)]
+pub(super) enum Travel {
+    /// Course ($130-$132), prise d'origine ($22) ou décalage pièce pas encore reçus.
+    Unknown,
+    /// Prise d'origine active mais pas faite depuis la connexion.
+    NotHomed,
+    /// Prise d'origine désactivée ($22=0) : les cotes machine dépendent de la position à l'allumage.
+    NoHoming,
+    Known([f32; 3], [f32; 3]),
+}
+
+impl App {
+    pub fn new(tx: Sender<Cmd>, console: Rc<VecModel<ConsoleLine>>) -> Self {
+        App {
+            tx,
+            connected: false,
+            auto_connect: true,
+            last_scan: Instant::now() - Duration::from_secs(60),
+            wco: Pos::default(),
+            state: String::new(),
+            ports: Vec::new(),
+            files: Vec::new(),
+            job: None,
+            job_running: false,
+            job_start: None,
+            job_end: None,
+            progress: (0, 0),
+            console,
+            settings: Settings::load(),
+            macros: settings::load_macros(),
+            keypad_target: 0,
+            keypad_value: String::new(),
+            keypad_fresh: false,
+            tp: Toolpath::default(),
+            view: View::default(),
+            renderer: Renderer::default(),
+            path_px: (0, 0),
+            path_dirty: true,
+            path_fit: true,
+            path_last: (None, None),
+            path_env: None,
+            exec_seg: 0,
+            job_warning: String::new(),
+            rates: [3000.0, 3000.0, 1000.0],
+            accel: [300.0, 300.0, 300.0],
+            est: Vec::new(),
+            job_summary: String::new(),
+            job_bounds: String::new(),
+            job_path: None,
+            job_first: 0,
+            sent_line: 0,
+            map: heightmap::Map::load(&autolevel::map_path()),
+            level_on: false,
+            probe_run: None,
+            flat_text: String::new(),
+            cut_zone: None,
+            prog_wcs: Vec::new(),
+            wcs: String::new(),
+            resume_hint: None,
+            pending_resume: load_resume(),
+            last_resume_save: (Instant::now(), usize::MAX),
+            wpos: None,
+            has_wco: false,
+            travel: [None; 3],
+            homing_dir: 0,
+            mpos: [0.0; 3],
+            shared: SharedRef::default(),
+            job_id: 0,
+            web_error: None,
+            load_id: 0,
+            keypad_load: 0,
+            files_rev: 0,
+            history_rev: 0,
+            jog_guard: JogGuard::default(),
+            job_started_at: 0,
+            stop_requested: false,
+            job_starting: false,
+            pins: String::new(),
+            history: Vec::new(),
+            probe: None,
+            grbl_settings: std::collections::BTreeMap::new(),
+            homed: [false; 3],
+            homing: false,
+            limit_alarm: false,
+            after_boot: false,
+        }
+    }
+
+    /// Lance le serveur web, affiche l'usinage interrompu et les réglages enregistrés.
+    pub fn init(ui: &AppWindow, app: &AppRef, web_tx: Sender<WebReq>) {
+        let mut a = app.borrow_mut();
+        let port = web::port();
+        if let Err(e) = web::spawn(port, a.shared.clone(), web_tx) {
+            eprintln!("serveur web : {e}");
+            let text = format!("Interface web indisponible : port {port} occupé");
+            set_msg(ui, &text, true);
+            a.web_error = Some(text);
+        }
+        if let Some((p, l)) = &a.pending_resume {
+            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            ui.set_message(
+                format!(
+                    "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
+                    l + 1
+                )
+                .into(),
+            );
+        }
+        apply_settings(ui, &a.settings);
+        show_macros(ui, &a.macros);
+    }
+}

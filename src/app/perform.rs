@@ -1,0 +1,510 @@
+//! Actions de l'écran et du web, après les garde-fous communs.
+
+use std::cell::RefCell;
+use std::time::Instant;
+
+use slint::Model;
+
+use super::autolevel;
+use crate::AppWindow;
+use crate::actions::{self, Action, Gate, Goto, Origin, SettingField};
+use crate::job::toolpath;
+use crate::job::{files, resume};
+use crate::machine::grbl::{self, Kind};
+use crate::machine::link::{self, Cmd, JobLines, rt};
+use crate::settings::{self, fmt_num};
+
+use super::file_list::refresh_files;
+use super::job::{limits_problem, load_file, travel};
+use super::publish::set_msg;
+use super::settings_view::{apply_settings, setting_range, show_macros};
+use super::{App, Travel};
+
+pub(super) const NO_HOMING_NOTICE: &str =
+    "Usinage lancé sans contrôle de course : la prise d'origine est désactivée ($22=0). Surveille la machine.";
+
+/// Durée max d'un jog continu si le relâchement du doigt n'est jamais reçu.
+pub(super) const JOG_CONT_SECONDS: f64 = 8.0;
+
+pub(super) const JOG_CONT_MAX_MM: f64 = 500.0;
+
+pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
+    Gate {
+        connected: a.connected,
+        job_running: a.job_running || a.job_starting,
+        job_suspended: ui.get_job_suspended(),
+        job_loaded: ui.get_job_loaded(),
+        load_id: a.load_id,
+        state: if a.connected {
+            grbl::state_kind(&a.state)
+        } else {
+            Kind::Disconnected
+        },
+        check_mode: ui.get_check_mode(),
+        probe_contact: ui.get_probe_contact(),
+        // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
+        out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
+        homed: a.homed,
+        homing: a.homing,
+        limit_alarm: a.limit_alarm,
+    }
+}
+
+/// Plafonne la vitesse d'un jog à celle de l'axe le plus lent qui bouge ($110 à $112, 0 = inconnue).
+pub(super) fn capped_feed(dx: i8, dy: i8, dz: i8, feed: f64, rates: [f32; 3]) -> f64 {
+    [dx, dy, dz]
+        .into_iter()
+        .zip(rates)
+        .filter(|&(d, r)| d != 0 && r > 0.0)
+        .fold(feed, |f, (_, r)| f.min(f64::from(r)))
+}
+
+/// Pas saisi au pavé : 0.001 mm (résolution de la ligne de jog) à 400 mm (course de la machine).
+pub(super) fn free_step(text: &str) -> Result<f64, String> {
+    match text.replace(',', ".").parse::<f64>() {
+        Ok(v) if (0.001..=400.0).contains(&v) => Ok(v),
+        _ => Err(format!("Pas invalide : « {text} » (0.001 à 400 mm)")),
+    }
+}
+
+/// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
+pub(super) fn jog_line(a: &App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
+    let delta = match (travel(a), a.wpos) {
+        (Travel::Known(lo, hi), Some(w)) => actions::jog_deltas(dir, dist, w.map(f64::from), lo, hi)?,
+        _ => dir.map(|d| f64::from(d) * dist),
+    };
+    let mut s = String::from("$J=G91 G21");
+    for (name, d) in ["X", "Y", "Z"].iter().zip(delta) {
+        if d != 0.0 {
+            s += &format!(" {name}{d:.3}");
+        }
+    }
+    Ok(s + &format!(" F{feed:.0}"))
+}
+
+/// Pas et vitesse de jog de l'écran pour XY ou Z ; un index de pas négatif désigne le pas saisi au pavé.
+pub(super) fn jog_params(ui: &AppWindow, z: bool) -> (f64, f64) {
+    let (index, custom, feeds, feed_index) = if z {
+        (
+            ui.get_z_step_index(),
+            ui.get_z_custom_step(),
+            ui.get_z_feeds(),
+            ui.get_z_feed_index(),
+        )
+    } else {
+        (
+            ui.get_step_index(),
+            ui.get_custom_step(),
+            ui.get_feeds(),
+            ui.get_feed_index(),
+        )
+    };
+    let step = match usize::try_from(index) {
+        Ok(i) => ui.get_steps().row_data(i).and_then(|s| s.parse().ok()),
+        Err(_) => custom.parse().ok(),
+    };
+    let feed = usize::try_from(feed_index)
+        .ok()
+        .and_then(|i| feeds.row_data(i))
+        .and_then(|s| s.parse().ok());
+    (step.unwrap_or(1.0), feed.unwrap_or(if z { 300.0 } else { 1000.0 }))
+}
+
+/// Les boutons de l'écran envoient du G-code brut ; ceux qu'on reconnaît deviennent des actions avec leur garde-fou.
+pub(super) fn screen_command(s: &str) -> Action {
+    match s {
+        "$H" => Action::Home,
+        "$HZ" => Action::HomeZ,
+        "$X" => Action::Unlock,
+        "$C" => Action::CheckMode,
+        "M5" => Action::SpindleOff,
+        "G90 G0 X0 Y0" => Action::Goto { to: Goto::Xy0 },
+        "G90 G0 Z0" => Action::Goto { to: Goto::Z0 },
+        "G53 G0 Z0" => Action::Goto { to: Goto::ZTop },
+        "G54" | "G55" | "G56" | "G57" | "G58" | "G59" => Action::Wcs { name: s.into() },
+        _ => match s.strip_prefix("G10 L20 P0 ") {
+            Some(axes) => Action::Zero {
+                x: axes.contains('X'),
+                y: axes.contains('Y'),
+                z: axes.contains('Z'),
+            },
+            None => Action::Mdi { line: s.into() },
+        },
+    }
+}
+
+/// Exécute une action de l'écran ; un refus s'affiche dans la barre de message.
+pub(super) fn screen_act(ui: &AppWindow, app: &RefCell<App>, action: Action) -> bool {
+    let r = perform(ui, &mut app.borrow_mut(), action, Origin::Screen);
+    if let Err(e) = &r {
+        set_msg(ui, e, true);
+    }
+    r.is_ok()
+}
+
+/// Chemin unique d'une action (écran ou web) vers la liaison série : garde-fou, puis exécution.
+pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Result<(), String> {
+    actions::check(&action, &gate(ui, a))?;
+    let label = actions::label(&action);
+    let tx = a.tx.clone();
+    let send = |s: &str| {
+        let _ = tx.send(Cmd::Send(s.to_string()));
+    };
+    match action {
+        Action::Connect { port } => {
+            a.auto_connect = true;
+            let _ = tx.send(Cmd::Connect(port));
+        }
+        Action::Disconnect => {
+            a.auto_connect = false;
+            let _ = tx.send(Cmd::Disconnect);
+        }
+        Action::Jog { dx, dy, dz, step, feed } => {
+            send(&jog_line(
+                a,
+                [dx, dy, dz],
+                step,
+                capped_feed(dx, dy, dz, feed, a.rates),
+            )?);
+        }
+        Action::JogStart { dx, dy, dz, feed } => {
+            let feed = capped_feed(dx, dy, dz, feed, a.rates);
+            let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
+            send(&jog_line(a, [dx, dy, dz], dist, feed)?);
+            if origin == Origin::Web {
+                a.jog_guard.start(Instant::now());
+            }
+        }
+        Action::JogKeep => {
+            a.jog_guard.keep(Instant::now());
+            return Ok(());
+        }
+        Action::JogStop => {
+            a.jog_guard.stop();
+            let _ = tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+        }
+        // Sans attendre `Ev::Homing` : un jog demandé entre-temps passerait le garde-fou.
+        Action::Home | Action::HomeZ => {
+            a.homing = true;
+            send(if matches!(action, Action::Home) { "$H" } else { "$HZ" });
+        }
+        Action::Unlock => send("$X"),
+        Action::Zero { x, y, z } => {
+            // Un zéro X/Y rend la carte inutilisable : la surface ne compte plus.
+            let surface = if z && !x && !y {
+                autolevel::surface_offset(a)?
+            } else {
+                0.0
+            };
+            let z0 = format!("Z{}", fmt_num(surface));
+            let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, w)| *w)
+                .collect();
+            send(&format!("G10 L20 P0 {}", axes.join(" ")));
+        }
+        Action::SetWork { axis, value } => {
+            let axis = axis.to_ascii_uppercase();
+            if !matches!(axis, 'X' | 'Y' | 'Z') || !(-10000.0..=10000.0).contains(&value) {
+                return Err("Valeur hors limites (-10000 à 10000)".into());
+            }
+            let surface = if axis == 'Z' {
+                autolevel::surface_offset(a)?
+            } else {
+                0.0
+            };
+            send(&format!("G10 L20 P0 {axis}{}", fmt_num(value + surface)));
+        }
+        Action::Goto { to } => {
+            if let Travel::Known(lo, hi) = travel(a)
+                && let Some(e) = actions::goto_refusal(to, lo, hi)
+            {
+                return Err(e);
+            }
+            send(match to {
+                Goto::Xy0 => "G90 G0 X0 Y0",
+                Goto::Z0 => "G90 G0 Z0",
+                Goto::ZTop => "G53 G0 Z0",
+            })
+        }
+        Action::Wcs { name } => {
+            if !["G54", "G55", "G56", "G57", "G58", "G59"].contains(&name.as_str()) {
+                return Err(format!("Repère inconnu : {name}"));
+            }
+            send(&name);
+            send("$G");
+        }
+        Action::SpindleOn { cw } => {
+            // Vitesse réelle réglée à la molette : S sert seulement à activer la sortie broche.
+            send(&format!(
+                "{} S{}",
+                if cw { "M3" } else { "M4" },
+                fmt_num(a.settings.spindle)
+            ));
+            send("$G");
+        }
+        Action::SpindleOff => {
+            send("M5");
+            send("$G");
+        }
+        Action::Probe => {
+            for l in a.settings.probe_lines_at(autolevel::surface_offset(a)?) {
+                send(&l);
+            }
+            set_msg(
+                ui,
+                &format!("Palpage Z en cours (plaque {} mm)…", fmt_num(a.settings.plate)),
+                false,
+            );
+        }
+        Action::Mdi { line } => {
+            let line = line.trim().to_ascii_uppercase();
+            if line.is_empty() {
+                return Ok(());
+            }
+            send(&line);
+            // Repère changé ou broche : relire l'état modal ($G) pour l'affichage.
+            if ["G5", "M3", "M4", "M5"].iter().any(|p| line.starts_with(p)) {
+                send("$G");
+            }
+        }
+        Action::Macro { index, name } => {
+            let Some((known, cmds)) = a.macros.get(index) else {
+                return Err("Macro inconnue".into());
+            };
+            if name.is_some_and(|n| n != *known) {
+                return Err("La liste des macros a changé : vérifie avant de relancer".into());
+            }
+            let g = gate(ui, a);
+            if let Some(e) = cmds.iter().find_map(|c| actions::line_refusal(c, &g)) {
+                return Err(format!("Macro {known} : {e}"));
+            }
+            for c in cmds {
+                send(c);
+            }
+        }
+        Action::Override { byte } => {
+            let _ = tx.send(Cmd::Realtime(byte));
+        }
+        Action::Pause => {
+            let _ = tx.send(Cmd::Pause);
+        }
+        Action::Resume => {
+            let _ = tx.send(Cmd::Resume);
+        }
+        Action::Stop => {
+            a.jog_guard.stop();
+            a.stop_requested = a.job_running;
+            let _ = tx.send(Cmd::Stop);
+        }
+        // Un 0x18 direct pendant le freinage d'une pause (Hold:1) lève l'alarme 3 : la liaison attend l'arrêt.
+        Action::Reset => {
+            let _ = tx.send(Cmd::Stop);
+        }
+        Action::CheckMode => send("$C"),
+        Action::LoadFile { path } => load_file(ui, a, path)?,
+        Action::ReloadResume => {
+            let (path, _) = a.pending_resume.clone().ok_or("Aucun usinage interrompu à reprendre")?;
+            load_file(ui, a, path)?;
+        }
+        Action::StartJob { .. } => {
+            let mut note = None;
+            let job = match &a.job {
+                Some((_, lines)) if a.level_on => {
+                    let lv = autolevel::leveled(a, lines)?;
+                    if lv.outside > 0 {
+                        note = Some(format!(
+                            "Autonivelage : {} lignes hors de la carte, hauteur du bord utilisée",
+                            lv.outside
+                        ));
+                    }
+                    Some(JobLines {
+                        lines: lv.lines,
+                        source: lv.source,
+                    })
+                }
+                Some((_, lines)) => Some(lines.clone().into()),
+                None => None,
+            };
+            if let Some(job) = job {
+                let _ = tx.send(Cmd::StartJob(job));
+                a.job_starting = true;
+            }
+            a.job_first = 0;
+            a.sent_line = 0;
+            if travel(a) == Travel::NoHoming {
+                set_msg(ui, NO_HOMING_NOTICE, true);
+            } else if let Some(n) = note {
+                set_msg(ui, &n, true);
+            }
+        }
+        Action::ResumeAt { line, .. } => {
+            let n = line + 1;
+            let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0);
+            if n < 2 || n > total {
+                return Err(format!("Ligne à choisir entre 2 et {total}"));
+            }
+            let Some((_, lines)) = &a.job else {
+                return Err("Aucun programme chargé".into());
+            };
+            // Autonivelage : la reprise part du programme corrigé, à sa première ligne issue de la ligne choisie.
+            let lv = if a.level_on {
+                Some(autolevel::leveled(a, lines)?)
+            } else {
+                None
+            };
+            let tp_lv = lv
+                .as_ref()
+                .map(|l| toolpath::parse_from(&l.lines, a.wpos.unwrap_or_default()));
+            let (prog, tp) = match (&lv, &tp_lv) {
+                (Some(l), Some(t)) => (&l.lines, t),
+                _ => (lines, &a.tp),
+            };
+            let at = match &lv {
+                Some(l) => l.source.iter().position(|&s| s as usize >= line),
+                None => Some(line),
+            };
+            // Sans prise d'origine, G53 ne désigne pas le haut de la course : on remonte au plus haut du programme.
+            let raise = (!a.homed[2]).then(|| tp.max[2].max(a.wpos.map_or(f32::MIN, |w| w[2])));
+            let Some((at, r)) = at.and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r))) else {
+                return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
+            };
+            let after: Vec<u32> = match &lv {
+                Some(l) => l.source[at..].to_vec(),
+                None => (at as u32..prog.len() as u32).collect(),
+            };
+            let source = std::iter::repeat_n(link::ADDED, r.preamble).chain(after).collect();
+            a.job_first = line;
+            a.sent_line = line;
+            let _ = tx.send(Cmd::StartJob(JobLines { lines: r.lines, source }));
+            a.job_starting = true;
+            match travel(a) {
+                Travel::NoHoming => set_msg(ui, NO_HOMING_NOTICE, true),
+                _ => set_msg(ui, &format!("Reprise à la ligne {n}"), false),
+            }
+        }
+        Action::ResumeToolChange => {
+            let _ = tx.send(Cmd::ResumeJob);
+        }
+        Action::ProbeGrid { .. } | Action::CheckFlatness { .. } => {
+            let grid = matches!(action, Action::ProbeGrid { .. });
+            let prog = if grid {
+                autolevel::start_grid(a)?
+            } else {
+                autolevel::start_flatness(a)?
+            };
+            let _ = tx.send(Cmd::StartJob(prog.into()));
+            a.job_starting = true;
+            let what = if grid {
+                "Palpage de la grille"
+            } else {
+                "Contrôle de planéité"
+            };
+            set_msg(
+                ui,
+                &format!("{what} en cours : pince sur le cuivre, main près de l'arrêt d'urgence"),
+                false,
+            );
+        }
+        Action::SetLeveling { on } => {
+            if on && autolevel::valid_map(a).is_none() {
+                return Err(match a.map {
+                    None => "Aucune carte : palpe d'abord la grille".into(),
+                    Some(_) => "Carte faite avec une autre origine X/Y : refais la grille".to_string(),
+                });
+            }
+            a.level_on = on;
+        }
+        Action::Surfacing => {
+            let s = a.settings.surfacing();
+            let prog = s.program()?;
+            let dir = files::Roots::from_env().gcodes;
+            let path = dir.join(s.file_name());
+            std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&path, prog.join("\n") + "\n"))
+                .map_err(|e| format!("Programme de surfaçage non écrit : {e}"))?;
+            a.files_rev += 1;
+            load_file(ui, a, path)?;
+            refresh_files(ui, a);
+            ui.set_page(2);
+            set_msg(
+                ui,
+                &format!(
+                    "{} créé et chargé : vérifie la vue 3D, puis zéro X/Y au coin avant gauche et Z0 sur le point le plus haut",
+                    s.file_name()
+                ),
+                false,
+            );
+        }
+        Action::ClearMap => {
+            a.map = None;
+            a.level_on = false;
+            let _ = std::fs::remove_file(autolevel::map_path());
+        }
+        Action::SetSetting { field, value } => {
+            let (lo, hi) = setting_range(field);
+            if !(lo..=hi).contains(&value) {
+                return Err(format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)));
+            }
+            let s = &mut a.settings;
+            *match field {
+                SettingField::Plate => &mut s.plate,
+                SettingField::Depth => &mut s.depth,
+                SettingField::Feed => &mut s.feed,
+                SettingField::Retract => &mut s.retract,
+                SettingField::Spindle => &mut s.spindle,
+                SettingField::GridStep => &mut s.grid_step,
+                SettingField::GridMargin => &mut s.grid_margin,
+                SettingField::SurfX => &mut s.surf_x,
+                SettingField::SurfY => &mut s.surf_y,
+                SettingField::SurfTool => &mut s.surf_tool,
+                SettingField::SurfOverlap => &mut s.surf_overlap,
+                SettingField::SurfDepth => &mut s.surf_depth,
+                SettingField::SurfPass => &mut s.surf_pass,
+                SettingField::SurfFeed => &mut s.surf_feed,
+            } = value;
+            apply_settings(ui, &a.settings);
+            match a.settings.save() {
+                Ok(()) => set_msg(ui, "Réglage enregistré", false),
+                Err(e) => set_msg(ui, &format!("Réglage non enregistré : {e}"), true),
+            }
+        }
+        Action::SetMacros { macros } => {
+            let macros: Vec<(String, Vec<String>)> = macros
+                .into_iter()
+                .map(|m| {
+                    let cmds = m
+                        .commands
+                        .iter()
+                        .map(|c| c.trim().to_string())
+                        .filter(|c| !c.is_empty());
+                    (m.name.trim().to_string(), cmds.collect())
+                })
+                .collect();
+            settings::save_macros(&macros).map_err(|e| format!("Macros non enregistrées : {e}"))?;
+            a.macros = macros;
+            show_macros(ui, &a.macros);
+        }
+    }
+    if origin == Origin::Web {
+        set_msg(ui, &format!("Depuis le PC : {label}"), false);
+    }
+    Ok(())
+}
+
+/// Arrêt du système. `deploy/deployer.ps1` autorise cette seule commande sans mot de passe (sudoers).
+pub(super) fn power_off() -> Result<(), String> {
+    if cfg!(not(target_os = "linux")) {
+        return Err("Extinction possible seulement sur le CB1".into());
+    }
+    let status = std::process::Command::new("sudo")
+        .args(["-n", "/usr/bin/systemctl", "poweroff"])
+        .status()
+        .map_err(|e| format!("Extinction impossible : {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Extinction refusée : droit absent sur le CB1 (refaire le déploiement)".into())
+    }
+}

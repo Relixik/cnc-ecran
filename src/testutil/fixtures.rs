@@ -1,7 +1,7 @@
 //! Generated G-code test files in the user's format: GRBL, G21 G90, G0/G1 only, G1 segments of 1 mm at most,
 //! comments in parentheses, M3 S… / M5, G4 P3 at start. Origin X0 Y0 at the front-left corner, Z0 on the surface.
 
-use crate::grbl::clean_gcode_line;
+use crate::machine::grbl::clean_gcode_line;
 
 fn header(out: &mut Vec<String>, name: &str) {
     out.push(format!("({name})"));
@@ -87,7 +87,7 @@ pub fn cleaned(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toolpath::parse;
+    use crate::job::toolpath::parse;
 
     #[test]
     fn pcb_isolation_cuts_3300_mm_in_1_mm_segments() {

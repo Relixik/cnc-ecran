@@ -3,10 +3,14 @@
 
 use std::path::PathBuf;
 
-use crate::heightmap::{self, Grid, LEVEL_LIMIT, Map, ProbeParams, SPREAD_WARN};
-use crate::level::{self, Leveled};
+use crate::job::toolpath;
+use crate::leveling::heightmap::{self, Grid, LEVEL_LIMIT, Map, ProbeParams, SPREAD_WARN};
+use crate::leveling::level::{self, Leveled};
 use crate::settings::{self, fmt_num};
-use crate::{App, fmt_ago, limits_text, toolpath, travel, unix_now};
+
+use super::App;
+use super::format::{fmt_ago, unix_now};
+use super::job::{limits_text, travel};
 
 pub enum RunKind {
     Grid(Grid),

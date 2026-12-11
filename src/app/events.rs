@@ -1,0 +1,474 @@
+//! Boucle d'événements GRBL sur le thread de l'interface : événements de la liaison, demandes du web, avancement
+//! de l'usinage, connexion automatique.
+
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
+
+use super::autolevel;
+use crate::actions::Origin;
+use crate::job::toolpath;
+use crate::machine::grbl::{self, Kind};
+use crate::machine::link::{self, Cmd, Ev, SIM_PORT, rt};
+use crate::settings::fmt_num;
+use crate::web::WebReq;
+use crate::{AppWindow, AxisInfo, ConsoleLine};
+
+use super::file_list::{record_history, refresh_files};
+use super::format::{fmt_duration, unix_now};
+use super::job::{clear_resume, job_info, limits_problem, save_resume, sent_lines, tool_change_text};
+use super::path_view::render_path;
+use super::perform::perform;
+use super::publish::{connected_msg, probe_summary, publish, set_msg};
+use super::settings_view::settings_rows;
+use super::{App, AppRef};
+
+const CONSOLE_MAX: usize = 300;
+
+/// Lance le minuteur qui vide les canaux GRBL et web sur le thread de l'interface. Garder le minuteur renvoyé.
+pub fn start(
+    ui: &AppWindow,
+    app: &AppRef,
+    rx: Receiver<Ev>,
+    web_rx: Receiver<WebReq>,
+    refresh_ports: impl Fn() + 'static,
+) -> Timer {
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(30), {
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            tick(&ui, &app, &rx, &web_rx, &refresh_ports);
+        }
+    });
+    timer
+}
+
+fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebReq>, refresh_ports: &dyn Fn()) {
+    let mut a = app.borrow_mut();
+    let files_dirty = a
+        .shared
+        .lock()
+        .map(|mut s| std::mem::take(&mut s.files_dirty))
+        .unwrap_or(false);
+    if files_dirty {
+        refresh_files(ui, &mut a);
+    }
+    // Demandes du navigateur : mêmes garde-fous que l'écran.
+    while let Ok(r) = web_rx.try_recv() {
+        let res = perform(ui, &mut a, r.action, Origin::Web).map(|()| a.load_id);
+        let _ = r.reply.send(res);
+    }
+
+    if a.jog_guard.expired(Instant::now()) {
+        let _ = a.tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+        set_msg(ui, "Déplacement arrêté : le navigateur ne répond plus", true);
+    }
+
+    while let Ok(ev) = rx.try_recv() {
+        on_event(ui, &mut a, ev);
+    }
+    track_job(ui, &mut a);
+    refresh_panels(ui, &mut a);
+
+    // Branchement à chaud : connexion automatique à l'unique port USB détecté.
+    let due = !a.connected && a.auto_connect && a.last_scan.elapsed() > Duration::from_secs(3);
+    if due {
+        a.last_scan = Instant::now();
+    }
+    drop(a);
+    if due {
+        auto_connect(ui, app, refresh_ports);
+    }
+}
+
+fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
+    match ev {
+        Ev::Connected(p) => {
+            a.connected = true;
+            ui.set_connected(true);
+            ui.set_port_name(p.clone().into());
+            let (text, error) = connected_msg(a.pending_resume.as_ref(), a.job.is_some(), a.web_error.as_deref(), &p);
+            set_msg(ui, &text, error);
+        }
+        Ev::Homing(h) => a.homing = h,
+        Ev::Disconnected(why) => {
+            a.connected = false;
+            a.homed = [false; 3];
+            a.homing = false;
+            a.limit_alarm = false;
+            a.wcs.clear();
+            a.job_starting = false;
+            a.jog_guard.stop();
+            a.wpos = None;
+            a.has_wco = false;
+            a.path_dirty = true;
+            a.state.clear();
+            ui.set_connected(false);
+            ui.set_state_kind(Kind::Disconnected as i32);
+            ui.set_state_text("Déconnecté".into());
+            match why {
+                Some(e) => set_msg(ui, &e, true),
+                None => set_msg(ui, "Déconnecté", false),
+            }
+        }
+        Ev::Status(st) => {
+            if std::mem::take(&mut a.after_boot) && st.state.starts_with("Alarm") {
+                a.homed = [false; 3];
+            }
+            if let Some(w) = st.wco {
+                a.wco = w;
+                a.has_wco = true;
+            }
+            let (m, w) = match (st.mpos, st.wpos) {
+                (Some(m), _) => (m, m.sub(a.wco)),
+                (None, Some(w)) => (w.add(a.wco), w),
+                _ => return,
+            };
+            let axes: Vec<AxisInfo> = [("X", m.x, w.x), ("Y", m.y, w.y), ("Z", m.z, w.z)]
+                .into_iter()
+                .map(|(n, mv, wv)| AxisInfo {
+                    name: n.into(),
+                    work: format!("{wv:.3}").into(),
+                    machine: format!("{mv:.3}").into(),
+                })
+                .collect();
+            ui.set_axes(ModelRc::new(VecModel::from(axes)));
+            a.wpos = Some([w.x as f32, w.y as f32, w.z as f32]);
+            a.mpos = [m.x as f32, m.y as f32, m.z as f32];
+            ui.set_state_kind(grbl::state_kind(&st.state) as i32);
+            ui.set_state_text(grbl::state_label(&st.state).into());
+            ui.set_feed_text(format!("{:.0}", st.feed.unwrap_or(0.0)).into());
+            ui.set_spindle_text(format!("{:.0}", st.spindle.unwrap_or(0.0)).into());
+            ui.set_probe_contact(st.pins.as_deref().is_some_and(|p| p.contains('P')));
+            a.pins = st.pins.unwrap_or_default();
+            ui.set_pins(a.pins.clone().into());
+            ui.set_check_mode(st.state == "Check");
+            if let Some((f, r, s)) = st.ov {
+                ui.set_ov_rapid(format!("{r}%").into());
+                ui.set_ov_feed(format!("{f}%").into());
+                ui.set_ov_spindle(format!("{s}%").into());
+            }
+            if a.state.starts_with("Alarm") && !st.state.starts_with("Alarm") {
+                set_msg(ui, "Alarme levée", false);
+            }
+            a.state = st.state;
+        }
+        Ev::Welcome => {
+            a.after_boot = true;
+            a.limit_alarm = false;
+        }
+        Ev::Modal(words) => {
+            if let Some(w) = words
+                .iter()
+                .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(&w.as_str()))
+            {
+                ui.set_wcs(w.as_str().into());
+                a.wcs = w.clone();
+            }
+            ui.set_spindle_running(words.iter().any(|w| w == "M3" || w == "M4"));
+        }
+        Ev::Setting(n, v) => {
+            let num = v.trim().parse::<f32>().ok();
+            match (n, num) {
+                (23, Some(d)) => {
+                    a.homing_dir = d as u32;
+                    a.path_dirty = true;
+                }
+                (110..=112 | 120..=122, Some(r)) => {
+                    if n < 120 {
+                        a.rates[(n - 110) as usize] = r;
+                    } else {
+                        a.accel[(n - 120) as usize] = r;
+                    }
+                    if !a.tp.is_empty() {
+                        a.est = a.tp.remaining_times(a.rates, a.accel);
+                        ui.set_loaded_info(job_info(a).into());
+                    }
+                }
+                (130..=132, Some(t)) => {
+                    a.travel[(n - 130) as usize] = Some(t);
+                    a.renderer.invalidate();
+                    a.path_dirty = true;
+                }
+                _ => {}
+            }
+            a.grbl_settings.insert(n, v);
+            ui.set_grbl_settings(settings_rows(&a.grbl_settings));
+        }
+        Ev::Probe(p, touched) => {
+            // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
+            if !autolevel::on_probe(a, p, touched) {
+                a.probe = Some((
+                    Instant::now(),
+                    if touched { Ok(p[2]) } else { Err("aucun contact".into()) },
+                ));
+                if touched {
+                    set_msg(ui, "Palpage réussi : zéro Z réglé sur le dessus de la plaque", false);
+                } else {
+                    set_msg(ui, "Palpage : aucun contact", true);
+                }
+            }
+        }
+        Ev::Console { text, out } => {
+            let kind = if out {
+                1
+            } else if text.starts_with("Erreur") || text.starts_with("Alarme") {
+                2
+            } else {
+                0
+            };
+            if let Ok(mut s) = a.shared.lock() {
+                s.push_console(text.clone(), kind as u8);
+            }
+            a.console.push(ConsoleLine {
+                text: text.into(),
+                kind,
+            });
+            if a.console.row_count() > CONSOLE_MAX {
+                a.console.remove(0);
+            }
+        }
+        Ev::Alarm(n) => {
+            if matches!(n, 1 | 2) {
+                a.limit_alarm = true;
+                // Le reset de l'alarme coupe la broche, et `$G` reste sans réponse jusqu'au RESET.
+                ui.set_spindle_running(false);
+            }
+            // Sauf échec de palpage, une alarme fait perdre la position.
+            if !matches!(n, 4 | 5) {
+                a.homed = [false; 3];
+            }
+            // 4 et 5 : échecs de palpage (sonde déjà en contact, ou rien touché sur la descente).
+            if (n == 4 || n == 5) && a.probe_run.is_none() {
+                let why = if n == 4 {
+                    "la sonde touchait déjà au départ".to_string()
+                } else {
+                    format!("aucun contact sur {} mm de descente", fmt_num(a.settings.depth))
+                };
+                a.probe = Some((Instant::now(), Err(why)));
+            }
+            set_msg(ui, &grbl::alarm_text(n), true);
+        }
+        Ev::Error(n) => {
+            if !a.job_running {
+                set_msg(ui, &grbl::error_text(n), true);
+            }
+        }
+        Ev::JobStarted(_) if a.probe_run.is_some() => {
+            a.job_running = true;
+            a.job_starting = false;
+            ui.set_job_running(true);
+        }
+        Ev::JobStarted(total) => {
+            a.job_running = true;
+            a.job_starting = false;
+            a.stop_requested = false;
+            a.job_started_at = unix_now();
+            a.job_id += 1;
+            a.job_start = Some(Instant::now());
+            a.job_end = None;
+            a.progress = (0, total);
+            // Le premier trajet part de la position réelle de la fraise.
+            if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
+                a.tp = toolpath::parse_from(lines, w);
+                a.est = a.tp.remaining_times(a.rates, a.accel);
+            }
+            // Reprise : tout ce qui précède la ligne de départ est déjà usiné.
+            let first = a.job_first;
+            a.exec_seg = a.tp.segs.iter().position(|s| s.line as usize >= first).unwrap_or(0);
+            a.renderer.invalidate();
+            ui.set_locked(true);
+            ui.set_job_running(true);
+            ui.set_page(2);
+            set_msg(ui, "Usinage en cours", false);
+        }
+        Ev::JobProgress { .. } if a.probe_run.is_some() => {}
+        Ev::JobProgress { acked, total, line } => {
+            a.progress = (acked, total);
+            a.sent_line = line;
+        }
+        Ev::Homed { z_only } => {
+            if z_only {
+                a.homed[2] = true;
+            } else {
+                a.homed = [true; 3];
+            }
+            a.renderer.invalidate();
+            a.path_dirty = true;
+        }
+        Ev::ToolChange { tool, line } => {
+            let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
+            ui.set_job_suspended(true);
+            ui.set_tool_change_text(tool_change_text(tool, line).into());
+            ui.set_page(2);
+            set_msg(ui, &format!("Changement d'outil : installez l'outil {t}"), false);
+        }
+        Ev::JobResumed => {
+            ui.set_job_suspended(false);
+            set_msg(ui, "Usinage repris", false);
+        }
+        Ev::JobDone | Ev::JobAborted(_) if a.probe_run.is_some() => {
+            a.job_running = false;
+            ui.set_job_running(false);
+            let end = match ev {
+                Ev::JobAborted(why) => Err(why),
+                _ => Ok(()),
+            };
+            let (text, error) = autolevel::finish(a, end);
+            set_msg(ui, &text, error);
+        }
+        Ev::JobDone => {
+            a.job_running = false;
+            a.exec_seg = a.tp.segs.len();
+            ui.set_locked(false);
+            a.resume_hint = None;
+            a.pending_resume = None;
+            clear_resume();
+            ui.set_job_suspended(false);
+            a.job_end = Some(Instant::now());
+            ui.set_job_running(false);
+            let t = a.job_start.map(|s| fmt_duration(s.elapsed())).unwrap_or_default();
+            set_msg(ui, &format!("Usinage terminé en {t}"), false);
+            record_history(a, "terminé", "", None);
+        }
+        Ev::JobAborted(why) => {
+            a.job_running = false;
+            ui.set_locked(false);
+            let line =
+                a.tp.segs
+                    .get(a.exec_seg)
+                    .map(|s| s.line as usize)
+                    .unwrap_or(a.job_first);
+            a.resume_hint = Some(line);
+            if let Some(p) = a.job_path.clone() {
+                save_resume(&p, line);
+                a.pending_resume = Some((p, line));
+            }
+            ui.set_job_suspended(false);
+            a.job_end = Some(Instant::now());
+            ui.set_job_running(false);
+            set_msg(
+                ui,
+                &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1),
+                true,
+            );
+            let result = if a.stop_requested { "arrêté" } else { "interrompu" };
+            record_history(a, result, &why, Some(line + 1));
+        }
+    }
+}
+
+/// Où en est la fraise sur le parcours (GRBL accepte les lignes en avance), point de reprise et avancement affiché.
+fn track_job(ui: &AppWindow, a: &mut App) {
+    if a.job_running && a.probe_run.is_none() {
+        let sent = sent_lines(a);
+        if let Some(t) = a.wpos
+            && let Some(i) = a.tp.locate(t, a.exec_seg, sent)
+        {
+            a.exec_seg = i;
+        }
+        // Mémorise régulièrement où on en est, pour reprendre après une coupure.
+        let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(0);
+        if a.last_resume_save.0.elapsed() > Duration::from_secs(2) && a.last_resume_save.1 != line {
+            if let Some(p) = a.job_path.clone() {
+                save_resume(&p, line);
+            }
+            a.last_resume_save = (Instant::now(), line);
+        }
+    }
+    if (a.job_running || a.progress.1 > 0) && a.probe_run.is_none() {
+        let done = sent_lines(a);
+        let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(a.progress.1);
+        let frac = if !a.tp.is_empty() {
+            a.tp.fraction(a.exec_seg)
+        } else if total > 0 {
+            done as f32 / total as f32
+        } else {
+            0.0
+        };
+        ui.set_progress(frac.min(1.0));
+        let elapsed = match (a.job_start, a.job_end) {
+            (Some(s), Some(e)) => e - s,
+            (Some(s), None) => s.elapsed(),
+            _ => Duration::ZERO,
+        };
+        ui.set_progress_lines(format!("{done} / {total}").into());
+        ui.set_progress_elapsed(fmt_duration(elapsed).into());
+        let left = if a.job_running && done >= total && frac >= 0.99 {
+            "fin des mouvements…".to_string()
+        } else if !a.job_running && a.job_end.is_some() && !a.tp.is_empty() && a.exec_seg >= a.tp.segs.len() {
+            "terminé".to_string()
+        } else if a.job_running && !a.est.is_empty() {
+            // Estimation corrigée par la vitesse réellement observée depuis le début.
+            let start_seg =
+                a.tp.segs
+                    .iter()
+                    .position(|s| s.line as usize >= a.job_first)
+                    .unwrap_or(0);
+            let left = a.est[a.exec_seg.min(a.est.len() - 1)];
+            let done_est = a.est[start_seg] - left;
+            let ratio = if done_est > 5.0 {
+                (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0)
+            } else {
+                1.0
+            };
+            format!("≈ {}", fmt_duration(Duration::from_secs_f32(left * ratio)))
+        } else {
+            "-".to_string()
+        };
+        ui.set_progress_left(left.into());
+    }
+}
+
+fn refresh_panels(ui: &AppWindow, a: &mut App) {
+    let warn = if a.job_running {
+        String::new()
+    } else {
+        limits_problem(a)
+    };
+    if warn != a.job_warning {
+        ui.set_job_warning(warn.clone().into());
+        a.job_warning = warn;
+    }
+    if ui.get_page() == 2 {
+        render_path(ui, a);
+    }
+    if ui.get_page() == 5 {
+        let (text, kind) = probe_summary(a.probe.as_ref());
+        ui.set_probe_result(text.into());
+        ui.set_probe_result_kind(kind);
+    }
+    let level = autolevel::panel(a);
+    ui.set_level_zone(level.zone.into());
+    ui.set_level_map(level.map.into());
+    ui.set_level_map_kind(level.kind);
+    ui.set_level_run(level.run.into());
+    ui.set_level_flat(a.flat_text.clone().into());
+    ui.set_level_on(a.level_on);
+    ui.set_level_badge(autolevel::badge(a).into());
+    publish(ui, a);
+}
+
+fn auto_connect(ui: &AppWindow, app: &AppRef, refresh_ports: &dyn Fn()) {
+    let real = link::list_ports();
+    let target = std::env::var("CNC_PORT").ok().or_else(|| match real.len() {
+        1 => Some(real[0].clone()),
+        0 if cfg!(not(target_os = "linux")) => Some(SIM_PORT.to_string()),
+        _ => None,
+    });
+    refresh_ports();
+    let a = app.borrow();
+    match target {
+        Some(p) => {
+            let _ = a.tx.send(Cmd::Connect(p));
+        }
+        None if real.is_empty() => {
+            if !ui.get_message_error() {
+                set_msg(ui, "Branchez la CNC en USB : connexion automatique", false);
+            }
+        }
+        None => set_msg(ui, "Plusieurs ports USB : choisissez dans l'onglet Machine", false),
+    }
+}

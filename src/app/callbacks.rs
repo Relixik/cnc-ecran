@@ -1,0 +1,578 @@
+//! Rappels de l'écran, une fonction par page ou zone.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
+
+use crate::actions::Action;
+use crate::job::files;
+use crate::job::toolpath;
+use crate::machine::link::{self, SIM_PORT, rt};
+use crate::settings::fmt_num;
+use crate::{AppWindow, ConsoleLine};
+
+use super::AppRef;
+use super::file_list::{file_detail, file_preview, gcodes_relative, refresh_files};
+use super::perform::{free_step, jog_params, power_off, screen_act, screen_command};
+use super::publish::set_msg;
+use super::settings_view::{edit_title, setting_field, surf_values};
+
+/// Modèle de la console de l'écran, avec le filtre « masquer ok ».
+pub fn console(ui: &AppWindow) -> Rc<VecModel<ConsoleLine>> {
+    let console = Rc::new(VecModel::<ConsoleLine>::default());
+    let hide_ok = Rc::new(std::cell::Cell::new(false));
+    let shown = Rc::new(slint::FilterModel::new(console.clone(), {
+        let hide_ok = hide_ok.clone();
+        move |l: &ConsoleLine| !(hide_ok.get() && l.kind == 0 && l.text == "ok")
+    }));
+    ui.set_console(ModelRc::from(shown.clone()));
+    ui.on_toggle_hide_ok({
+        let (weak, hide_ok) = (ui.as_weak(), hide_ok.clone());
+        move || {
+            hide_ok.set(!hide_ok.get());
+            if let Some(ui) = weak.upgrade() {
+                ui.set_hide_ok(hide_ok.get());
+            }
+            shown.reset();
+        }
+    });
+    console
+}
+
+/// Chaque bouton de l'écran passe par `perform` (mêmes garde-fous que le web).
+fn actor(ui: &AppWindow, app: &AppRef) -> impl Fn(Action) -> bool + Clone + 'static {
+    let (app, weak) = (app.clone(), ui.as_weak());
+    move |action: Action| -> bool { weak.upgrade().is_some_and(|ui| screen_act(&ui, &app, action)) }
+}
+
+/// Branche tous les rappels de l'écran ; renvoie le rafraîchissement des ports, utilisé aussi par la connexion
+/// automatique.
+pub fn wire(ui: &AppWindow, app: &AppRef) -> impl Fn() + Clone + 'static {
+    let refresh_ports = ports(ui, app);
+    commands(ui, app);
+    keypad(ui, app);
+    jog(ui, app);
+    probing(ui, app);
+    file_pages(ui, app);
+    path_view(ui, app);
+    refresh_ports
+}
+
+fn ports(ui: &AppWindow, app: &AppRef) -> impl Fn() + Clone + 'static {
+    let refresh_ports = {
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut ports = link::list_ports();
+            ports.push(SIM_PORT.to_string());
+            let model: Vec<SharedString> = ports.iter().map(|p| p.into()).collect();
+            ui.set_ports(ModelRc::new(VecModel::from(model)));
+            if ui.get_selected_port() as usize >= ports.len() {
+                ui.set_selected_port(0);
+            }
+            app.borrow_mut().ports = ports;
+        }
+    };
+    refresh_ports();
+    ui.on_refresh_ports(refresh_ports.clone());
+    let act = actor(ui, app);
+    ui.on_connect({
+        let (app, act) = (app.clone(), act.clone());
+        move |i| {
+            let port = app.borrow().ports.get(i as usize).cloned();
+            if let Some(port) = port {
+                act(Action::Connect { port });
+            }
+        }
+    });
+    ui.on_disconnect({
+        let act = act.clone();
+        move || {
+            act(Action::Disconnect);
+        }
+    });
+    refresh_ports
+}
+
+fn commands(ui: &AppWindow, app: &AppRef) {
+    let act = actor(ui, app);
+    ui.on_command({
+        let act = act.clone();
+        move |s| {
+            act(screen_command(&s));
+        }
+    });
+    ui.on_resume_job({
+        let act = act.clone();
+        move || {
+            act(Action::ResumeToolChange);
+        }
+    });
+    ui.on_spindle_on({
+        let act = act.clone();
+        move |cw| {
+            act(Action::SpindleOn { cw });
+        }
+    });
+    ui.on_run_macro({
+        let act = act.clone();
+        move |i| {
+            act(Action::Macro {
+                index: i as usize,
+                name: None,
+            });
+        }
+    });
+    ui.on_realtime({
+        let act = act.clone();
+        move |b| {
+            act(match b as u8 {
+                rt::RESET => Action::Reset,
+                rt::JOG_CANCEL => Action::JogStop,
+                byte => Action::Override { byte },
+            });
+        }
+    });
+    ui.on_pause({
+        let act = act.clone();
+        move || {
+            act(Action::Pause);
+        }
+    });
+    ui.on_resume({
+        let act = act.clone();
+        move || {
+            act(Action::Resume);
+        }
+    });
+    ui.on_stop({
+        let (weak, act) = (ui.as_weak(), act.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            // Écran verrouillé pendant l'usinage : STOP devient PAUSE (le web n'est pas concerné).
+            if ui.get_locked() {
+                if act(Action::Pause) {
+                    set_msg(&ui, "Pause. Maintiens DÉVERROUILLER pour arrêter ou reprendre.", false);
+                }
+            } else {
+                act(Action::Stop);
+            }
+        }
+    });
+    ui.on_locked_touch({
+        let weak = ui.as_weak();
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            set_msg(
+                &ui,
+                "Écran verrouillé : maintiens DÉVERROUILLER (en haut). PAUSE et STOP restent actifs.",
+                false,
+            )
+        }
+    });
+    ui.on_clear_console({
+        let app = app.clone();
+        move || app.borrow().console.set_vec(Vec::new())
+    });
+}
+
+fn keypad(ui: &AppWindow, app: &AppRef) {
+    let act = actor(ui, app);
+    ui.on_edit({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |target| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            let s = &a.settings;
+            let current = match target {
+                1 => fmt_num(s.plate),
+                2 => fmt_num(s.depth),
+                3 => fmt_num(s.feed),
+                4 => fmt_num(s.retract),
+                5 => fmt_num(s.spindle),
+                6 => fmt_num(s.grid_step),
+                7 => fmt_num(s.grid_margin),
+                50..=56 => fmt_num(surf_values(s)[(target - 50) as usize]),
+                30 => (a.resume_hint.unwrap_or(0) + 1).to_string(),
+                40 => ui.get_custom_step().to_string(),
+                41 => ui.get_z_custom_step().to_string(),
+                _ => String::new(),
+            };
+            a.keypad_target = target;
+            a.keypad_load = a.load_id;
+            a.keypad_value = current.clone();
+            a.keypad_fresh = true;
+            ui.set_keypad_title(edit_title(target).into());
+            ui.set_keypad_value(current.into());
+            ui.set_keypad_alpha(target == 20);
+            ui.set_keypad_open(true);
+        }
+    });
+    ui.on_keypad_key({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |k| {
+            let mut a = app.borrow_mut();
+            let fresh = std::mem::replace(&mut a.keypad_fresh, false);
+            if fresh && !matches!(k.as_str(), "⌫" | "C") {
+                a.keypad_value.clear();
+            }
+            match k.as_str() {
+                "⌫" => {
+                    a.keypad_value.pop();
+                }
+                "C" => a.keypad_value.clear(),
+                "␣" => a.keypad_value.push(' '),
+                k => {
+                    let max = if a.keypad_target == 20 { 70 } else { 12 };
+                    if a.keypad_value.len() < max {
+                        a.keypad_value.push_str(k);
+                    }
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_keypad_value(a.keypad_value.clone().into());
+            }
+        }
+    });
+    ui.on_keypad_cancel({
+        let weak = ui.as_weak();
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                ui.set_keypad_open(false);
+            }
+        }
+    });
+    ui.on_keypad_ok({
+        let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let (target, text, load) = {
+                let a = app.borrow();
+                (a.keypad_target, a.keypad_value.trim().to_string(), a.keypad_load)
+            };
+            if let 40 | 41 = target {
+                match free_step(&text) {
+                    Ok(v) if target == 40 => {
+                        ui.set_custom_step(fmt_num(v).into());
+                        ui.set_step_index(-1);
+                    }
+                    Ok(v) => {
+                        ui.set_z_custom_step(fmt_num(v).into());
+                        ui.set_z_step_index(-1);
+                    }
+                    Err(e) => return set_msg(&ui, &e, true),
+                }
+                return ui.set_keypad_open(false);
+            }
+            let action = match target {
+                20 => Action::Mdi { line: text },
+                30 => Action::ResumeAt {
+                    line: text.parse::<usize>().unwrap_or(0).saturating_sub(1),
+                    load,
+                },
+                _ => {
+                    let Ok(value) = text.parse::<f64>() else {
+                        set_msg(&ui, &format!("Valeur invalide : « {text} »"), true);
+                        return;
+                    };
+                    match (target, setting_field(target)) {
+                        (_, Some(field)) => Action::SetSetting { field, value },
+                        (10..=12, _) => Action::SetWork {
+                            axis: ['X', 'Y', 'Z'][(target - 10) as usize],
+                            value,
+                        },
+                        _ => return,
+                    }
+                }
+            };
+            if act(action) {
+                ui.set_keypad_open(false);
+            }
+        }
+    });
+}
+
+fn jog(ui: &AppWindow, app: &AppRef) {
+    let act = actor(ui, app);
+    ui.on_jog({
+        let (weak, act) = (ui.as_weak(), act.clone());
+        move |dx, dy, dz| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (step, feed) = jog_params(&ui, dz != 0);
+            act(Action::Jog {
+                dx: dx as i8,
+                dy: dy as i8,
+                dz: dz as i8,
+                step,
+                feed,
+            });
+        }
+    });
+    ui.on_jog_start({
+        let (weak, act) = (ui.as_weak(), act.clone());
+        move |dx, dy, dz| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (_, feed) = jog_params(&ui, dz != 0);
+            act(Action::JogStart {
+                dx: dx as i8,
+                dy: dy as i8,
+                dz: dz as i8,
+                feed,
+            });
+        }
+    });
+    ui.on_jog_z({
+        let (weak, act) = (ui.as_weak(), act.clone());
+        move |dz, step| {
+            let Some(ui) = weak.upgrade() else { return };
+            let (_, feed) = jog_params(&ui, true);
+            act(Action::Jog {
+                dx: 0,
+                dy: 0,
+                dz: dz as i8,
+                step: f64::from(step),
+                feed,
+            });
+        }
+    });
+    ui.on_jog_stop({
+        let act = act.clone();
+        move || {
+            act(Action::JogStop);
+        }
+    });
+}
+
+fn probing(ui: &AppWindow, app: &AppRef) {
+    let act = actor(ui, app);
+    // Palpage Z : séquence de CNCjs avec les réglages mémorisés.
+    ui.on_probe_z({
+        let act = act.clone();
+        move || {
+            act(Action::Probe);
+        }
+    });
+    ui.on_probe_grid({
+        let (app, act) = (app.clone(), act.clone());
+        move || {
+            let load = app.borrow().load_id;
+            act(Action::ProbeGrid { load });
+        }
+    });
+    ui.on_check_flatness({
+        let (app, act) = (app.clone(), act.clone());
+        move || {
+            let load = app.borrow().load_id;
+            act(Action::CheckFlatness { load });
+        }
+    });
+    ui.on_set_leveling({
+        let act = act.clone();
+        move |on| {
+            act(Action::SetLeveling { on });
+        }
+    });
+    ui.on_make_surfacing({
+        let act = act.clone();
+        move || {
+            act(Action::Surfacing);
+        }
+    });
+    ui.on_clear_map({
+        let act = act.clone();
+        move || {
+            act(Action::ClearMap);
+        }
+    });
+}
+
+fn file_pages(ui: &AppWindow, app: &AppRef) {
+    let act = actor(ui, app);
+    refresh_files(ui, &mut app.borrow_mut());
+    ui.on_refresh_files({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                refresh_files(&ui, &mut app.borrow_mut());
+            }
+        }
+    });
+
+    ui.on_load_file({
+        let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
+        move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            if ui.get_files_root() != 2 {
+                let path = app.borrow().files.get(i as usize).cloned();
+                if let Some(path) = path {
+                    act(Action::LoadFile { path });
+                }
+                return;
+            }
+            let Some(record) = app.borrow().history.get(i as usize).cloned() else {
+                return;
+            };
+            // Le chemin vient d'un fichier texte : il doit rester dans les dossiers G-code.
+            let Some(path) = files::inside_roots(&files::Roots::from_env(), Path::new(&record.path)) else {
+                set_msg(&ui, "Fichier introuvable dans les dossiers G-code", true);
+                return;
+            };
+            if act(Action::LoadFile { path }) && record.result != "terminé" {
+                app.borrow_mut().resume_hint = record.line.map(|l| l.saturating_sub(1));
+            }
+        }
+    });
+    ui.on_select_file({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            let a = app.borrow();
+            let detail = match (ui.get_files_root(), a.files.get(i as usize), a.history.get(i as usize)) {
+                (2, _, Some(r)) => {
+                    let why = if r.reason.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" : {}", r.reason)
+                    };
+                    format!("{}{why}", r.path)
+                }
+                (_, Some(p), _) => file_detail(p, a.rates, a.accel),
+                _ => String::new(),
+            };
+            ui.set_selected_detail(detail.into());
+            let path = match ui.get_files_root() {
+                2 => a.history.get(i as usize).map(|r| PathBuf::from(&r.path)),
+                _ => a.files.get(i as usize).cloned(),
+            };
+            let img = path.and_then(|p| file_preview(&p, 300, 220));
+            ui.set_preview_image(img.map(slint::Image::from_rgb8).unwrap_or_default());
+        }
+    });
+    ui.on_power_off({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if app.borrow().job_running {
+                set_msg(&ui, "Impossible pendant un usinage", true);
+                return;
+            }
+            match power_off() {
+                Ok(()) => set_msg(&ui, "Extinction du CB1… attendez que l'écran s'éteigne", false),
+                Err(e) => set_msg(&ui, &e, true),
+            }
+        }
+    });
+    ui.on_delete_file({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            let Some(path) = a.files.get(i as usize).cloned().filter(|_| ui.get_files_root() == 0) else {
+                return;
+            };
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            let r = gcodes_relative(&path)
+                .ok_or_else(|| "Fichier hors du dossier gcodes".to_string())
+                .and_then(|rel| {
+                    // Le chargé est protégé : LANCER l'usinerait encore.
+                    let busy = a.shared.lock().ok().and_then(|s| s.job_file.clone());
+                    files::delete(&files::Roots::from_env(), files::Root::Gcodes, &rel, busy.as_deref())
+                });
+            match r {
+                Ok(()) => {
+                    set_msg(&ui, &format!("{name} supprimé"), false);
+                    refresh_files(&ui, &mut a);
+                }
+                Err(e) => set_msg(&ui, &e, true),
+            }
+        }
+    });
+    ui.on_show_bounds({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            let a = app.borrow();
+            if !a.job_bounds.is_empty()
+                && let Some(ui) = weak.upgrade()
+            {
+                set_msg(&ui, &format!("Bornes du programme : {}", a.job_bounds), false);
+            }
+        }
+    });
+    // Sur le CB1, systemd relance l'appli (Restart=always) ; sur le PC, elle se ferme.
+    ui.on_restart_app({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            if app.borrow().job_running {
+                if let Some(ui) = weak.upgrade() {
+                    set_msg(&ui, "Impossible pendant un usinage", true);
+                }
+                return;
+            }
+            std::process::exit(0);
+        }
+    });
+    ui.on_start_job({
+        let (app, act) = (app.clone(), act.clone());
+        move || {
+            let load = app.borrow().load_id;
+            act(Action::StartJob { load });
+        }
+    });
+}
+
+fn path_view(ui: &AppWindow, app: &AppRef) {
+    ui.on_path_size({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |w, h| {
+            let Some(ui) = weak.upgrade() else { return };
+            let sf = ui.window().scale_factor();
+            let px = ((w * sf).round().max(1.0) as u32, (h * sf).round().max(1.0) as u32);
+            let mut a = app.borrow_mut();
+            if a.path_px != px {
+                a.path_px = px;
+                a.path_fit = true;
+                a.path_dirty = true;
+            }
+        }
+    });
+    ui.on_path_preset({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let (yaw, pitch) = toolpath::PRESETS[i.clamp(0, 2) as usize];
+            let mut a = app.borrow_mut();
+            a.view.yaw = yaw;
+            a.view.pitch = pitch;
+            a.path_fit = true;
+            a.path_dirty = true;
+            if let Some(ui) = weak.upgrade() {
+                ui.set_path_view(i);
+            }
+        }
+    });
+    ui.on_path_zoom({
+        let app = app.clone();
+        move |f| {
+            let mut a = app.borrow_mut();
+            a.view.scale *= f;
+            a.view.pan = [a.view.pan[0] * f, a.view.pan[1] * f];
+            a.path_dirty = true;
+        }
+    });
+    ui.on_path_drag({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |dx, dy| {
+            let Some(ui) = weak.upgrade() else { return };
+            let sf = ui.window().scale_factor();
+            let mut a = app.borrow_mut();
+            if ui.get_path_pan_mode() == 1 {
+                a.view.pan[0] += dx * sf;
+                a.view.pan[1] += dy * sf;
+            } else {
+                a.view.yaw -= dx * 0.4;
+                a.view.pitch = (a.view.pitch + dy * 0.4).clamp(0.0, 90.0);
+            }
+            a.path_dirty = true;
+        }
+    });
+}

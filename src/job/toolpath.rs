@@ -2,7 +2,7 @@
 //! (projection orthographique, tracé anti-crénelé) dans une image RGB.
 //! Pas de GPU : tout est calculé au processeur, assez vite pour le CB1.
 
-use crate::gcode::words;
+use crate::job::gcode::words;
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::f32::consts::PI;
 

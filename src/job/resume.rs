@@ -4,8 +4,8 @@
 //! on remonte Z, on se place au-dessus du point de départ de la ligne choisie, on redescend
 //! doucement, puis on enchaîne la suite du programme.
 
-use crate::gcode::{Modal, g_word};
-use crate::toolpath::Toolpath;
+use crate::job::gcode::{Modal, g_word};
+use crate::job::toolpath::Toolpath;
 
 pub struct Resume {
     pub lines: Vec<String>,
@@ -62,7 +62,7 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Option<f32>) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::toolpath::parse_from;
+    use crate::job::toolpath::parse_from;
 
     #[test]
     fn rebuilds_state_and_approaches_safely() {

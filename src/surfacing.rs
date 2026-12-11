@@ -137,7 +137,7 @@ impl Surfacing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gcode::Tracker;
+    use crate::job::gcode::Tracker;
 
     fn job() -> Surfacing {
         Surfacing {
@@ -167,8 +167,11 @@ mod tests {
     fn program_plunges_outside_and_sweeps_past_both_ends() {
         let s = job();
         let prog = s.program().unwrap();
-        let lines: Vec<String> = prog.iter().filter_map(|l| crate::grbl::clean_gcode_line(l)).collect();
-        assert!(lines.iter().all(|l| l.len() <= crate::grbl::LINE_MAX));
+        let lines: Vec<String> = prog
+            .iter()
+            .filter_map(|l| crate::machine::grbl::clean_gcode_line(l))
+            .collect();
+        assert!(lines.iter().all(|l| l.len() <= crate::machine::grbl::LINE_MAX));
         let mut t = Tracker::new([0.0, 0.0, 0.0]);
         let moves: Vec<_> = lines.iter().filter_map(|l| t.step(l)).collect();
         for m in moves.iter().filter(|m| m.to[2] < m.from[2] && m.to[2] < 0.0) {

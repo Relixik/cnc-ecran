@@ -1,0 +1,304 @@
+// Composants communs aux pages : boutons, panneaux, champs, légendes.
+
+import { Icons } from "icons.slint";
+import { Pal } from "theme.slint";
+
+export component Icon inherits Path {
+    in property <length> s: 20px;
+    width: self.s;
+    height: self.s;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: Pal.text;
+}
+
+export component Btn inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    in property <color> bg: Pal.btn;
+    in property <color> fg: Pal.text;
+    in property <length> size: 14px;
+    in property <length> icon-size: 20px;
+    in property <bool> vertical: false;
+    in property <bool> enabled: true;
+    in property <int> weight: 500;
+    callback clicked();
+    callback down();
+    callback up();
+    border-radius: 4px;
+    background: !root.enabled ? Pal.disabled : ta.pressed ? root.bg.brighter(0.35) : root.bg;
+    property <color> c: root.enabled ? root.fg : Pal.faint;
+    if !root.vertical: HorizontalLayout {
+        alignment: center;
+        spacing: 8px;
+        padding-left: 8px;
+        padding-right: 8px;
+        if root.icon != "": VerticalLayout {
+            alignment: center;
+            Icon { commands: root.icon; fill: root.c; s: root.icon-size; }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.c;
+            font-size: root.size;
+            font-weight: root.weight;
+            letter-spacing: 0.6px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    if root.vertical: VerticalLayout {
+        alignment: center;
+        spacing: 4px;
+        if root.icon != "": HorizontalLayout {
+            alignment: center;
+            Icon { commands: root.icon; fill: root.c; s: root.icon-size; }
+        }
+        if root.text != "": Text {
+            text: root.text;
+            color: root.c;
+            font-size: root.size;
+            font-weight: root.weight;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down) {
+                root.down();
+            }
+            if (ev.kind == PointerEventKind.up || ev.kind == PointerEventKind.cancel) {
+                root.up();
+            }
+        }
+    }
+}
+
+// Panneau à en-tête (icône + titre), contenu en dessous.
+export component Panel inherits Rectangle {
+    in property <string> title;
+    in property <string> icon;
+    // Bouton facultatif à droite du titre
+    in property <string> action-text;
+    callback action();
+    border-radius: 4px;
+    background: Pal.surface;
+    clip: true;
+    VerticalLayout {
+        Rectangle {
+            height: 40px;
+            background: Pal.header;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Icon { commands: root.icon; fill: Pal.dim; s: 18px; }
+                }
+                Text {
+                    text: root.title;
+                    color: Pal.text;
+                    font-size: 15px;
+                    font-weight: 500;
+                    vertical-alignment: center;
+                }
+                if root.action-text != "": VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        height: 32px;
+                        width: at.preferred-width + 24px;
+                        border-radius: 4px;
+                        background: pta.pressed ? #4a4a4a : Pal.btn;
+                        at := Text { text: root.action-text; color: Pal.text; font-size: 14px; font-weight: 500; }
+                        pta := TouchArea {
+                            clicked => {
+                                root.action();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        @children
+    }
+}
+
+// Groupe de boutons exclusifs (un seul actif).
+export component Segmented inherits Rectangle {
+    in property <[string]> values;
+    in-out property <int> current;
+    height: 40px;
+    border-radius: 4px;
+    background: Pal.btn;
+    clip: true;
+    HorizontalLayout {
+        for v[i] in root.values: Rectangle {
+            background: i == root.current ? Pal.primary : sta.pressed ? #4a4a4a : transparent;
+            Rectangle {
+                x: 0px;
+                width: 1px;
+                background: i == 0 || i == root.current || i == root.current + 1 ? transparent : #ffffff14;
+            }
+            Text {
+                text: v;
+                color: i == root.current ? white : Pal.text;
+                font-size: 15px;
+                font-weight: 500;
+            }
+            sta := TouchArea {
+                clicked => {
+                    root.current = i;
+                }
+            }
+        }
+    }
+}
+
+export component NavItem inherits Rectangle {
+    in property <string> icon;
+    in property <string> text;
+    in property <bool> active;
+    callback clicked();
+    height: 76px;
+    background: root.active ? #d4121622 : ta.pressed ? #ffffff10 : transparent;
+    Rectangle {
+        x: 0px;
+        width: 3px;
+        background: root.active ? Pal.primary : transparent;
+    }
+    VerticalLayout {
+        alignment: center;
+        spacing: 5px;
+        HorizontalLayout {
+            alignment: center;
+            Icon { commands: root.icon; s: 26px; fill: root.active ? Pal.primary : Pal.dim; }
+        }
+        Text {
+            text: root.text;
+            font-size: 12px;
+            font-weight: 500;
+            horizontal-alignment: center;
+            color: root.active ? Pal.text : Pal.dim;
+        }
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component Caption inherits Text {
+    color: Pal.dim;
+    font-size: 13px;
+    vertical-alignment: center;
+}
+
+// Valeur réglable : un appui ouvre le pavé numérique.
+export component Field inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <string> unit;
+    callback clicked();
+    height: 56px;
+    border-radius: 4px;
+    background: ta.pressed ? #333333 : Pal.field;
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        background: #ffffff1f;
+    }
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 10px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 2px;
+            Text { text: root.label; color: Pal.dim; font-size: 12px; }
+            Text { text: root.value + " " + root.unit; color: Pal.text; font-size: 20px; font-weight: 500; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Icon { commands: Icons.edit; fill: Pal.dim; s: 18px; }
+        }
+    }
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+export component Stat inherits VerticalLayout {
+    in property <string> label;
+    in property <string> value;
+    spacing: 2px;
+    Text { text: root.label; color: Pal.dim; font-size: 12px; }
+    Text { text: root.value; color: Pal.text; font-size: 18px; font-weight: 500; }
+}
+
+// Bouton à maintenir appuyé (évite les appuis accidentels).
+export component HoldBtn inherits Rectangle {
+    in property <string> text;
+    in property <string> icon;
+    callback activated();
+    border-radius: 4px;
+    background: Pal.btn;
+    clip: true;
+    fill := Rectangle {
+        x: 0px;
+        width: 0px;
+        background: Pal.warning;
+    }
+    states [
+        held when ta.pressed: {
+            fill.width: root.width;
+            in {
+                animate fill.width { duration: 1200ms; }
+            }
+            out {
+                animate fill.width { duration: 120ms; }
+            }
+        }
+    ]
+    HorizontalLayout {
+        alignment: center;
+        spacing: 6px;
+        VerticalLayout {
+            alignment: center;
+            Icon { commands: root.icon; s: 18px; }
+        }
+        VerticalLayout {
+            alignment: center;
+            Text { text: root.text; color: Pal.text; font-size: 12px; font-weight: 500; }
+            Text { text: "maintenir appuyé"; color: Pal.text.with-alpha(0.7); font-size: 10px; }
+        }
+    }
+    ta := TouchArea { }
+    Timer {
+        interval: 1200ms;
+        running: ta.pressed;
+        triggered => {
+            root.activated();
+        }
+    }
+}
+
+export component Legend inherits HorizontalLayout {
+    in property <string> text;
+    in property <color> c;
+    spacing: 5px;
+    VerticalLayout {
+        alignment: center;
+        Rectangle { width: 14px; height: 3px; background: root.c; }
+    }
+    Text { text: root.text; color: Pal.text; font-size: 13px; vertical-alignment: center; }
+}

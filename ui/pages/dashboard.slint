@@ -1,0 +1,294 @@
+// Tableau de bord : positions, jog, broche, zéros.
+
+import { Icons } from "../icons.slint";
+import { Pal } from "../theme.slint";
+import { Icon, Btn, Panel, Segmented, Caption, Stat } from "../widgets.slint";
+import { AxisInfo, JogDef } from "../types.slint";
+
+export component DashboardPage inherits VerticalLayout {
+    in property <bool> job-running;
+    in property <string> loaded-name;
+    in property <float> progress;
+    in property <string> progress-lines;
+    in property <string> progress-left;
+    in-out property <int> page;
+    in property <string> wcs;
+    in-out property <bool> wcs-open;
+    in property <[AxisInfo]> axes;
+    in property <bool> can-cmd;
+    in property <bool> spindle-relay;
+    in property <bool> spindle-running;
+    in property <string> feed-text;
+    in property <bool> manual;
+    in-out property <int> jog-group;
+    in-out property <bool> continuous;
+    in property <[string]> steps;
+    in-out property <int> step-index;
+    in-out property <int> z-step-index;
+    in property <string> custom-step;
+    in property <string> z-custom-step;
+    in property <[string]> feeds;
+    in-out property <int> feed-index;
+    in property <[string]> z-feeds;
+    in-out property <int> z-feed-index;
+    in property <bool> can-move;
+    in property <bool> connected;
+    in property <[string]> macros;
+    in-out property <bool> macros-open;
+    callback command(string);
+    callback edit(int);
+    callback spindle-on(bool);
+    callback jog-start(int, int, int);
+    callback jog(int, int, int);
+    callback jog-stop();
+    callback realtime(int);
+
+    padding: 8px;
+    spacing: 8px;
+    // Usinage en cours : fichier et avancement, un appui ouvre la page Usinage
+    if root.job-running: Rectangle {
+        height: 40px;
+        border-radius: 4px;
+        background: bta.pressed ? #1e88e540 : #1e88e526;
+        border-width: 1px;
+        border-color: Pal.info;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Icon { commands: Icons.job; s: 20px; fill: Pal.info; }
+            }
+            Text { text: root.loaded-name; color: Pal.text; font-size: 15px; font-weight: 500; vertical-alignment: center; overflow: elide; }
+            Text { text: round(root.progress * 100) + " %"; color: Pal.text; font-size: 17px; font-weight: 700; vertical-alignment: center; }
+            Text { text: "lignes " + root.progress-lines; color: Pal.dim; font-size: 13px; vertical-alignment: center; }
+            Text { text: root.progress-left == "-" ? "" : "reste " + root.progress-left; color: Pal.dim; font-size: 13px; vertical-alignment: center; }
+            Text { text: "›"; color: Pal.dim; font-size: 22px; vertical-alignment: center; }
+        }
+        bta := TouchArea {
+            clicked => { root.page = 2; }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            width: 330px;
+            spacing: 8px;
+            Panel {
+                title: "Position (pièce)";
+                icon: Icons.position;
+                action-text: root.wcs + " ›";
+                action => { root.wcs-open = true; }
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 6px;
+                    // Plus bas pendant un usinage : le bandeau d'avancement prend la place
+                    for a[i] in root.axes: Rectangle {
+                        height: root.job-running ? 60px : 74px;
+                        border-radius: 4px;
+                        background: dro-ta.pressed ? #2f2f2f : Pal.field;
+                        property <color> ac: i == 0 ? Pal.ax-x : i == 1 ? Pal.ax-y : Pal.ax-z;
+                        Rectangle {
+                            x: 0px;
+                            width: 4px;
+                            border-radius: 2px;
+                            background: parent.ac;
+                        }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            Text {
+                                text: a.name;
+                                width: 28px;
+                                color: i == 0 ? Pal.ax-x : i == 1 ? Pal.ax-y : Pal.ax-z;
+                                font-size: 30px;
+                                font-weight: 700;
+                                vertical-alignment: center;
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Text {
+                                    text: a.work;
+                                    color: Pal.text;
+                                    font-size: 32px;
+                                    font-weight: 500;
+                                    horizontal-alignment: right;
+                                }
+                                Text {
+                                    text: "machine " + a.machine;
+                                    color: Pal.dim;
+                                    font-size: 13px;
+                                    horizontal-alignment: right;
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                Btn {
+                                    width: 56px;
+                                    height: 52px;
+                                    text: "0";
+                                    size: 20px;
+                                    enabled: root.can-cmd;
+                                    clicked => {
+                                        root.command("G10 L20 P0 " + a.name + "0");
+                                    }
+                                }
+                            }
+                        }
+                        // Appui sur la valeur : saisir la position pièce de cet axe
+                        dro-ta := TouchArea {
+                            width: parent.width - 72px;
+                            x: 0px;
+                            enabled: root.can-cmd;
+                            clicked => { root.edit(10 + i); }
+                        }
+                    }
+                    HorizontalLayout {
+                        height: 46px;
+                        spacing: 6px;
+                        Btn { text: "ZÉRO XY"; enabled: root.can-cmd; clicked => { root.command("G10 L20 P0 X0 Y0"); } }
+                        Btn { text: "ZÉRO XYZ"; enabled: root.can-cmd; clicked => { root.command("G10 L20 P0 X0 Y0 Z0"); } }
+                    }
+                }
+            }
+            Panel {
+                title: root.spindle-relay ? "Broche" : "Défonceuse";
+                icon: Icons.spindle;
+                VerticalLayout {
+                    padding: 8px;
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 6px;
+                        if root.spindle-relay: Stat { label: "État"; value: root.spindle-running ? "En marche" : "Arrêtée"; }
+                        Stat { label: "Avance"; value: root.feed-text + " mm/min"; }
+                    }
+                    if root.spindle-relay: HorizontalLayout {
+                        height: 44px;
+                        spacing: 6px;
+                        Btn { text: "MARCHE"; icon: Icons.play; bg: Pal.success; enabled: root.can-cmd; clicked => { root.spindle-on(true); } }
+                        Btn { text: "ARRÊT"; icon: Icons.cancel; enabled: root.manual; clicked => { root.command("M5"); } }
+                    }
+                    Caption {
+                        text: root.spindle-relay ? "Vitesse réglée par la molette du moteur."
+                            : "Pas de relais : allume et coupe la défonceuse à son interrupteur.";
+                    }
+                }
+            }
+        }
+        Panel {
+            title: "Déplacement";
+            icon: Icons.jog;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Caption { text: "Réglages"; width: 64px; }
+                    Segmented { width: 132px; values: ["XY", "Z"]; current <=> root.jog-group; }
+                    Rectangle { }
+                    Segmented {
+                        width: 290px;
+                        values: ["Pas à pas", "Continu (maintenir)"];
+                        current: root.continuous ? 1 : 0;
+                        changed current => { root.continuous = self.current == 1; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Caption { text: root.jog-group == 0 ? "Pas XY" : "Pas Z"; width: 64px; }
+                    if root.jog-group == 0: Segmented { values: root.steps; current <=> root.step-index; }
+                    if root.jog-group == 1: Segmented { values: root.steps; current <=> root.z-step-index; }
+                    // Pas libre : ouvre le pavé ; affiche la valeur saisie
+                    Btn {
+                        width: 72px;
+                        height: 40px;
+                        property <string> custom: root.jog-group == 0 ? root.custom-step : root.z-custom-step;
+                        property <bool> active: (root.jog-group == 0 ? root.step-index : root.z-step-index) < 0;
+                        text: self.custom == "" ? "…" : self.custom;
+                        size: 15px;
+                        bg: self.active ? Pal.primary : Pal.btn;
+                        clicked => { root.edit(40 + root.jog-group); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    Caption { text: "mm/min"; width: 64px; }
+                    if root.jog-group == 0: Segmented { values: root.feeds; current <=> root.feed-index; }
+                    if root.jog-group == 1: Segmented { values: root.z-feeds; current <=> root.z-feed-index; }
+                }
+                // Pavé XY en croix, colonne Z, raccourcis
+                pad := Rectangle {
+                    property <length> k: min((self.width - 200px - 3 * 8px) / 4.3, (self.height - 2 * 8px) / 3);
+                    property <[JogDef]> keys: [
+                        { icon: Icons.upleft, label: "", dx: -1, dy: 1, dz: 0, col: 0, row: 0 },
+                        { icon: Icons.up, label: "Y+", dx: 0, dy: 1, dz: 0, col: 1, row: 0 },
+                        { icon: Icons.upright, label: "", dx: 1, dy: 1, dz: 0, col: 2, row: 0 },
+                        { icon: Icons.left, label: "X-", dx: -1, dy: 0, dz: 0, col: 0, row: 1 },
+                        { icon: Icons.right, label: "X+", dx: 1, dy: 0, dz: 0, col: 2, row: 1 },
+                        { icon: Icons.downleft, label: "", dx: -1, dy: -1, dz: 0, col: 0, row: 2 },
+                        { icon: Icons.down, label: "Y-", dx: 0, dy: -1, dz: 0, col: 1, row: 2 },
+                        { icon: Icons.downright, label: "", dx: 1, dy: -1, dz: 0, col: 2, row: 2 },
+                        { icon: Icons.up, label: "Z+", dx: 0, dy: 0, dz: 1, col: 3, row: 0 },
+                        { icon: Icons.down, label: "Z-", dx: 0, dy: 0, dz: -1, col: 3, row: 2 },
+                    ];
+                    // Z+ et Z- prennent chacun une case et demie de haut
+                    for key in pad.keys: Btn {
+                        x: key.col * (pad.k + 8px) + (key.col == 3 ? 0.3 * pad.k : 0px);
+                        y: key.dz < 0 ? 1.5 * pad.k + 12px : key.row * (pad.k + 8px);
+                        width: pad.k;
+                        height: key.dz != 0 ? 1.5 * pad.k + 4px : pad.k;
+                        icon: key.icon;
+                        text: key.label;
+                        vertical: true;
+                        icon-size: key.label == "" ? 26px : 24px;
+                        size: 14px;
+                        fg: key.dz != 0 ? Pal.ax-z : key.dx != 0 && key.dy == 0 ? Pal.ax-x : key.dy != 0 && key.dx == 0 ? Pal.ax-y : Pal.text;
+                        enabled: root.can-move;
+                        // Sur l'appui (et pas le clic) : des tapes rapides
+                        // seraient sinon fusionnées en double-clic et perdues.
+                        down => {
+                            root.jog-group = key.dz != 0 ? 1 : 0;
+                            if (root.continuous) {
+                                root.jog-start(key.dx, key.dy, key.dz);
+                            } else {
+                                root.jog(key.dx, key.dy, key.dz);
+                            }
+                        }
+                        up => {
+                            if (root.continuous) {
+                                root.jog-stop();
+                            }
+                        }
+                    }
+                    // Centre : arrête un déplacement en cours
+                    Btn {
+                        x: pad.k + 8px;
+                        y: pad.k + 8px;
+                        width: pad.k;
+                        height: pad.k;
+                        icon: Icons.cancel;
+                        text: "ARRÊT";
+                        vertical: true;
+                        icon-size: 26px;
+                        size: 12px;
+                        bg: #2c2c2c;
+                        enabled: root.connected;
+                        clicked => { root.realtime(133); }
+                    }
+                    VerticalLayout {
+                        x: pad.width - 190px;
+                        width: 190px;
+                        height: 3 * pad.k + 16px;
+                        spacing: 6px;
+                        Btn { text: "ALLER À X0 Y0"; icon: Icons.target; size: 13px; enabled: root.can-cmd; clicked => { root.command("G90 G0 X0 Y0"); } }
+                        Btn { text: "ALLER À Z0"; icon: Icons.zdown; size: 13px; enabled: root.can-cmd; clicked => { root.command("G90 G0 Z0"); } }
+                        Btn { text: "Z EN HAUT"; icon: Icons.zup; size: 13px; enabled: root.can-cmd; clicked => { root.command("G53 G0 Z0"); } }
+                        if root.macros.length > 0: Btn { text: "MACROS…"; icon: Icons.macro; size: 13px; enabled: root.can-cmd; clicked => { root.macros-open = true; } }
+                    }
+                }
+            }
+        }
+    }
+}

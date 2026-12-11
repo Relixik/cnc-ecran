@@ -1,0 +1,254 @@
+//! Le programme chargé : chargement, résumé, course et contrôle des limites, fichier de reprise.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::AppWindow;
+use crate::job::toolpath::{self, Toolpath};
+use crate::job::{files, gcode};
+use crate::machine::grbl;
+use crate::settings;
+
+use super::format::fmt_duration;
+use super::publish::set_msg;
+use super::{App, Travel};
+
+/// Résumé court du programme (dimensions, profondeur, lignes) et bornes détaillées (affichées à l'appui), en mm,
+/// lus sur le parcours calculé (unités G20/G21, arcs).
+pub(super) fn job_summary(tp: &Toolpath, lines: usize) -> (String, String) {
+    if tp.is_empty() {
+        let n = format!("{lines} lignes");
+        return (n.clone(), n);
+    }
+    let (min, max) = (tp.min, tp.max);
+    let short = format!(
+        "{:.0} × {:.0} × {:.0} mm  ·  Z mini {:.1}  ·  {} lignes",
+        max[0] - min[0],
+        max[1] - min[1],
+        max[2] - min[2],
+        min[2],
+        lines
+    );
+    let bounds = format!(
+        "X {:.1} → {:.1}  ·  Y {:.1} → {:.1}  ·  Z {:.1} → {:.1} mm",
+        min[0], max[0], min[1], max[1], min[2], max[2]
+    );
+    (short, bounds)
+}
+
+/// Course machine en repère pièce. GRBL standard : cotes machine de -course à 0.
+/// Avec l'origine forcée à 0 (cas probable de la 4040-PRO MAX), les axes dont l'origine
+/// est côté négatif ($23) vont de 0 à +course. Déduit du signe de la position machine.
+pub(super) fn travel(a: &App) -> Travel {
+    let homing = a.grbl_settings.get(&22).map(|v| v.trim() != "0");
+    let [Some(tx), Some(ty), Some(tz)] = a.travel else {
+        return Travel::Unknown;
+    };
+    match homing {
+        _ if !a.has_wco => Travel::Unknown,
+        None => Travel::Unknown,
+        Some(false) => Travel::NoHoming,
+        Some(true) if a.homed != [true; 3] => Travel::NotHomed,
+        Some(true) => {
+            let o = [a.wco.x as f32, a.wco.y as f32, a.wco.z as f32];
+            let t = [tx, ty, tz];
+            let mut lo = [0.0f32; 3];
+            let mut hi = [0.0f32; 3];
+            for k in 0..3 {
+                let m = a.mpos[k];
+                let positive = if m > 0.5 {
+                    true
+                } else if m < -0.5 {
+                    false
+                } else {
+                    a.homing_dir & (1 << k) != 0
+                };
+                let (l, h) = if positive { (0.0, t[k]) } else { (-t[k], 0.0) };
+                lo[k] = l - o[k];
+                hi[k] = h - o[k];
+            }
+            Travel::Known(lo, hi)
+        }
+    }
+}
+
+/// Course machine en repère pièce, quand elle est connue (cadre gris de la vue).
+pub(super) fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
+    match (a.connected, travel(a)) {
+        (true, Travel::Known(lo, hi)) => Some((lo, hi)),
+        _ => None,
+    }
+}
+
+/// Explication en clair quand le programme chargé ne peut pas être lancé depuis le zéro actuel : il sort de la
+/// course, ou la course n'est pas connue. Vide si rien n'empêche le lancement.
+pub(super) fn limits_problem(a: &App) -> String {
+    if !a.connected {
+        return String::new();
+    }
+    let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
+    [wcs_text(&a.prog_wcs, &a.wcs), limits_text(&travel(a), bounds)]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
+/// usinerait ailleurs que ce qui a été vérifié.
+pub(super) fn wcs_text(used: &[String], active: &str) -> String {
+    let other: Vec<&str> = used.iter().map(String::as_str).filter(|w| *w != active).collect();
+    if active.is_empty() || other.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Repère : le programme passe en {} alors que le repère actif est {active}. Choisis ce repère en haut de l'écran et fais-y tes zéros, ou retire la ligne du programme.",
+        other.join(", ")
+    )
+}
+
+pub(super) fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>) -> String {
+    let Some((min, max)) = bounds else {
+        return String::new();
+    };
+    let (lo, hi) = match travel {
+        Travel::Unknown => {
+            return "Course machine pas encore lue ($130 à $132, $22) : contrôle des limites impossible. Attends quelques secondes après la connexion.".into();
+        }
+        Travel::NotHomed => {
+            return "Prise d'origine pas faite : impossible de vérifier que le programme reste dans la course. Fais l'origine (page Machine) avant de lancer.".into();
+        }
+        Travel::NoHoming => return String::new(),
+        Travel::Known(lo, hi) => (lo, hi),
+    };
+    let mut out = Vec::new();
+    let tol = 0.01;
+    if max[2] > hi[2] + tol {
+        out.push(format!(
+            "Z : le programme monte jusqu'à Z{:.1}, mais la machine ne peut monter que de {:.1} mm au-dessus de ton zéro Z. Refais le zéro Z plus bas (sur le dessus de la pièce, page Palpage).",
+            max[2], hi[2].max(0.0)
+        ));
+    }
+    if min[2] < lo[2] - tol {
+        out.push(format!(
+            "Z : le programme descend jusqu'à Z{:.1}, mais il ne reste que {:.1} mm sous ton zéro Z.",
+            min[2],
+            (-lo[2]).max(0.0)
+        ));
+    }
+    for (k, n) in [(0, "X"), (1, "Y")] {
+        if max[k] > hi[k] + tol || min[k] < lo[k] - tol {
+            out.push(format!(
+                "{n} : le programme va de {n}{:.1} à {n}{:.1}, mais depuis ton zéro la machine ne peut aller que de {n}{:.1} à {n}{:.1}. Déplace le zéro {n}.",
+                min[k], max[k], lo[k], hi[k]
+            ));
+        }
+    }
+    out.join("\n")
+}
+
+/// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise et de l'autonivelage).
+pub(super) fn sent_lines(a: &App) -> usize {
+    a.sent_line
+}
+
+pub(super) fn job_info(a: &App) -> String {
+    match a.est.first() {
+        Some(&t) if t > 0.0 => format!(
+            "{}  ·  durée ≈ {}",
+            a.job_summary,
+            fmt_duration(Duration::from_secs_f32(t))
+        ),
+        _ => a.job_summary.clone(),
+    }
+}
+
+pub(super) fn resume_file() -> PathBuf {
+    settings::config_dir().join("reprise.txt")
+}
+
+pub(super) fn save_resume(path: &Path, line: usize) {
+    let _ = std::fs::create_dir_all(settings::config_dir());
+    let _ = std::fs::write(resume_file(), format!("fichier={}\nligne={}\n", path.display(), line));
+}
+
+pub(super) fn clear_resume() {
+    let _ = std::fs::remove_file(resume_file());
+}
+
+pub(super) fn load_resume() -> Option<(PathBuf, usize)> {
+    let text = std::fs::read_to_string(resume_file()).ok()?;
+    let mut file = None;
+    let mut line = None;
+    for l in text.lines() {
+        if let Some(v) = l.strip_prefix("fichier=") {
+            file = Some(PathBuf::from(v));
+        }
+        if let Some(v) = l.strip_prefix("ligne=") {
+            line = v.trim().parse().ok();
+        }
+    }
+    Some((file?, line?))
+}
+
+pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
+    // Lu et marqué chargé sous le verrou : un envoi depuis le PC ne peut pas le remplacer entre les deux.
+    let text = {
+        let mut shared = a.shared.lock().ok();
+        let text = files::read_for_load(&path)?;
+        if let Some((n, len)) = grbl::too_long_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier trop longue pour GRBL : {len} caractères utiles, {} au maximum",
+                grbl::LINE_MAX
+            ));
+        }
+        if let Some(n) = grbl::forbidden_char_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : caractère que GRBL prendrait pour une commande temps réel (accent, ! ~ ?) hors commentaire. Fichier abîmé ? Régénère-le en FAO."
+            ));
+        }
+        if let Some(s) = shared.as_mut() {
+            s.job_file = Some(path.clone());
+        }
+        text
+    };
+    a.job_id += 1;
+    a.load_id += 1;
+    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+    ui.set_loaded_name(name.clone().into());
+    ui.set_job_loaded(!lines.is_empty());
+    ui.set_progress(0.0);
+    ui.set_progress_lines("-".into());
+    ui.set_progress_elapsed("-".into());
+    set_msg(ui, &format!("{name} chargé"), false);
+    a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
+    a.est = a.tp.remaining_times(a.rates, a.accel);
+    (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
+    a.cut_zone = gcode::cut_bounds(&lines);
+    a.prog_wcs = gcode::wcs_used(&lines);
+    ui.set_loaded_info(job_info(a).into());
+    ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
+    a.resume_hint = match &a.pending_resume {
+        Some((p, l)) if *p == path => Some(*l),
+        _ => None,
+    };
+    a.job_path = Some(path);
+    a.renderer.invalidate();
+    a.path_fit = true;
+    a.path_dirty = true;
+    a.exec_seg = 0;
+    a.progress = (0, 0);
+    a.job_start = None;
+    a.job_end = None;
+    a.job = Some((name, lines));
+    Ok(())
+}
+
+/// La défonceuse de la 4040-PRO MAX a son propre interrupteur : le M5 envoyé au M6 ne l'arrête pas.
+pub(super) fn tool_change_text(tool: Option<u32>, line: usize) -> String {
+    let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
+    format!(
+        "Changement d'outil ({t}) à la ligne {line}. Coupez la défonceuse à son interrupteur : l'écran ne l'arrête pas. Remontez Z, changez la fraise, refaites le palpage Z (onglet Palpage), rallumez la défonceuse, puis REPRENDRE."
+    )
+}
