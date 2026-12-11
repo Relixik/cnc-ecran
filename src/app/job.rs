@@ -1,5 +1,6 @@
 //! Le programme chargé : chargement, résumé, course et contrôle des limites, fichier de reprise.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -177,6 +178,15 @@ pub(super) fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>)
         }
     }
     out.join("\n")
+}
+
+/// Les lignes saisies et les macros ne sont pas contrôlées par rapport à la course (décision du 2026-12-11) : seules
+/// les limites logicielles de GRBL les arrêtent. Vide tant que `$20` n'est pas lu, ou s'il vaut 1.
+pub(super) fn soft_limits_text(settings: &BTreeMap<u32, String>) -> String {
+    match settings.get(&20).map(|v| v.trim()) {
+        Some("0") => "Limites logicielles de GRBL coupées ($20=0) : les commandes saisies et les macros ne sont pas contrôlées par rapport à la course. Voir le manuel pour les activer.".into(),
+        _ => String::new(),
+    }
 }
 
 /// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise et de l'autonivelage).

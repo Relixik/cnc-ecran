@@ -132,6 +132,10 @@ function render(s) {
   $("pins").hidden = !s.connected;
   // `$HZ` only when `$I` lists single-axis homing: stock GRBL 1.1h gets stuck in the homing state.
   if ($("home-z")) $("home-z").hidden = !s.home_z;
+  if ($("soft-limits")) {
+    $("soft-limits").textContent = s.soft_limits_warning;
+    $("soft-limits").hidden = !s.soft_limits_warning;
+  }
   for (const el of $("pins").children) el.classList.toggle("on", s.pins.includes(el.dataset.pin));
 
   const ports = $("ports");
@@ -1075,7 +1079,8 @@ function setupControls() {
   guard(input, can.manual);
   const queries = rowOf(...["$$", "$#", "$G", "$I"].map((q) => button(q, { action: "mdi", line: q }, can.manual)));
   queries.classList.add("queries");
-  $("mdi").append(rowOf(input), queries);
+  const softLimits = Object.assign(document.createElement("div"), { id: "soft-limits", className: "warning", hidden: true });
+  $("mdi").append(softLimits, rowOf(input), queries);
 }
 
 setupControls();

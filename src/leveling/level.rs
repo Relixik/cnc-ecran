@@ -4,7 +4,7 @@
 //! The output keeps, for each line sent, the index of the program line it comes from: errors, progress and
 //! resumes keep talking about the user's file.
 
-use crate::job::gcode::{Tracker, code, words};
+use crate::job::gcode::{Tracker, code, raw_words, words};
 use crate::leveling::heightmap::{LEVEL_LIMIT, Map};
 use crate::machine::grbl::LINE_MAX;
 
@@ -31,22 +31,6 @@ fn refusal(n: i32) -> Option<&'static str> {
         100 | 280 | 281 | 300 | 301 | 530 | 920..=923 => "changement de repère ou coordonnées machine",
         _ => return None,
     })
-}
-
-/// Words of a cleaned line with their raw text, so untouched words are copied as written.
-fn raw_words(line: &str) -> Vec<(u8, &str)> {
-    let b = line.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let mut j = i + 1;
-        while j < b.len() && !b[j].is_ascii_alphabetic() {
-            j += 1;
-        }
-        out.push((b[i].to_ascii_uppercase(), &line[i..j]));
-        i = j;
-    }
-    out
 }
 
 fn fmt(v: f64, decimals: usize) -> String {

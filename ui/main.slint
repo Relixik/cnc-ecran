@@ -52,6 +52,8 @@ export component AppWindow inherits Window {
     in property <bool> check-mode: false;
     // `$I` liste l'option H : `$HZ` existe (absent de GRBL 1.1h d'origine).
     in property <bool> home-z: false;
+    // Limites logicielles de GRBL coupées ($20=0) : MDI et macros sans contrôle de course.
+    in property <string> soft-limits-warning;
 
     // --- Jog ---
     // Pas et vitesse séparés pour XY et Z ; jog-group choisit les réglages affichés (0 XY, 1 Z).
@@ -541,6 +543,7 @@ export component AppWindow inherits Window {
                     console: root.console;
                     manual: root.manual;
                     hide-ok: root.hide-ok;
+                    soft-limits-warning: root.soft-limits-warning;
                     edit(a0) => { root.edit(a0); }
                     command(a0) => { root.command(a0); }
                     toggle-hide-ok => { root.toggle-hide-ok(); }

@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::job::gcode::{Modal, code, words};
+use crate::job::gcode::{Modal, code, raw_words, words};
 use crate::machine::grbl::{self, Line, Status};
 use crate::machine::sim::Sim;
 use crate::settings::fmt_num;
@@ -39,7 +39,9 @@ pub enum Cmd {
     Realtime(u8),
     StartJob(JobLines),
     /// Reprise après un changement d'outil ; `raise` remonte Z avant tout (la fraise est restée près de la pièce).
-    ResumeJob { raise: String },
+    ResumeJob {
+        raise: String,
+    },
     Pause,
     Resume,
     Stop,
@@ -148,31 +150,18 @@ impl Job {
     }
 }
 
-/// Retire les mots M6/M06 d'une ligne nettoyée. Renvoie (ligne restante, outil T).
-pub fn strip_m6(line: &str) -> Option<(String, Option<u32>)> {
-    let b = line.as_bytes();
-    let mut out = String::new();
+/// Retire les mots M6/M06 d'une ligne nettoyée ; `None` sans M6.
+pub fn strip_m6(line: &str) -> Option<String> {
     let mut found = false;
-    let mut tool = None;
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i] as char;
-        let mut j = i + 1;
-        while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'-') {
-            j += 1;
-        }
-        let num = &line[i + 1..j];
-        if c == 'M' && num.parse::<f64>().ok() == Some(6.0) {
+    let mut rest = String::new();
+    for (c, raw) in raw_words(line) {
+        if c == b'M' && raw[1..].parse::<f64>().is_ok_and(|v| code(v) == 60) {
             found = true;
         } else {
-            if c == 'T' {
-                tool = num.parse().ok();
-            }
-            out.push_str(&line[i..j]);
+            rest.push_str(raw);
         }
-        i = j;
     }
-    found.then_some((out, tool))
+    found.then_some(rest)
 }
 
 /// Ligne qui écrit l'EEPROM : l'AVR coupe la réception série pendant l'écriture, elle doit donc partir seule
@@ -308,11 +297,7 @@ impl Worker {
     /// Relit l'état modal, et les réglages tant qu'ils n'ont pas été reçus : une carte qui redémarre perd ce
     /// qu'on lui a envoyé avant son message d'accueil.
     fn request_config(&mut self) {
-        let wanted: &[&str] = if self.config_seen {
-            &["$G"]
-        } else {
-            &["$G", "$$", "$I"]
-        };
+        let wanted: &[&str] = if self.config_seen { &["$G"] } else { &["$G", "$$", "$I"] };
         for q in wanted {
             if !self.user_q.iter().any(|l| l == q) {
                 self.user_q.push_back(q.to_string());
@@ -479,7 +464,10 @@ impl Worker {
             self.emit(Ev::JobAborted("arrêt demandé".into()));
         }
         // Pendant `$H`, GRBL ignore `!` et `?` ; la position n'est pas encore connue, le reset ne perd rien.
-        let homing = self.user_sent.iter().any(|l| l.trim().to_ascii_uppercase().starts_with("$H"));
+        let homing = self
+            .user_sent
+            .iter()
+            .any(|l| l.trim().to_ascii_uppercase().starts_with("$H"));
         self.user_q.clear();
         self.publish_homing(false);
         if self.alarmed || homing {
@@ -585,7 +573,7 @@ impl Worker {
                 .filter(|j| j.next < j.lines.len() && !j.suspended && !j.tool_wait)
             {
                 let line = j.lines[j.next].clone();
-                if let Some((rest, _)) = strip_m6(&line) {
+                if let Some(rest) = strip_m6(&line) {
                     // Changement d'outil : on n'envoie pas M6 (inconnu de GRBL), on
                     // attend que la machine s'arrête pour suspendre l'usinage.
                     j.lines[j.next] = rest;

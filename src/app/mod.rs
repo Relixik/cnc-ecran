@@ -202,7 +202,8 @@ impl App {
             path_env: None,
             exec_seg: 0,
             job_warning: String::new(),
-            rates: [3000.0, 3000.0, 1000.0],
+            // Vitesse max annoncée de la 4040-PRO MAX, en attendant `$110`-`$112`.
+            rates: [2000.0, 2000.0, 1000.0],
             accel: [300.0, 300.0, 300.0],
             est: Vec::new(),
             job_summary: String::new(),

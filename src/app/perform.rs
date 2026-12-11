@@ -9,7 +9,7 @@ use super::autolevel;
 use crate::AppWindow;
 use crate::actions::{self, Action, Gate, Goto, Origin, SettingField};
 use crate::job::toolpath;
-use crate::job::{files, resume};
+use crate::job::{files, gcode, resume};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
@@ -149,7 +149,7 @@ pub(super) fn screen_command(s: &str) -> Action {
         "G90 G0 X0 Y0" => Action::Goto { to: Goto::Xy0 },
         "G90 G0 Z0" => Action::Goto { to: Goto::Z0 },
         "G53 G0 Z0" => Action::Goto { to: Goto::ZTop },
-        "G54" | "G55" | "G56" | "G57" | "G58" | "G59" => Action::Wcs { name: s.into() },
+        s if gcode::WCS.contains(&s) => Action::Wcs { name: s.into() },
         _ => match s.strip_prefix("G10 L20 P0 ") {
             Some(axes) => Action::Zero {
                 x: axes.contains('X'),
@@ -258,7 +258,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             })
         }
         Action::Wcs { name } => {
-            if !["G54", "G55", "G56", "G57", "G58", "G59"].contains(&name.as_str()) {
+            if !gcode::WCS.contains(&name.as_str()) {
                 return Err(format!("Repère inconnu : {name}"));
             }
             send(&name);

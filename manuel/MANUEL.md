@@ -61,7 +61,15 @@ tous les réglages. Envoie-moi le résultat la première fois, pour vérifier :
 
 - `$22=1` : la prise d'origine est activée (nécessaire pour le bouton PRISE D'ORIGINE) ;
 - `$130`, `$131`, `$132` : la course de la machine (environ 400 / 400 / 75 mm) ;
-- `$110`… `$112` : les vitesses maximales.
+- `$110`… `$112` : les vitesses maximales ;
+- `$20` : les limites logicielles. Livrée à `$20=0`, GRBL ne contrôle pas la course des
+  commandes saisies ni des macros (l'écran ne contrôle que les jogs et le programme) : la
+  page Console l'indique en orange.
+
+**Activer les limites logicielles** (une fois, ensemble) : après une prise d'origine, mesure
+la course réelle de chaque axe, règle `$130`, `$131`, `$132` légèrement en dessous
+(ex. `$132=74`), puis envoie `$20=1`. Une commande qui sortirait de la course est alors
+refusée par GRBL au lieu d'aller taper dans un fin de course.
 
 **Ne modifie pas les réglages `$` sans savoir ce qu'ils font.**
 

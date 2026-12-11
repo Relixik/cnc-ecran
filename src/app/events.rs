@@ -8,7 +8,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use super::autolevel;
 use crate::actions::Origin;
-use crate::job::toolpath;
+use crate::job::{gcode, toolpath};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, Ev, SIM_PORT, rt};
 use crate::settings::fmt_num;
@@ -17,7 +17,7 @@ use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
-use super::job::{clear_resume, job_info, limits_problem, save_resume, sent_lines, tool_change_text};
+use super::job::{clear_resume, job_info, limits_problem, save_resume, sent_lines, soft_limits_text, tool_change_text};
 use super::path_view::render_path;
 use super::perform::perform;
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
@@ -107,6 +107,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.limit_alarm = false;
             a.build_opts = None;
             ui.set_home_z(false);
+            ui.set_soft_limits_warning("".into());
             a.wcs.clear();
             a.job_starting = false;
             a.jog_guard.stop();
@@ -169,10 +170,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.limit_alarm = false;
         }
         Ev::Modal(words) => {
-            if let Some(w) = words
-                .iter()
-                .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(&w.as_str()))
-            {
+            if let Some(w) = words.iter().find(|w| gcode::WCS.contains(&w.as_str())) {
                 ui.set_wcs(w.as_str().into());
                 a.wcs = w.clone();
             }
@@ -205,6 +203,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
             a.grbl_settings.insert(n, v);
             ui.set_grbl_settings(settings_rows(&a.grbl_settings));
+            ui.set_soft_limits_warning(soft_limits_text(&a.grbl_settings).into());
         }
         Ev::Probe(p, touched) => {
             // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».

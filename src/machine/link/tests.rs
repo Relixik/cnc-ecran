@@ -131,11 +131,13 @@ fn job_done_only_when_motion_finished() {
 
 #[test]
 fn m6_detection() {
-    assert_eq!(strip_m6("T2M6"), Some(("T2".into(), Some(2))));
-    assert_eq!(strip_m6("M06T3"), Some(("T3".into(), Some(3))));
-    assert_eq!(strip_m6("G0Z10M6"), Some(("G0Z10".into(), None)));
+    assert_eq!(strip_m6("T2M6"), Some("T2".into()));
+    assert_eq!(strip_m6("M06T3"), Some("T3".into()));
+    assert_eq!(strip_m6("G0Z10M6"), Some("G0Z10".into()));
+    assert_eq!(strip_m6("M6.0"), Some(String::new()));
     assert_eq!(strip_m6("M3S1000"), None);
     assert_eq!(strip_m6("G1X60Y6"), None);
+    assert_eq!(strip_m6("M60"), None);
 }
 
 /// M6 : arrêt de l'envoi, suspension une fois immobile, commandes manuelles
@@ -179,7 +181,9 @@ fn tool_change_suspends_and_resumes() {
 #[test]
 fn tool_number_on_its_own_line_is_shown() {
     let (mut w, rx, port) = script_worker();
-    w.handle_cmd(Cmd::StartJob(vec!["T2".to_string(), "M6".to_string(), "G0X1".to_string()].into()));
+    w.handle_cmd(Cmd::StartJob(
+        vec!["T2".to_string(), "M6".to_string(), "G0X1".to_string()].into(),
+    ));
     w.pump().unwrap();
     port.answer("ok\r\nok\r\n<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
     w.pump().unwrap();

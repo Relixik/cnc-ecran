@@ -21,6 +21,23 @@ pub fn words(line: &str) -> Vec<(u8, f64)> {
     out
 }
 
+/// Words of a cleaned line with their raw text (`"X-1.50"`), so a line can be rebuilt with some words left out
+/// and the others copied as written.
+pub fn raw_words(line: &str) -> Vec<(u8, &str)> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        let mut j = i + 1;
+        while j < b.len() && !b[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        out.push((b[i].to_ascii_uppercase(), &line[i..j]));
+        i = j;
+    }
+    out
+}
+
 /// G or M number × 10, so G38.2 is 382 and M3 is 30.
 pub fn code(v: f64) -> i32 {
     (v * 10.0).round() as i32
@@ -197,6 +214,9 @@ impl Tracker {
         })
     }
 }
+
+/// GRBL's work coordinate systems.
+pub const WCS: [&str; 6] = ["G54", "G55", "G56", "G57", "G58", "G59"];
 
 /// Work coordinate systems (`G54`…`G59`) a program selects, in order of first use.
 pub fn wcs_used(lines: &[String]) -> Vec<String> {

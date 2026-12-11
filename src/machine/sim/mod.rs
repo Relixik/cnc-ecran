@@ -11,7 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PLANNER: usize = 15;
-const RAPID: f64 = 3000.0;
+/// Vitesse max annoncée de la 4040-PRO MAX (mm/min).
+const RAPID: f64 = 2000.0;
 /// Course de la 4040-PRO MAX (mm), espace machine négatif comme GRBL.
 const TRAVEL: [f64; 3] = [400.0, 400.0, 75.0];
 /// Tampon circulaire de 128 octets : une case reste toujours vide.
@@ -696,8 +697,8 @@ impl Sim {
                     "$100=800.000",
                     "$101=800.000",
                     "$102=800.000",
-                    "$110=3000.000",
-                    "$111=3000.000",
+                    "$110=2000.000",
+                    "$111=2000.000",
                     "$112=1000.000",
                     "$130=400.000",
                     "$131=400.000",

@@ -80,6 +80,7 @@ pub(super) fn publish(ui: &AppWindow, a: &App) {
         probe_contact: ui.get_probe_contact(),
         check_mode: ui.get_check_mode(),
         home_z: ui.get_home_z(),
+        soft_limits_warning: ui.get_soft_limits_warning().into(),
         settings: [
             a.settings.plate,
             a.settings.depth,

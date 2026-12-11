@@ -6,7 +6,7 @@ use crate::job::toolpath;
 
 use super::Travel;
 use super::format::fmt_ago;
-use super::job::{axis_range, job_summary, limits_text, tool_change_text, wcs_text};
+use super::job::{axis_range, job_summary, limits_text, soft_limits_text, tool_change_text, wcs_text};
 use super::perform::{capped_feed, free_step, jog_from, screen_command};
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
@@ -183,10 +183,29 @@ fn a_jog_queued_behind_another_starts_at_its_target() {
     let d = actions::jog_deltas([1, 0, 0], 10.0, from, lo, hi).unwrap();
     assert!(from[0] + d[0] <= 400.0, "{from:?} + {d:?}");
     // Still jogging, long after the send.
-    assert_eq!(jog_from(pos, Some((now - Duration::from_secs(3), first)), true, now), first);
+    assert_eq!(
+        jog_from(pos, Some((now - Duration::from_secs(3), first)), true, now),
+        first
+    );
     // Done: the report is the truth again.
-    assert_eq!(jog_from(pos, Some((now - Duration::from_secs(3), first)), false, now), pos);
+    assert_eq!(
+        jog_from(pos, Some((now - Duration::from_secs(3), first)), false, now),
+        pos
+    );
     assert_eq!(jog_from(pos, None, true, now), pos);
+}
+
+/// MDI lines and macros are not checked against the travel: only GRBL's soft limits stop them, and the 4040-PRO
+/// ships with `$20=0`. The console says so while they are off.
+#[test]
+fn console_warns_while_soft_limits_are_off() {
+    let mut s = std::collections::BTreeMap::new();
+    assert_eq!(soft_limits_text(&s), "", "réglages pas encore lus");
+    s.insert(20, "0".to_string());
+    let t = soft_limits_text(&s);
+    assert!(t.contains("$20=0") && t.contains("macros"), "{t}");
+    s.insert(20, "1".to_string());
+    assert_eq!(soft_limits_text(&s), "");
 }
 
 /// Stock GRBL sets the homing switch at machine 0 and backs off by the pull-off ($27): the travel stops short of
