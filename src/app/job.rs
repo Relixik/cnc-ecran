@@ -58,20 +58,10 @@ fn switch_guard(a: &App) -> f32 {
     pulloff.unwrap_or(1.0).max(1.0)
 }
 
-/// Espace machine positif pour l'axe `k` : seulement avec l'origine forcée à 0 (option Z de `$I`) et l'origine côté
-/// négatif ($23). Tant que `$I` n'est pas lu, déduit du signe de la position machine, sinon de `$23`.
+/// Espace machine positif pour l'axe `k`, règle de GRBL (`system.c`) : seulement avec l'origine forcée à 0 (option Z
+/// de `$I`) et l'origine côté négatif ($23). Tant que `$I` n'est pas lu, espace négatif (GRBL standard).
 fn positive_axis(a: &App, k: usize) -> bool {
-    if a.build_opts.is_some() {
-        return a.build_opt('Z') && a.homing_dir & (1 << k) != 0;
-    }
-    let m = a.mpos[k];
-    if m > 0.5 {
-        true
-    } else if m < -0.5 {
-        false
-    } else {
-        a.homing_dir & (1 << k) != 0
-    }
+    a.build_opt('Z') && a.homing_dir & (1 << k) != 0
 }
 
 /// Haut de la course Z en cotes machine, sous le contact d'origine (« Z en haut »).
@@ -154,6 +144,17 @@ pub(super) fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
     match (a.connected, travel(a)) {
         (true, Travel::Known(lo, hi)) => Some((lo, hi)),
         _ => None,
+    }
+}
+
+/// Parcours du programme chargé recalculé depuis la position actuelle : un programme en G91 part de là où est la
+/// fraise au lancement, pas au chargement.
+pub(super) fn toolpath_from_here(a: &mut App) {
+    if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
+        a.tp = toolpath::parse_from(lines, w);
+        a.est = a.tp.remaining_times(a.rates, a.accel);
+        a.renderer.invalidate();
+        a.path_dirty = true;
     }
 }
 
@@ -323,6 +324,12 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
         if let Some(n) = grbl::system_command_line(&text) {
             return Err(format!(
                 "Ligne {n} du fichier : commande $ (origine, déverrouillage…) interdite dans un programme. Retire-la et fais-la depuis l'écran."
+            ));
+        }
+        if let Some((n, g)) = gcode::origin_change_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : {} déplace l'origine pièce en cours de programme, le contrôle de course ne peut pas le suivre. Retire-la et fais le zéro depuis l'écran.",
+                gcode::g_word(g)
             ));
         }
         if let Some(s) = shared.as_mut() {

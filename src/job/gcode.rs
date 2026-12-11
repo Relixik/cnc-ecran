@@ -177,6 +177,21 @@ pub fn non_modal_axes(w: &[(u8, f64)]) -> Option<i32> {
         .find(|n| matches!(n, 100 | 280 | 281 | 300 | 301 | 530 | 920..=923))
 }
 
+/// First line of a file (1-based) that moves the work origin (G10, G43.1, G92, G92.1), and its G code × 10: the
+/// travel check would miss the shift. G49 is left out: posts write it in their safety line, and it only cancels a
+/// tool offset (G43.1).
+pub fn origin_change_line(text: &str) -> Option<(usize, i32)> {
+    text.lines().enumerate().find_map(|(i, l)| {
+        let clean = crate::machine::grbl::clean_gcode_line(l)?;
+        words(&clean)
+            .iter()
+            .filter(|&&(c, _)| c == b'G')
+            .map(|&(_, v)| code(v))
+            .find(|n| matches!(n, 100 | 431 | 920 | 921))
+            .map(|n| (i + 1, n))
+    })
+}
+
 /// A move whose target is in machine coordinates, in mm: G53, or G28/G30 to the position stored in GRBL.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MachineMove {
@@ -242,14 +257,18 @@ impl Tracker {
         }
     }
 
-    /// Applies a cleaned line; returns the move it makes, if any. Lines with G10/G28/G30/G53/G92 move nothing
-    /// here (see `non_modal_axes`).
+    /// Applies a cleaned line; returns the move it makes, if any. Lines with G10/G53/G92 move nothing here (see
+    /// `non_modal_axes`); G28/G30 give their intermediate point, a rapid in work coordinates, and the stored machine
+    /// position that follows is left to `machine_moves`.
     pub fn step(&mut self, line: &str) -> Option<Move> {
         let w = words(line);
         self.modal.apply(line);
-        if non_modal_axes(&w).is_some() || self.modal.motion == 800 {
-            return None;
-        }
+        let home = match non_modal_axes(&w) {
+            Some(280 | 300) => true,
+            Some(_) => return None,
+            None if self.modal.motion == 800 => return None,
+            None => false,
+        };
         let scale = if self.modal.inches { 25.4 } else { 1.0 };
         let from = self.pos;
         let mut to = from;
@@ -268,14 +287,14 @@ impl Tracker {
             };
             moved = true;
         }
-        if !moved {
+        if !moved || (home && to == from) {
             return None;
         }
         self.pos = to;
         Some(Move {
             from,
             to,
-            motion: self.modal.motion,
+            motion: if home { 0 } else { self.modal.motion },
         })
     }
 }
@@ -347,6 +366,28 @@ mod tests {
         assert_eq!(t.step("G53G0Z0"), None, "machine coordinates");
         assert_eq!(t.step("G92X0"), None);
         assert_eq!(t.pos, [12.0, 25.4, -1.0]);
+    }
+
+    /// G28/G30 first go to their axis words in work coordinates, then to the stored machine position.
+    #[test]
+    fn tracker_sees_the_intermediate_point_of_g28_g30() {
+        let mut t = Tracker::new([10.0, 5.0, -1.0]);
+        let m = t.step("G28G90Z50").unwrap();
+        assert_eq!((m.from, m.to, m.motion), ([10.0, 5.0, -1.0], [10.0, 5.0, 50.0], 0));
+        assert_eq!(t.step("G91G28Z0"), None, "no intermediate move");
+        assert_eq!(t.step("G30"), None);
+        assert_eq!(t.step("G28.1"), None);
+    }
+
+    /// A program that moves the work origin (G10, G92, G43.1) runs elsewhere than the travel check saw.
+    #[test]
+    fn origin_changes_in_a_file() {
+        assert_eq!(origin_change_line("G21\n(G92 X0)\nG0 X1 ; G10\n"), None);
+        assert_eq!(origin_change_line("G21\n\ng92 x0 y0\nG0X1"), Some((3, 920)));
+        assert_eq!(origin_change_line("G10L20P1X0"), Some((1, 100)));
+        assert_eq!(origin_change_line("G0X0\nG43.1Z2"), Some((2, 431)));
+        assert_eq!(origin_change_line("G92.1"), Some((1, 921)));
+        assert_eq!(origin_change_line("G0 X1\nG49"), None, "safety line of many posts");
     }
 
     #[test]

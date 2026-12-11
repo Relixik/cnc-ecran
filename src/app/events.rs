@@ -83,6 +83,12 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     }
 }
 
+/// Premier rapport après un message d'accueil : la position est-elle perdue ? Un reset au repos la garde ; une carte
+/// qui redémarre vraiment repart de 0 machine, en Alarm si elle a le verrou d'origine, en Idle sinon.
+pub(super) fn lost_at_boot(state: &str, before: [f32; 3], now: [f32; 3]) -> bool {
+    state.starts_with("Alarm") || (now == [0.0; 3] && before != [0.0; 3])
+}
+
 fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
     match ev {
         Ev::Connected(p) => {
@@ -125,9 +131,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
         }
         Ev::Status(st) => {
-            if std::mem::take(&mut a.after_boot) && st.state.starts_with("Alarm") {
-                a.homed = [false; 3];
-            }
+            let boot = std::mem::take(&mut a.after_boot);
             if let Some(w) = st.wco {
                 a.wco = w;
                 a.has_wco = true;
@@ -146,8 +150,12 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
                 })
                 .collect();
             ui.set_axes(ModelRc::new(VecModel::from(axes)));
+            let mpos = [m.x as f32, m.y as f32, m.z as f32];
+            if boot && lost_at_boot(&st.state, a.mpos, mpos) {
+                a.homed = [false; 3];
+            }
             a.wpos = Some([w.x as f32, w.y as f32, w.z as f32]);
-            a.mpos = [m.x as f32, m.y as f32, m.z as f32];
+            a.mpos = mpos;
             ui.set_state_kind(grbl::state_kind(&st.state) as i32);
             ui.set_state_text(grbl::state_label(&st.state).into());
             ui.set_feed_text(format!("{:.0}", st.feed.unwrap_or(0.0)).into());

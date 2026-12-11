@@ -276,6 +276,8 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
 | « Ligne N du fichier : commande $ … interdite » | Le fichier contient une commande GRBL (`$H`, `$X`…), souvent ajoutée par le post-processeur. Retire-la (ou change de post-processeur) et fais la prise d'origine depuis l'écran. |
+| « Ligne N du fichier : G92 (ou G10, G43.1) déplace l'origine pièce » | Le fichier refait ses zéros en cours de route : le contrôle de course ne peut pas le suivre. Retire la ligne en FAO et fais les zéros depuis l'écran. |
+| « Prise d'origine désactivée ($22=0) » | Z EN HAUT, `G53`, `G28` et `G30` demandent la prise d'origine. Active-la (console : `$22=1`), puis **PRISE D'ORIGINE**. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
 | « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |

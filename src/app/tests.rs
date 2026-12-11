@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use slint::VecModel;
 
-use crate::actions::{self, Action};
+use crate::actions::{self, Action, Goto};
 use crate::job::gcode::MachineMove;
 use crate::job::toolpath;
 
@@ -14,7 +14,7 @@ use super::job::{
     wcs_reset_text, wcs_text,
 };
 use super::perform::{
-    cancel_jog, capped_feed, cont_dist, free_step, gate_state, jog_from, jog_line, jog_report, jog_stop,
+    cancel_jog, capped_feed, cont_dist, free_step, gate_state, goto_line, jog_from, jog_line, jog_report, jog_stop,
     screen_command, set_origin_line,
 };
 use super::publish::{connected_msg, probe_summary};
@@ -293,6 +293,61 @@ fn stock_origin_travel_stays_negative_at_machine_zero() {
         panic!("travel unknown");
     };
     assert_eq!((lo[0], hi[0], lo[2], hi[2]), (0.0, 400.0, -78.0, 0.0));
+}
+
+/// Before `$I` is read, the side of the travel is not guessed from the position: stock GRBL at the far end of an
+/// axis (machine 0) would look positive and let a jog run 400 mm into the stop.
+#[test]
+fn travel_side_before_build_options_ignores_the_position() {
+    let mut a = homed_app("VH", 3, [-0.01, -200.0, -10.0]);
+    a.build_opts = None;
+    let Travel::Known(lo, hi) = super::job::travel(&a) else {
+        panic!("travel unknown");
+    };
+    assert_eq!((lo[0], hi[0]), (-399.0, 0.0));
+}
+
+/// A relative program (G91) moves from where the bit is at start, not where it was at load.
+#[test]
+fn a_relative_program_is_checked_from_the_position_at_start() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -10.0]);
+    let lines: Vec<String> = ["G21", "G91", "G1X300F500"].iter().map(|s| s.to_string()).collect();
+    a.tp = toolpath::parse_from(&lines, [0.0, 0.0, -10.0]);
+    a.job = Some(("rel.nc".into(), lines));
+    assert_eq!(super::job::limits_problem(&a), "");
+    a.mpos = [200.0, 0.0, -10.0];
+    a.wpos = Some(a.mpos);
+    super::job::toolpath_from_here(&mut a);
+    assert!(
+        super::job::limits_problem(&a).starts_with("X :"),
+        "{}",
+        super::job::limits_problem(&a)
+    );
+}
+
+/// With `$13=1` the work zero check would compare inches with mm: going to it is refused, « Z en haut » (G53 in mm,
+/// travel from the settings) is not.
+#[test]
+fn going_to_the_work_zero_is_refused_while_grbl_reports_inches() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(goto_line(&a, Goto::Xy0).as_deref(), Ok("G90 G0 X0 Y0"));
+    a.grbl_settings.insert(13, "1".into());
+    for to in [Goto::Xy0, Goto::Z0] {
+        assert!(goto_line(&a, to).is_err_and(|e| e.contains("$13=0")), "{to:?}");
+    }
+    assert!(goto_line(&a, Goto::ZTop).is_ok());
+}
+
+/// A board that restarts on its own (no reset from the link) without the homing lock comes back in Idle at machine
+/// 0: the origin is lost. A reset at rest keeps the position, and a board locked at start reports Alarm.
+#[test]
+fn a_restart_that_zeroes_the_position_loses_the_origin() {
+    let here = [-120.0, -80.0, -5.0];
+    assert!(super::events::lost_at_boot("Idle", here, [0.0; 3]));
+    assert!(super::events::lost_at_boot("Alarm", here, here));
+    assert!(!super::events::lost_at_boot("Idle", here, here));
+    // Homed with the origin forced to 0 and still there: nothing moved.
+    assert!(!super::events::lost_at_boot("Idle", [0.0; 3], [0.0; 3]));
 }
 
 /// After a cancel the last report was taken in motion, up to 230 ms before: the machine is further on. A jog is cut

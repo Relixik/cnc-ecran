@@ -513,6 +513,62 @@ fn check_machine_coordinates_need_homing() {
     assert!(mdi("G0 X0 Y0", &idle()).is_ok());
 }
 
+/// G28 and G30 go to a position stored in machine coordinates: the named axes, or all three without an axis word.
+#[test]
+fn check_g28_g30_need_homing_like_g53() {
+    let mdi = |l: &str, g: &Gate| check(&Action::Mdi { line: l.into() }, g);
+    let z_homed = Gate {
+        homed: [false, false, true],
+        ..idle()
+    };
+    assert_eq!(mdi("G28", &z_homed).unwrap_err(), NOT_HOMED);
+    assert_eq!(mdi("G30 X0", &z_homed).unwrap_err(), NOT_HOMED);
+    assert!(mdi("G28 G91 Z0", &z_homed).is_ok());
+    assert!(
+        mdi(
+            "G28",
+            &Gate {
+                homed: [true; 3],
+                ..idle()
+            }
+        )
+        .is_ok()
+    );
+    assert!(mdi("G28.1", &idle()).is_ok(), "stores the position, moves nothing");
+}
+
+/// With homing off ($22=0), « fais l'origine » cannot be followed: the refusal says why.
+#[test]
+fn check_machine_coordinates_with_homing_off_say_so() {
+    let off = Gate {
+        homing_off: true,
+        ..idle()
+    };
+    assert_eq!(check(&Action::Goto { to: Goto::ZTop }, &off).unwrap_err(), HOMING_OFF);
+    assert_eq!(
+        check(
+            &Action::Mdi {
+                line: "G53 G0 Z-1".into()
+            },
+            &off
+        )
+        .unwrap_err(),
+        HOMING_OFF
+    );
+}
+
+/// Typed in the console, `$HZ` on a firmware without single-axis homing leaves GRBL stuck in the homing state.
+#[test]
+fn check_single_axis_homing_typed_needs_the_firmware_option() {
+    let mdi = |l: &str, g: &Gate| check(&Action::Mdi { line: l.into() }, g);
+    for l in ["$HZ", "$hx", " $HY"] {
+        assert_eq!(mdi(l, &idle()).unwrap_err(), NO_HOME_Z, "{l}");
+    }
+    assert!(mdi("$H", &idle()).is_ok());
+    assert!(mdi("$HZ", &Gate { home_z: true, ..idle() }).is_ok());
+    assert!(starts_homing(" $hz") && starts_homing("$H") && !starts_homing("G0 X0"));
+}
+
 #[test]
 fn check_mdi_refuses_lines_grbl_cannot_hold() {
     let long = format!("G1 X{} F100", "1".repeat(80));

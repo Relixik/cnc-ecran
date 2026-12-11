@@ -201,6 +201,8 @@ pub struct Gate {
     pub limit_alarm: bool,
     /// `$I` lists single-axis homing (`H`): `$HZ` exists.
     pub home_z: bool,
+    /// Homing disabled (`$22=0`): machine coordinates never mean anything.
+    pub homing_off: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -242,8 +244,8 @@ impl JogGuard {
 
 pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
 pub const DURING_TOOL_CHANGE: &str = "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y, ni changement de repère)";
-pub const NOT_HOMED: &str =
-    "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
+pub const NOT_HOMED: &str = "Prise d'origine pas faite : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Fais l'origine d'abord";
+pub const HOMING_OFF: &str = "Prise d'origine désactivée ($22=0) : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Active-la ($22=1) et fais l'origine";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
 pub const RESET_FIRST: &str = "Fin de course : GRBL n'accepte plus rien avant un reset du contrôleur (ou STOP)";
@@ -329,11 +331,33 @@ fn sets_wcs(w: &[(u8, f64)]) -> bool {
         .any(|&(c, v)| c == b'G' && (540..=590).contains(&code(v)) && code(v) % 10 == 0)
 }
 
-/// Moves an axis in machine coordinates (G53) before that axis was homed.
-fn g53_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
-    w.iter().any(|&(c, v)| c == b'G' && code(v) == 530)
-        && w.iter()
-            .any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z') && !homed[(c - b'X') as usize])
+/// Moves an axis in machine coordinates (G53, or G28/G30 to their stored position) before that axis was homed.
+/// G28/G30 without an axis word move all three.
+fn machine_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    let axes: Vec<usize> = w
+        .iter()
+        .filter(|&&(c, _)| matches!(c, b'X' | b'Y' | b'Z'))
+        .map(|&(c, _)| (c - b'X') as usize)
+        .collect();
+    let moved = if g(530) {
+        axes
+    } else if g(280) || g(300) {
+        if axes.is_empty() { vec![0, 1, 2] } else { axes }
+    } else {
+        return false;
+    };
+    moved.iter().any(|&k| !homed[k])
+}
+
+/// A manual line that starts a homing cycle (`$H`, `$HZ`…).
+pub fn starts_homing(line: &str) -> bool {
+    clean_gcode_line(line).is_some_and(|c| c.starts_with("$H"))
+}
+
+/// Refusal of a machine-coordinate move before homing: with `$22=0`, homing cannot be done at all.
+fn not_homed(g: &Gate) -> &'static str {
+    if g.homing_off { HOMING_OFF } else { NOT_HOMED }
 }
 
 /// Why a manual G-code line (MDI or macro) is refused in this state.
@@ -351,8 +375,12 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
     if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w) || sets_wcs(&w) || ends_program(&w)) {
         return Some(DURING_TOOL_CHANGE.into());
     }
-    if g53_unhomed(&w, g.homed) {
-        return Some(NOT_HOMED.into());
+    // Sans l'option H, GRBL reste bloqué en « Home » après `$HZ` (`system.c`).
+    if clean.len() > 2 && starts_homing(&clean) && !g.home_z {
+        return Some(NO_HOME_Z.into());
+    }
+    if machine_unhomed(&w, g.homed) {
+        return Some(not_homed(g).into());
     }
     None
 }
@@ -412,7 +440,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
         Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
-        Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(NOT_HOMED.into()),
+        Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(not_homed(g).into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
         Probe => ok(manual && idle),
