@@ -57,6 +57,8 @@ pub enum Line {
     Probe([f64; 3], bool),
     /// `[GC:G0 G54 …]` : mots de l'état modal.
     Modal(Vec<String>),
+    /// `[OPT:VZH,15,128]` (réponse à `$I`) : lettres des options de compilation.
+    Options(String),
     Other(String),
 }
 
@@ -136,6 +138,10 @@ pub fn parse_line(raw: &str) -> Line {
     if let Some(gc) = s.strip_prefix("[GC:").and_then(|g| g.strip_suffix(']')) {
         return Line::Modal(gc.split_whitespace().map(String::from).collect());
     }
+    if let Some(opt) = s.strip_prefix("[OPT:").and_then(|o| o.strip_suffix(']')) {
+        let letters = opt.split(',').next().unwrap_or_default();
+        return Line::Options(letters.to_string());
+    }
     if s.starts_with('[') {
         return Line::Feedback(s.to_string());
     }
@@ -171,6 +177,14 @@ pub fn forbidden_char_line(text: &str) -> Option<usize> {
     text.lines()
         .enumerate()
         .find_map(|(i, l)| clean_gcode_line(l).filter(|c| forbidden_char(c)).map(|_| i + 1))
+}
+
+/// First line (file numbering) holding a GRBL system command (`$H`, `$X`, `$J=`…): in a job it would bypass the
+/// guards, and `$H` leaves GRBL silent past the link watchdog.
+pub fn system_command_line(text: &str) -> Option<usize> {
+    text.lines()
+        .enumerate()
+        .find_map(|(i, l)| clean_gcode_line(l).filter(|c| c.starts_with('$')).map(|_| i + 1))
 }
 
 /// Retire commentaires et espaces d'une ligne de G-code. Renvoie None si la ligne est vide.
@@ -321,6 +335,15 @@ mod tests {
         );
     }
 
+    /// `$I` lists the compile options: `H` single-axis homing (`$HZ`), `Z` origin forced to 0 after homing.
+    #[test]
+    fn build_options_are_read() {
+        assert_eq!(parse_line("[OPT:VZH,15,128]"), Line::Options("VZH".into()));
+        assert_eq!(parse_line("[OPT:V,15,128]"), Line::Options("V".into()));
+        assert_eq!(parse_line("[OPT:]"), Line::Options(String::new()));
+        assert!(matches!(parse_line("[VER:1.1h.20190825:]"), Line::Feedback(_)));
+    }
+
     #[test]
     fn status_mpos_wco() {
         let l = parse_line("<Idle|MPos:1.000,-2.500,3.250|FS:0,0|WCO:0.000,1.000,2.000>");
@@ -405,5 +428,13 @@ mod tests {
         ] {
             assert_eq!(forbidden_char_line(example), None);
         }
+    }
+
+    /// A `$` line streamed as part of a job bypasses the guards, and `$H` silences GRBL past the link watchdog.
+    #[test]
+    fn system_commands_in_a_file_are_found_with_their_line() {
+        assert_eq!(system_command_line("G21\n(voir $H)\nG0 X1 ; $X\n"), None);
+        assert_eq!(system_command_line("G21\n\n $H\nG0 X1\n"), Some(3));
+        assert_eq!(system_command_line("$J=G91X1F100"), Some(1));
     }
 }

@@ -29,6 +29,8 @@ pub struct Snapshot {
     pub ov: [u32; 3],
     pub probe_contact: bool,
     pub check_mode: bool,
+    /// `$I` lists single-axis homing: the « Prise d'origine Z » button is shown.
+    pub home_z: bool,
     /// Probe plate, max depth, probe feed, retract (mm, mm/min), spindle speed (rpm).
     pub settings: [f64; 5],
     pub macros: Vec<String>,

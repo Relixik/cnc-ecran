@@ -50,6 +50,8 @@ export component AppWindow inherits Window {
     in property <string> message;
     in property <bool> message-error;
     in property <bool> check-mode: false;
+    // `$I` liste l'option H : `$HZ` existe (absent de GRBL 1.1h d'origine).
+    in property <bool> home-z: false;
 
     // --- Jog ---
     // Pas et vitesse séparés pour XY et Z ; jog-group choisit les réglages affichés (0 XY, 1 Z).
@@ -557,6 +559,7 @@ export component AppWindow inherits Window {
                     state-kind: root.state-kind;
                     check-mode: root.check-mode;
                     idle: root.idle;
+                    home-z: root.home-z;
                     selected-port <=> root.selected-port;
                     refresh-ports => { root.refresh-ports(); }
                     disconnect => { root.disconnect(); }

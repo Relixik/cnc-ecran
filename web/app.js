@@ -130,6 +130,8 @@ function render(s) {
   st.title = s.connected ? `État GRBL : ${s.state}` : "";
   $("unlock").hidden = !(s.connected && s.state_kind === KIND.alarm);
   $("pins").hidden = !s.connected;
+  // `$HZ` only when `$I` lists single-axis homing: stock GRBL 1.1h gets stuck in the homing state.
+  if ($("home-z")) $("home-z").hidden = !s.home_z;
   for (const el of $("pins").children) el.classList.toggle("on", s.pins.includes(el.dataset.pin));
 
   const ports = $("ports");
@@ -954,7 +956,7 @@ function setupControls() {
       textOf("label", "Machine"),
       rowOf(
         button("Prise d'origine ($H)", { action: "home" }, homing, "", "home"),
-        button("Prise d'origine Z", { action: "home_z" }, homing),
+        Object.assign(button("Prise d'origine Z", { action: "home_z" }, homing), { id: "home-z" }),
         button("Déverrouiller ($X)", { action: "unlock" }, (s) => can.manual(s) && s.state_kind === KIND.alarm, "", "unlock"),
       ),
     ),

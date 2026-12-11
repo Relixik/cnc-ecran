@@ -36,6 +36,45 @@ pub(super) fn job_summary(tp: &Toolpath, lines: usize) -> (String, String) {
     (short, bounds)
 }
 
+/// Course d'un axe en cotes machine. `t` : course ($13x) ; `positive` : espace machine positif (origine forcée à 0
+/// côté négatif) ; `home_neg` : origine côté négatif ($23) ; `guard` : ce qu'on laisse du côté du contact d'origine.
+/// GRBL standard place le contact à 0 (ou à -course) puis recule de `$27` : y revenir le presse à nouveau.
+pub(super) fn axis_range(t: f32, positive: bool, home_neg: bool, guard: f32) -> (f32, f32) {
+    match (positive, home_neg) {
+        (true, _) => (0.0, t),
+        (false, false) => (-t, -guard),
+        (false, true) => (-t + guard, 0.0),
+    }
+}
+
+/// Marge côté contact d'origine : le dégagement ($27, 1 mm au moins), sauf avec l'origine forcée à 0 (option Z de
+/// `$I`) où le contact est déjà hors de la course. Tant que `$I` n'est pas lu, on garde la marge.
+fn switch_guard(a: &App) -> f32 {
+    if a.build_opt('Z') {
+        return 0.0;
+    }
+    let pulloff = a.grbl_settings.get(&27).and_then(|v| v.trim().parse::<f32>().ok());
+    pulloff.unwrap_or(1.0).max(1.0)
+}
+
+/// Espace machine positif pour l'axe `k` : déduit du signe de la position machine, sinon de `$23`.
+fn positive_axis(a: &App, k: usize) -> bool {
+    let m = a.mpos[k];
+    if m > 0.5 {
+        true
+    } else if m < -0.5 {
+        false
+    } else {
+        a.homing_dir & (1 << k) != 0
+    }
+}
+
+/// Haut de la course Z en cotes machine, sous le contact d'origine (« Z en haut »).
+pub(super) fn z_top(a: &App) -> f32 {
+    let (positive, home_neg) = (positive_axis(a, 2), a.homing_dir & 4 != 0);
+    axis_range(a.travel[2].unwrap_or(0.0), positive, home_neg, switch_guard(a)).1
+}
+
 /// Course machine en repère pièce. GRBL standard : cotes machine de -course à 0.
 /// Avec l'origine forcée à 0 (cas probable de la 4040-PRO MAX), les axes dont l'origine
 /// est côté négatif ($23) vont de 0 à +course. Déduit du signe de la position machine.
@@ -52,18 +91,11 @@ pub(super) fn travel(a: &App) -> Travel {
         Some(true) => {
             let o = [a.wco.x as f32, a.wco.y as f32, a.wco.z as f32];
             let t = [tx, ty, tz];
+            let guard = switch_guard(a);
             let mut lo = [0.0f32; 3];
             let mut hi = [0.0f32; 3];
             for k in 0..3 {
-                let m = a.mpos[k];
-                let positive = if m > 0.5 {
-                    true
-                } else if m < -0.5 {
-                    false
-                } else {
-                    a.homing_dir & (1 << k) != 0
-                };
-                let (l, h) = if positive { (0.0, t[k]) } else { (-t[k], 0.0) };
+                let (l, h) = axis_range(t[k], positive_axis(a, k), a.homing_dir & (1 << k) != 0, guard);
                 lo[k] = l - o[k];
                 hi[k] = h - o[k];
             }
@@ -205,6 +237,11 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
         if let Some(n) = grbl::forbidden_char_line(&text) {
             return Err(format!(
                 "Ligne {n} du fichier : caractère que GRBL prendrait pour une commande temps réel (accent, ! ~ ?) hors commentaire. Fichier abîmé ? Régénère-le en FAO."
+            ));
+        }
+        if let Some(n) = grbl::system_command_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : commande $ (origine, déverrouillage…) interdite dans un programme. Retire-la et fais-la depuis l'écran."
             ));
         }
         if let Some(s) = shared.as_mut() {

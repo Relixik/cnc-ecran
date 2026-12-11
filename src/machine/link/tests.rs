@@ -159,7 +159,9 @@ fn tool_change_suspends_and_resumes() {
     w.handle_cmd(Cmd::Send("$J=G91X1F3000".into()));
     run_for(&mut w, Duration::from_millis(300));
     assert!(w.user_q.is_empty());
-    w.handle_cmd(Cmd::ResumeJob);
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
     run_for(&mut w, Duration::from_millis(5000));
     let evs: Vec<Ev> = rx.try_iter().collect();
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "usinage non terminé");
@@ -171,6 +173,20 @@ fn tool_change_suspends_and_resumes() {
         })
         .collect();
     assert!(sent.contains(&"M3S12000".to_string()), "broche non relancée : {sent:?}");
+}
+
+/// Many posts write `T2` on its own line before `M6`: the banner still names the tool.
+#[test]
+fn tool_number_on_its_own_line_is_shown() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(vec!["T2".to_string(), "M6".to_string(), "G0X1".to_string()].into()));
+    w.pump().unwrap();
+    port.answer("ok\r\nok\r\n<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e, Ev::ToolChange { tool: Some(2), line: 2 }))
+    );
 }
 
 /// STOP pendant un mouvement : pause, puis reset une fois arrêté, sans alarme.
@@ -281,7 +297,9 @@ fn tool_change_restores_the_program_modal_state() {
         w.handle_cmd(Cmd::Send(l.into()));
     }
     run_for(&mut w, Duration::from_millis(300));
-    w.handle_cmd(Cmd::ResumeJob);
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
     let evs = run_job(&mut w, &rx, Duration::from_secs(5));
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
     let l = log.lock().unwrap();
@@ -290,6 +308,27 @@ fn tool_change_restores_the_program_modal_state() {
         after.iter().all(|m| !m.rapid && m.feed == 100.0),
         "après le changement d'outil : {after:?}"
     );
+}
+
+/// After the probe the tool sits a few mm above the stock where the user probed; the next program line is often
+/// a rapid X/Y move. REPRENDRE raises Z first, before the modal state and the spindle.
+#[test]
+fn resume_after_tool_change_raises_z_first() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G21G90", "T2M6", "G0X50Y50"].map(String::from).to_vec().into(),
+    ));
+    w.pump().unwrap();
+    port.answer("ok\r\n<Idle|MPos:0.000,0.000,-60.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(w.job.as_ref().unwrap().suspended);
+    let before = port.lines().len();
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
+    w.pump().unwrap();
+    let sent = port.lines();
+    assert_eq!(sent.get(before).map(String::as_str), Some("G53 G0 Z-1"), "{sent:?}");
 }
 
 /// An error after a resume names the program's line, not the index in the resume list.
@@ -533,6 +572,56 @@ fn stop_after_an_alarm_resets_at_once() {
     assert!(w.stopping.is_none());
 }
 
+/// GRBL ignores `!` and `?` during a homing cycle: STOP resets at once instead of after the 5 s fallback. The
+/// position is not known yet, so the reset loses nothing.
+#[test]
+fn stop_during_homing_resets_at_once() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$H".into()));
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Stop);
+    assert!(
+        port.sent.lock().unwrap().contains(&rt::RESET),
+        "reset attendu pendant la prise d'origine"
+    );
+    assert!(w.stopping.is_none());
+}
+
+/// A link declared lost mid-job asks for a feed hold before letting go: a board that does not reset on port open
+/// would otherwise run its buffered lines with nobody watching. Outside a job, nothing is sent (a hold in Idle
+/// would leave GRBL paused).
+#[test]
+fn lost_link_holds_a_running_job() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(vec!["G1X100F1000".to_string()].into()));
+    w.pump().unwrap();
+    w.close(Some("GRBL ne répond plus".into()));
+    assert!(port.sent.lock().unwrap().contains(&rt::HOLD), "pause attendue");
+
+    let (mut w, _rx, port) = script_worker();
+    w.close(Some("GRBL ne répond plus".into()));
+    assert!(!port.sent.lock().unwrap().contains(&rt::HOLD), "pause hors usinage");
+}
+
+/// `$#` ends with the last probe since power-up (`[PRB:…]`): only a G38 line in flight makes it a probe result.
+#[test]
+fn probe_line_of_a_parameter_report_is_not_a_probe() {
+    let probes = |rx: &Receiver<Ev>| rx.try_iter().filter(|e| matches!(e, Ev::Probe(..))).count();
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$#".into()));
+    w.pump().unwrap();
+    port.answer("[G54:0.000,0.000,0.000]\r\n[PRB:1.000,2.000,-3.000:1]\r\nok\r\n");
+    w.pump().unwrap();
+    assert_eq!(probes(&rx), 0, "$# pris pour un palpage");
+
+    w.handle_cmd(Cmd::Send("G91".into()));
+    w.handle_cmd(Cmd::Send("G38.2 Z-10 F100".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n[PRB:1.000,2.000,-3.000:1]\r\nok\r\n");
+    w.pump().unwrap();
+    assert_eq!(probes(&rx), 1);
+}
+
 /// RESET right after PAUSE (the machine still braking, Hold:1) would raise ALARM:3: the reset waits for Hold:0.
 #[test]
 fn stop_while_braking_waits_for_the_hold_to_complete() {
@@ -662,6 +751,8 @@ fn error_9_after_an_alarm_is_not_reported() {
 #[test]
 fn grbl_answers_come_as_typed_events() {
     let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("G38.2Z-10F20".into()));
+    w.pump().unwrap();
     port.answer("$130=400.000\r\n[PRB:1.000,2.000,-3.000:1]\r\n[GC:G0 G55 M3]\r\nGrbl 1.1h ['$' for help]\r\n");
     w.pump().unwrap();
     let evs: Vec<Ev> = rx.try_iter().collect();
@@ -690,6 +781,25 @@ fn grbl_answers_come_as_typed_events() {
     assert!(console.contains(&"[PRB:1.000,2.000,-3.000:1]"), "{console:?}");
 }
 
+/// The build options (`$I`) are asked on connect with the settings: they tell whether `$HZ` exists and where
+/// the homing switches sit in machine coordinates.
+#[test]
+fn build_options_are_asked_on_connect_and_published() {
+    let (tx, rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    port.answer("ok\r\n");
+    for _ in 0..4 {
+        w.pump().unwrap();
+        port.answer("ok\r\n");
+    }
+    assert!(port.lines().contains(&"$I".to_string()), "{:?}", port.lines());
+    port.answer("[VER:1.1h.20190825:]\r\n[OPT:VZ,15,128]\r\nok\r\n");
+    w.pump().unwrap();
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::Options(o) if o == "VZ")));
+}
+
 /// GRBL answers `ok` to the empty resync line sent on connect: that `ok` must not be taken for the answer to
 /// `$G`, else every later answer is one line early (a `$H` reported done while homing).
 #[test]
@@ -699,7 +809,7 @@ fn resync_line_answer_is_counted() {
     let port = ScriptPort::default();
     w.attach(Box::new(port.clone()), "test");
     w.pump().unwrap();
-    assert_eq!(port.lines(), ["$G", "$$"]);
+    assert_eq!(port.lines(), ["$G", "$$", "$I"]);
     port.answer("ok\r\n");
     w.pump().unwrap();
     assert_eq!(

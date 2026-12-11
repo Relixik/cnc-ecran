@@ -38,8 +38,8 @@ pub enum Cmd {
     /// Octet temps réel (non compté dans le buffer)
     Realtime(u8),
     StartJob(JobLines),
-    /// Reprise après un changement d'outil.
-    ResumeJob,
+    /// Reprise après un changement d'outil ; `raise` remonte Z avant tout (la fraise est restée près de la pièce).
+    ResumeJob { raise: String },
     Pause,
     Resume,
     Stop,
@@ -84,6 +84,8 @@ pub enum Ev {
     Probe([f64; 3], bool),
     /// Mots de l'état modal lu avec `$G`.
     Modal(Vec<String>),
+    /// Lettres des options de compilation lues avec `$I` (`H` : `$HZ` possible, `Z` : origine forcée à 0).
+    Options(String),
     /// GRBL vient de démarrer ou de redémarrer.
     Welcome,
 }
@@ -186,12 +188,20 @@ fn writes_eeprom(line: &str) -> bool {
     (g(100) && (l(2) || l(20))) || g(281) || g(301)
 }
 
+/// Ligne de palpage (G38.2 à G38.5) : GRBL répond `[PRB:…]` avant son « ok ».
+fn is_probe(line: &str) -> bool {
+    words(&line.to_ascii_uppercase())
+        .iter()
+        .any(|&(c, v)| c == b'G' && (382..=385).contains(&code(v)))
+}
+
 struct Worker {
     ev: Sender<Ev>,
     port: Option<Box<dyn Port>>,
     rx: Vec<u8>,
-    /// Lignes envoyées en attente de « ok »/« error » : (longueur, origine, numéro de ligne du job)
-    pending: VecDeque<(usize, Origin, usize)>,
+    /// Lignes envoyées en attente de « ok »/« error » : (longueur, origine, numéro de ligne du job, palpage G38 dont
+    /// le `[PRB]` n'est pas encore arrivé).
+    pending: VecDeque<(usize, Origin, usize, bool)>,
     inflight: usize,
     user_q: VecDeque<String>,
     job: Option<Job>,
@@ -298,7 +308,11 @@ impl Worker {
     /// Relit l'état modal, et les réglages tant qu'ils n'ont pas été reçus : une carte qui redémarre perd ce
     /// qu'on lui a envoyé avant son message d'accueil.
     fn request_config(&mut self) {
-        let wanted: &[&str] = if self.config_seen { &["$G"] } else { &["$G", "$$"] };
+        let wanted: &[&str] = if self.config_seen {
+            &["$G"]
+        } else {
+            &["$G", "$$", "$I"]
+        };
         for q in wanted {
             if !self.user_q.iter().any(|l| l == q) {
                 self.user_q.push_back(q.to_string());
@@ -346,9 +360,10 @@ impl Worker {
                 }
                 self.publish_homing(true);
             }
-            Cmd::ResumeJob => {
+            Cmd::ResumeJob { raise } => {
                 if let Some(j) = self.job.as_mut().filter(|j| j.suspended) {
                     j.suspended = false;
+                    self.user_q.push_back(raise);
                     // Le palpage ou une commande manuelle a pu changer l'état modal (G0, F, G91…) : on remet
                     // celui du programme, puis la broche coupée pour le changement.
                     let modal = Modal::after(&j.lines[..j.next]);
@@ -411,13 +426,18 @@ impl Worker {
         // en vol. Une carte qui redémarre à l'ouverture la perd, son message d'accueil vide alors `pending`.
         self.write_rt(b'\n');
         self.inflight = 1;
-        self.pending.push_back((1, Origin::User, 0));
+        self.pending.push_back((1, Origin::User, 0, false));
         self.user_sent.push_back(String::new());
         self.write_rt(rt::STATUS);
         self.request_config();
     }
 
     fn close(&mut self, why: Option<String>) {
+        // Liaison perdue en plein usinage : une carte qui ne redémarre pas à l'ouverture du port finirait son
+        // tampon sans surveillance. Hors usinage, une pause laisserait GRBL en « Hold ».
+        if why.is_some() && self.job.is_some() {
+            self.write_rt(rt::HOLD);
+        }
         if self.port.take().is_some() {
             if self.job.take().is_some() {
                 self.emit(Ev::JobAborted("liaison fermée".into()));
@@ -458,9 +478,11 @@ impl Worker {
         if self.job.take().is_some() {
             self.emit(Ev::JobAborted("arrêt demandé".into()));
         }
+        // Pendant `$H`, GRBL ignore `!` et `?` ; la position n'est pas encore connue, le reset ne perd rien.
+        let homing = self.user_sent.iter().any(|l| l.trim().to_ascii_uppercase().starts_with("$H"));
         self.user_q.clear();
         self.publish_homing(false);
-        if self.alarmed {
+        if self.alarmed || homing {
             self.write_rt(rt::RESET);
             return;
         }
@@ -591,7 +613,7 @@ impl Worker {
             p.flush()?;
             self.inflight += len;
             self.eeprom_wait = eeprom;
-            self.pending.push_back((len, origin, idx));
+            self.pending.push_back((len, origin, idx, is_probe(&line)));
             match origin {
                 Origin::User => {
                     self.user_q.pop_front();
@@ -608,7 +630,7 @@ impl Worker {
     }
 
     fn ack(&mut self, err: Option<u32>) {
-        let Some((len, origin, idx)) = self.pending.pop_front() else {
+        let Some((len, origin, idx, _)) = self.pending.pop_front() else {
             return;
         };
         self.inflight = self.inflight.saturating_sub(len);
@@ -652,7 +674,7 @@ impl Worker {
     fn on_line(&mut self, s: &str) {
         match grbl::parse_line(s) {
             Line::Ok => {
-                let user = matches!(self.pending.front(), Some((_, Origin::User, _)));
+                let user = matches!(self.pending.front(), Some((_, Origin::User, ..)));
                 self.ack(None);
                 if user {
                     self.emit(Ev::Console {
@@ -712,8 +734,8 @@ impl Worker {
                         j.tool_wait = false;
                         // En mode test, aucun outil à changer : on continue.
                         j.suspended = !check;
-                        // La ligne M6 (sans M6) sera envoyée à la reprise ; on lit son T.
-                        let tool = strip_m6(&format!("{}M6", j.lines[j.next])).and_then(|(_, t)| t);
+                        // La ligne M6 (sans M6) sera envoyée à la reprise ; le T peut être sur une ligne d'avant.
+                        let tool = Modal::after(&j.lines[..=j.next]).tool;
                         let line = j.program_line(j.next).unwrap_or(j.program_done() + 1);
                         (!check).then_some((tool, line))
                     }
@@ -765,7 +787,18 @@ impl Worker {
                 });
             }
             Line::Probe(p, ok) => {
-                self.emit(Ev::Probe(p, ok));
+                // `$#` se termine aussi par `[PRB:…]` (dernier palpage depuis l'allumage) : ce n'en est pas un.
+                if let Some(e) = self.pending.iter_mut().find(|e| e.3) {
+                    e.3 = false;
+                    self.emit(Ev::Probe(p, ok));
+                }
+                self.emit(Ev::Console {
+                    text: s.into(),
+                    out: false,
+                });
+            }
+            Line::Options(letters) => {
+                self.emit(Ev::Options(letters));
                 self.emit(Ev::Console {
                     text: s.into(),
                     out: false,

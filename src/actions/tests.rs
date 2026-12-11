@@ -34,6 +34,39 @@ fn check_mdi_refuses_realtime_and_control_bytes() {
     );
 }
 
+/// The web sends the jog step and feed as numbers: a negative step would move against the button's direction,
+/// a huge one is unbounded when the travel is unknown, and a direction of 5 would multiply the step.
+#[test]
+fn check_jog_refuses_values_the_screen_cannot_send() {
+    let jog = |dx: i8, step: f64, feed: f64| Action::Jog {
+        dx,
+        dy: 0,
+        dz: 0,
+        step,
+        feed,
+    };
+    assert!(check(&jog(1, 10.0, 1000.0), &idle()).is_ok());
+    assert!(check(&jog(-1, 0.001, 1000.0), &idle()).is_ok());
+    assert!(check(&jog(1, 400.0, 1000.0), &idle()).is_ok());
+    for bad in [
+        jog(1, -10.0, 1000.0),
+        jog(1, 0.0, 1000.0),
+        jog(1, 401.0, 1000.0),
+        jog(1, f64::NAN, 1000.0),
+        jog(1, 10.0, 0.0),
+        jog(1, 10.0, -100.0),
+        jog(1, 10.0, f64::INFINITY),
+        jog(5, 10.0, 1000.0),
+        jog(0, 10.0, 1000.0),
+    ] {
+        assert!(check(&bad, &idle()).is_err(), "{bad:?}");
+    }
+    let start = |dz: i8, feed: f64| Action::JogStart { dx: 0, dy: 0, dz, feed };
+    assert!(check(&start(-1, 300.0), &idle()).is_ok());
+    assert!(check(&start(-1, -300.0), &idle()).is_err());
+    assert!(check(&start(-2, 300.0), &idle()).is_err());
+}
+
 #[test]
 fn check_set_macros_refuses_what_macros_txt_cannot_hold() {
     let m = |name: &str, cmds: &[&str]| MacroDef {
@@ -198,11 +231,23 @@ fn check_override_cannot_send_reset() {
 fn check_homing_allowed_in_alarm_like_the_screen() {
     let g = Gate {
         state: Kind::Alarm,
+        home_z: true,
         ..idle()
     };
     assert!(check(&Action::HomeZ, &g).is_ok());
     assert!(check(&Action::Unlock, &g).is_ok());
     assert!(check(&Action::Unlock, &idle()).is_err());
+}
+
+/// Stock GRBL 1.1h is built without single-axis homing: `$HZ` answers error:3 and leaves GRBL stuck in the
+/// homing state. It is sent only when `$I` lists the `H` option.
+#[test]
+fn check_z_homing_needs_the_firmware_option() {
+    let e = check(&Action::HomeZ, &idle()).unwrap_err();
+    assert!(e.contains("$I"), "{e}");
+    let g = Gate { home_z: true, ..idle() };
+    assert!(check(&Action::HomeZ, &g).is_ok());
+    assert!(check(&Action::Home, &idle()).is_ok());
 }
 
 #[test]

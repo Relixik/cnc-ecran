@@ -1,7 +1,7 @@
 //! Actions de l'écran et du web, après les garde-fous communs.
 
 use std::cell::RefCell;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use slint::Model;
 
@@ -15,7 +15,7 @@ use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
 
 use super::file_list::refresh_files;
-use super::job::{limits_problem, load_file, travel};
+use super::job::{limits_problem, load_file, travel, z_top};
 use super::publish::set_msg;
 use super::settings_view::{apply_settings, setting_range, show_macros};
 use super::{App, Travel};
@@ -47,6 +47,7 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         homed: a.homed,
         homing: a.homing,
         limit_alarm: a.limit_alarm,
+        home_z: a.build_opt('H'),
     }
 }
 
@@ -62,17 +63,44 @@ pub(super) fn capped_feed(dx: i8, dy: i8, dz: i8, feed: f64, rates: [f32; 3]) ->
 /// Pas saisi au pavé : 0.001 mm (résolution de la ligne de jog) à 400 mm (course de la machine).
 pub(super) fn free_step(text: &str) -> Result<f64, String> {
     match text.replace(',', ".").parse::<f64>() {
-        Ok(v) if (0.001..=400.0).contains(&v) => Ok(v),
+        Ok(v) if actions::JOG_STEPS.contains(&v) => Ok(v),
         _ => Err(format!("Pas invalide : « {text} » (0.001 à 400 mm)")),
     }
 }
 
+/// Un rapport d'état a jusqu'à 200 ms de retard : un jog envoyé depuis moins longtemps peut ne pas y paraître.
+const JOG_REPORT_LAG: Duration = Duration::from_millis(500);
+
+/// Départ d'un nouveau jog (repère pièce) : GRBL l'ajoute à la fin de celui qui tourne encore, pas à la dernière
+/// position lue. `last` : envoi et cible du jog précédent.
+pub(super) fn jog_from(wpos: [f64; 3], last: Option<(Instant, [f64; 3])>, jogging: bool, now: Instant) -> [f64; 3] {
+    match last {
+        Some((sent, target)) if jogging || now.saturating_duration_since(sent) < JOG_REPORT_LAG => target,
+        _ => wpos,
+    }
+}
+
+/// Remontée avant de reprendre un programme : en haut de la course, ou sans prise d'origine (G53 ne désigne alors
+/// rien) au plus haut du programme `prog_top` (Z pièce), sans jamais descendre.
+fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
+    if a.homed[2] {
+        resume::Raise::Machine(z_top(a))
+    } else {
+        resume::Raise::Work(prog_top.max(a.wpos.map_or(f32::MIN, |w| w[2])))
+    }
+}
+
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
-pub(super) fn jog_line(a: &App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
-    let delta = match (travel(a), a.wpos) {
-        (Travel::Known(lo, hi), Some(w)) => actions::jog_deltas(dir, dist, w.map(f64::from), lo, hi)?,
+pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
+    let now = Instant::now();
+    let from = a
+        .wpos
+        .map(|w| jog_from(w.map(f64::from), a.jog_target, a.state == "Jog", now));
+    let delta = match (travel(a), from) {
+        (Travel::Known(lo, hi), Some(f)) => actions::jog_deltas(dir, dist, f, lo, hi)?,
         _ => dir.map(|d| f64::from(d) * dist),
     };
+    a.jog_target = from.map(|f| (now, [0, 1, 2].map(|k| f[k] + delta[k])));
     let mut s = String::from("$J=G91 G21");
     for (name, d) in ["X", "Y", "Z"].iter().zip(delta) {
         if d != 0.0 {
@@ -181,6 +209,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         }
         Action::JogStop => {
             a.jog_guard.stop();
+            a.jog_target = None;
             let _ = tx.send(Cmd::Realtime(rt::JOG_CANCEL));
         }
         // Sans attendre `Ev::Homing` : un jog demandé entre-temps passerait le garde-fou.
@@ -222,10 +251,10 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             {
                 return Err(e);
             }
-            send(match to {
-                Goto::Xy0 => "G90 G0 X0 Y0",
-                Goto::Z0 => "G90 G0 Z0",
-                Goto::ZTop => "G53 G0 Z0",
+            send(&match to {
+                Goto::Xy0 => "G90 G0 X0 Y0".to_string(),
+                Goto::Z0 => "G90 G0 Z0".to_string(),
+                Goto::ZTop => format!("G53 G0 Z{}", fmt_num(f64::from(z_top(a)))),
             })
         }
         Action::Wcs { name } => {
@@ -295,6 +324,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         }
         Action::Stop => {
             a.jog_guard.stop();
+            a.jog_target = None;
             a.stop_requested = a.job_running;
             let _ = tx.send(Cmd::Stop);
         }
@@ -365,8 +395,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 Some(l) => l.source.iter().position(|&s| s as usize >= line),
                 None => Some(line),
             };
-            // Sans prise d'origine, G53 ne désigne pas le haut de la course : on remonte au plus haut du programme.
-            let raise = (!a.homed[2]).then(|| tp.max[2].max(a.wpos.map_or(f32::MIN, |w| w[2])));
+            let raise = raise_z(a, tp.max[2]);
             let Some((at, r)) = at.and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r))) else {
                 return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
             };
@@ -385,7 +414,8 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             }
         }
         Action::ResumeToolChange => {
-            let _ = tx.send(Cmd::ResumeJob);
+            let raise = raise_z(a, a.tp.max[2]).line();
+            let _ = tx.send(Cmd::ResumeJob { raise });
         }
         Action::ProbeGrid { .. } | Action::CheckFlatness { .. } => {
             let grid = matches!(action, Action::ProbeGrid { .. });

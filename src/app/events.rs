@@ -62,6 +62,7 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     }
 
     if a.jog_guard.expired(Instant::now()) {
+        a.jog_target = None;
         let _ = a.tx.send(Cmd::Realtime(rt::JOG_CANCEL));
         set_msg(ui, "Déplacement arrêté : le navigateur ne répond plus", true);
     }
@@ -93,11 +94,19 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             set_msg(ui, &text, error);
         }
         Ev::Homing(h) => a.homing = h,
+        Ev::Options(o) => {
+            a.build_opts = Some(o);
+            ui.set_home_z(a.build_opt('H'));
+            a.renderer.invalidate();
+            a.path_dirty = true;
+        }
         Ev::Disconnected(why) => {
             a.connected = false;
             a.homed = [false; 3];
             a.homing = false;
             a.limit_alarm = false;
+            a.build_opts = None;
+            ui.set_home_z(false);
             a.wcs.clear();
             a.job_starting = false;
             a.jog_guard.stop();

@@ -136,6 +136,8 @@ pub struct Sim {
     hard_limits: bool,
     /// Après ALARM:1/2 : GRBL boucle sans rien traiter ni répondre jusqu'au reset.
     locked: bool,
+    /// Ligne `[PRB:…]` du dernier palpage, répétée à la fin de `$#` comme GRBL.
+    last_probe: String,
     log: Option<SimLogRef>,
 }
 
@@ -176,6 +178,7 @@ impl Sim {
             soft_limits: opts.soft_limits,
             hard_limits: opts.hard_limits,
             locked: false,
+            last_probe: "[PRB:0.000,0.000,0.000:0]".into(),
             log,
         };
         if opts.boot.is_zero() {
@@ -613,13 +616,8 @@ impl Sim {
             self.alarm = true;
             self.say("ALARM:5");
         }
-        self.say(&format!(
-            "[PRB:{:.3},{:.3},{:.3}:{}]",
-            t[0],
-            t[1],
-            t[2],
-            u8::from(found)
-        ));
+        self.last_probe = format!("[PRB:{:.3},{:.3},{:.3}:{}]", t[0], t[1], t[2], u8::from(found));
+        self.say(&self.last_probe.clone());
         Ok(())
     }
 
@@ -666,7 +664,8 @@ impl Sim {
             }
             "I" => {
                 self.say("[VER:1.1h.20190825:SIMULATEUR]");
-                self.say("[OPT:V,15,128]");
+                // Z : origine forcée à 0 (voir `bound`) ; H : `$HZ` accepté.
+                self.say("[OPT:VZH,15,128]");
             }
             "G" => self.say(&format!(
                 "[GC:G{} G54 G17 G{} G{} G94 M{} M9 T0 F{} S{}]",
@@ -680,6 +679,7 @@ impl Sim {
             "#" => {
                 let w = self.wco;
                 self.say(&format!("[G54:{:.3},{:.3},{:.3}]", w[0], w[1], w[2]));
+                self.say(&self.last_probe.clone());
             }
             "$" => {
                 let limits = [

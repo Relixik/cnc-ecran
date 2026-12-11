@@ -18,6 +18,7 @@ export component MachinePage inherits HorizontalLayout {
     in property <int> state-kind;
     in property <bool> check-mode;
     in property <bool> idle;
+    in property <bool> home-z;
     in-out property <bool> reset-armed;
     in-out property <bool> settings-open;
     callback refresh-ports();
@@ -169,7 +170,7 @@ export component MachinePage inherits HorizontalLayout {
                     enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
                     clicked => { root.command("$H"); }
                 }
-                Btn {
+                if root.home-z: Btn {
                     text: "PRISE D'ORIGINE Z";
                     icon: Icons.zup;
                     enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);

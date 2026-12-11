@@ -130,6 +130,8 @@ pub(super) struct App {
     history_rev: u64,
     /// Coupe-circuit des déplacements continus lancés depuis le web.
     jog_guard: JogGuard,
+    /// Dernier jog envoyé : quand, et sa cible en repère pièce (un jog suivant part de là, voir `jog_from`).
+    jog_target: Option<(Instant, [f64; 3])>,
     /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
     job_started_at: u64,
     stop_requested: bool,
@@ -152,6 +154,8 @@ pub(super) struct App {
     limit_alarm: bool,
     /// Message d'accueil reçu, premier état pas encore lu : une carte qui démarre en alarme a perdu sa position.
     after_boot: bool,
+    /// Options de compilation lues avec `$I` (`H` : `$HZ` possible, `Z` : origine forcée à 0) ; `None` avant.
+    build_opts: Option<String>,
 }
 
 /// Ce que l'écran sait de la course machine, en repère pièce.
@@ -229,6 +233,7 @@ impl App {
             files_rev: 0,
             history_rev: 0,
             jog_guard: JogGuard::default(),
+            jog_target: None,
             job_started_at: 0,
             stop_requested: false,
             job_starting: false,
@@ -240,7 +245,13 @@ impl App {
             homing: false,
             limit_alarm: false,
             after_boot: false,
+            build_opts: None,
         }
+    }
+
+    /// Option de compilation listée par `$I` ; faux tant qu'elle n'est pas lue.
+    pub(super) fn build_opt(&self, letter: char) -> bool {
+        self.build_opts.as_deref().is_some_and(|o| o.contains(letter))
     }
 
     /// Lance le serveur web, affiche l'usinage interrompu et les réglages enregistrés.

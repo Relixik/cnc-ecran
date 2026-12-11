@@ -225,8 +225,9 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
    sur le PCB : l'écran tient compte de la carte (voir section 9).
 4. Retire la plaque, **rallume la défonceuse**, puis **Usinage** → **REPRENDRE** →
    **CONFIRMER** (second appui : il confirme que la fraise tourne ; sur le PC, une question
-   le demande). L'écran remet d'abord l'état du programme (G0/G1, avance, G90…) que le
-   palpage a modifié.
+   le demande). L'écran remonte d'abord Z en haut de la course (sans prise d'origine : au
+   plus haut du programme), puis remet l'état du programme (G0/G1, avance, G90…) que le
+   palpage a modifié : le premier déplacement ne frôle pas les brides.
 
 > Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y et les
 > commandes `$` : ils décaleraient la suite de l'usinage.
@@ -247,8 +248,8 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | ZÉRO XYZ | `G10 L20 P0 X0 Y0 Z0` | Idem pour les 3 axes |
 | ALLER À X0 Y0 | `G90 G0 X0 Y0` | Revient au-dessus du zéro pièce (**remonte Z avant !**) |
 | ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
-| Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine (après la prise d'origine seulement) |
-| PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
+| Z EN HAUT | `G53 G0 Z-1` | Remonte Z en haut de la machine, juste sous le contact d'origine (après la prise d'origine seulement). L'écart vaut le dégagement `$27` (1 mm au moins) : `G53 G0 Z0` presserait à nouveau le contact |
+| PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul. Le bouton n'apparaît que si le firmware la propose (option `H` de `$I`) : GRBL 1.1h d'origine ne l'a pas et resterait bloqué |
 | MARCHE / ARRÊT | `M3` / `M5` | Broche, avec un relais seulement (`broche_relais = 1`, voir 2.4) |
 
 ---
@@ -264,6 +265,7 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | Avertissement orange « Course machine pas encore lue » | Attends quelques secondes après la connexion ; si ça reste : **Machine → ACTUALISER → CONNECTER**. |
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
+| « Ligne N du fichier : commande $ … interdite » | Le fichier contient une commande GRBL (`$H`, `$X`…), souvent ajoutée par le post-processeur. Retire-la (ou change de post-processeur) et fais la prise d'origine depuis l'écran. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
 | « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |

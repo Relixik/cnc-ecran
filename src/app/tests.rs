@@ -1,13 +1,13 @@
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::actions::Action;
+use crate::actions::{self, Action};
 use crate::job::toolpath;
 
 use super::Travel;
 use super::format::fmt_ago;
-use super::job::{job_summary, limits_text, tool_change_text, wcs_text};
-use super::perform::{capped_feed, free_step, screen_command};
+use super::job::{axis_range, job_summary, limits_text, tool_change_text, wcs_text};
+use super::perform::{capped_feed, free_step, jog_from, screen_command};
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
 
@@ -167,6 +167,40 @@ fn screen_buttons_map_to_guarded_actions() {
             assert!(["$$", "$#", "$G", "$I"].contains(&c.as_str()), "{c:?} devient Mdi");
         }
     }
+}
+
+/// GRBL queues a jog behind the one running: two quick presses near the end of travel must be cut from the
+/// first one's target, not from the last status report (up to 200 ms old).
+#[test]
+fn a_jog_queued_behind_another_starts_at_its_target() {
+    let now = Instant::now();
+    let pos = [385.0, 0.0, 0.0];
+    let first = [395.0, 0.0, 0.0];
+    let lo = [0.0f32; 3];
+    let hi = [400.0f32, 400.0, 0.0];
+    // Sent 50 ms ago, the status still says Idle at 385: the jog is queued behind the first one.
+    let from = jog_from(pos, Some((now - Duration::from_millis(50), first)), false, now);
+    let d = actions::jog_deltas([1, 0, 0], 10.0, from, lo, hi).unwrap();
+    assert!(from[0] + d[0] <= 400.0, "{from:?} + {d:?}");
+    // Still jogging, long after the send.
+    assert_eq!(jog_from(pos, Some((now - Duration::from_secs(3), first)), true, now), first);
+    // Done: the report is the truth again.
+    assert_eq!(jog_from(pos, Some((now - Duration::from_secs(3), first)), false, now), pos);
+    assert_eq!(jog_from(pos, None, true, now), pos);
+}
+
+/// Stock GRBL sets the homing switch at machine 0 and backs off by the pull-off ($27): the travel stops short of
+/// the switch on the homing side, else a jog to the end or `G53 G0 Z0` presses it again (ALARM:1 with $21=1).
+/// With the origin forced to 0 (`$I` option Z), the switch is already outside the travel.
+#[test]
+fn travel_stays_off_the_homing_switch() {
+    // Z homes up (bit 0 of $23 clear), standard negative space.
+    assert_eq!(axis_range(75.0, false, false, 1.0), (-75.0, -1.0));
+    // X homes to the negative side: the switch is at -travel.
+    assert_eq!(axis_range(400.0, false, true, 1.0), (-399.0, 0.0));
+    // Origin forced to 0: positive space on that side, nothing to remove.
+    assert_eq!(axis_range(400.0, true, true, 0.0), (0.0, 400.0));
+    assert_eq!(axis_range(75.0, false, false, 0.0), (-75.0, 0.0));
 }
 
 /// The limits check blocks a start when it cannot be done, except when homing is off ($22=0), where it is

@@ -199,6 +199,8 @@ pub struct Gate {
     pub homing: bool,
     /// ALARM:1/2 since the last GRBL start: it ignores every line until a reset.
     pub limit_alarm: bool,
+    /// `$I` lists single-axis homing (`H`): `$HZ` exists.
+    pub home_z: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -246,8 +248,24 @@ pub const NOT_HOMED: &str =
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
 pub const RESET_FIRST: &str = "Fin de course : GRBL n'accepte plus rien avant un reset du contrôleur (ou STOP)";
+pub const NO_HOME_Z: &str =
+    "Prise d'origine de Z seul absente de ce firmware ($I sans l'option H) : utilise la prise d'origine complète";
 pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
+
+/// Jog step typed on the keypad or sent by the web: the jog line's resolution up to the machine's travel.
+pub const JOG_STEPS: std::ops::RangeInclusive<f64> = 0.001..=400.0;
+
+/// Why jog values are refused: the web sends them as plain numbers.
+fn jog_refusal(dir: [i8; 3], step: Option<f64>, feed: f64) -> Option<String> {
+    if dir.iter().any(|d| !(-1..=1).contains(d)) || dir == [0; 3] {
+        return Some("Direction de déplacement invalide".into());
+    }
+    if step.is_some_and(|s| !JOG_STEPS.contains(&s)) {
+        return Some("Pas de déplacement invalide (0.001 à 400 mm)".into());
+    }
+    (!(feed.is_finite() && feed > 0.0)).then(|| "Vitesse de déplacement invalide".into())
+}
 
 /// Stays this far inside the travel: GRBL rounds the jog target and refuses (error:15) one a hair outside.
 const TRAVEL_MARGIN: f64 = 0.01;
@@ -369,12 +387,15 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Connect { .. } => ok(!g.job_running),
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         Disconnect | Reset => ok(g.connected && !g.job_running),
+        Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),
+        JogStart { dx, dy, dz, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
         Jog { .. } | JogStart { .. } => ok(manual && matches!(g.state, Kind::Idle | Kind::Moving)),
         JogKeep | JogStop | Stop => ok(g.connected),
         Override { byte } if !(0x90..=0x9D).contains(byte) => Err("Commande temps réel refusée".into()),
         Override { .. } => ok(g.connected),
         // GRBL accepts homing in alarm; the screen offers $HZ in that state.
         Home | HomeZ if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
+        HomeZ if !g.home_z => Err(NO_HOME_Z.into()),
         Home | HomeZ => ok(manual && matches!(g.state, Kind::Idle | Kind::Alarm)),
         Unlock => ok(manual && g.state == Kind::Alarm),
         Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),

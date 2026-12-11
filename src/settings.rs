@@ -198,8 +198,8 @@ pub fn load_macros() -> Vec<(String, Vec<String>)> {
         let _ = std::fs::write(
             &path,
             format!(
-                "{MACROS_HEADER}Parking | G53 G0 Z0 ; G53 G0 X0 Y0\n\
-                 Au-dessus du zéro | G53 G0 Z0 ; G90 G0 X0 Y0 ; G0 Z5\n"
+                "{MACROS_HEADER}Parking | G53 G0 Z-1 ; G53 G0 X0 Y0\n\
+                 Au-dessus du zéro | G53 G0 Z-1 ; G90 G0 X0 Y0 ; G0 Z5\n"
             ),
         );
     }

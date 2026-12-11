@@ -51,6 +51,8 @@ pub struct Modal {
     /// 30, 40 or 50.
     pub spindle: i32,
     pub speed: Option<f64>,
+    /// Last `T` word: often on its own line before `M6`.
+    pub tool: Option<u32>,
 }
 
 impl Default for Modal {
@@ -65,6 +67,7 @@ impl Default for Modal {
             feed: None,
             spindle: 50,
             speed: None,
+            tool: None,
         }
     }
 }
@@ -86,6 +89,7 @@ impl Modal {
                 (b'M', 20 | 300) => self.spindle = 50,
                 (b'F', _) => self.feed = Some(v),
                 (b'S', _) => self.speed = Some(v),
+                (b'T', _) if v >= 0.0 => self.tool = Some(v as u32),
                 _ => {}
             }
         }
