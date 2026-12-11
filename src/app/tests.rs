@@ -1,0 +1,169 @@
+use std::path::PathBuf;
+use std::time::Instant;
+
+use crate::actions::Action;
+use crate::job::toolpath;
+
+use super::Travel;
+use super::format::fmt_ago;
+use super::job::{job_summary, limits_text, tool_change_text, wcs_text};
+use super::perform::{capped_feed, free_step, screen_command};
+use super::publish::{connected_msg, probe_summary};
+use super::settings_view::edit_title;
+
+/// A program in inches (G20): the dimensions shown are in mm, like the toolpath.
+#[test]
+fn job_summary_follows_program_units() {
+    let lines: Vec<String> = ["G20 G90", "G0 X0 Y0 Z0.2", "G1 Z-0.1 F10", "X2 Y1"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (short, bounds) = job_summary(&toolpath::parse_from(&lines, [0.0; 3]), lines.len());
+    assert!(
+        short.starts_with("51 × 25 × 8 mm") && short.contains("Z mini -2.5"),
+        "{short}"
+    );
+    assert!(bounds.contains("X 0.0 → 50.8"), "{bounds}");
+    let (short, _) = job_summary(&toolpath::parse_from(&[], [0.0; 3]), 0);
+    assert_eq!(short, "0 lignes");
+}
+
+/// The limits check uses the active work offset: a program that switches to another one would be checked
+/// against the wrong origin.
+#[test]
+fn program_in_another_work_system_is_flagged() {
+    let used = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let t = wcs_text(&used(&["G54"]), "G55");
+    assert!(t.contains("G54") && t.contains("G55"), "{t}");
+    assert!(wcs_text(&used(&["G55"]), "G55").is_empty());
+    assert!(wcs_text(&[], "G55").is_empty());
+    assert!(!wcs_text(&used(&["G55", "G56"]), "G55").is_empty());
+    // Active system not read yet ($G): nothing to compare.
+    assert!(wcs_text(&used(&["G54"]), "").is_empty());
+}
+
+/// The 4040-PRO MAX router has its own power switch: M5 does not stop it, so the banner must not say it stopped.
+#[test]
+fn tool_change_banner_asks_to_switch_the_router_off() {
+    let t = tool_change_text(Some(2), 120);
+    assert!(t.contains("T2") && t.contains("ligne 120"), "{t}");
+    assert!(t.contains("interrupteur"), "{t}");
+    assert!(!t.contains("Broche arrêtée"), "{t}");
+}
+
+#[test]
+fn jog_feed_is_capped_by_the_slowest_moving_axis() {
+    let rates = [3000.0, 2500.0, 1000.0];
+    assert_eq!(capped_feed(1, 0, 0, 3000.0, rates), 3000.0);
+    assert_eq!(capped_feed(0, 1, 0, 3000.0, rates), 2500.0);
+    assert_eq!(capped_feed(0, 0, -1, 3000.0, rates), 1000.0);
+    assert_eq!(capped_feed(1, 1, 1, 500.0, rates), 500.0);
+    assert_eq!(
+        capped_feed(0, 0, 1, 3000.0, [3000.0, 3000.0, 0.0]),
+        3000.0,
+        "rate unknown"
+    );
+}
+
+#[test]
+fn probe_summary_tells_contact_from_miss() {
+    let at = Instant::now();
+    assert_eq!(probe_summary(None).1, 0);
+    assert_eq!(probe_summary(Some(&(at, Ok(-42.135)))).1, 1);
+    let (text, kind) = probe_summary(Some(&(at, Err("aucun contact sur 10 mm de descente".into()))));
+    assert_eq!(kind, 2);
+    assert!(
+        text.contains("aucun contact") && text.contains("n'a pas changé"),
+        "{text}"
+    );
+}
+
+#[test]
+fn ages_are_relative_and_keypad_titles_show_the_range() {
+    assert_eq!(fmt_ago(30), "à l'instant");
+    assert_eq!(fmt_ago(5 * 60), "il y a 5 min");
+    assert_eq!(fmt_ago(3 * 3600 + 59), "il y a 3 h");
+    assert_eq!(fmt_ago(2 * 86_400), "il y a 2 j");
+    assert!(edit_title(2).ends_with("de 0.5 à 100"), "{}", edit_title(2));
+    assert_eq!(edit_title(20), "Commande G-code à envoyer");
+}
+
+#[test]
+fn free_step_accepts_a_comma_and_rejects_out_of_range() {
+    assert_eq!(free_step("2.5"), Ok(2.5));
+    assert_eq!(free_step("0,05"), Ok(0.05));
+    assert_eq!(free_step("400"), Ok(400.0));
+    for bad in ["0", "-1", "0.0001", "401", "", "abc"] {
+        assert!(free_step(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn connection_keeps_the_web_server_error_visible() {
+    let msg = "Interface web indisponible : port 80 occupé";
+    let web = Some(msg);
+    assert_eq!(connected_msg(None, false, web, "COM3"), (msg.to_string(), true));
+    assert_eq!(
+        connected_msg(None, false, None, "COM3"),
+        ("Connecté à COM3".to_string(), false)
+    );
+    let pending = (PathBuf::from("/g/boite.nc"), 41);
+    let (text, error) = connected_msg(Some(&pending), false, web, "COM3");
+    assert!(
+        text.starts_with("Usinage de boite.nc interrompu à la ligne 42") && error,
+        "{text}"
+    );
+}
+
+/// Chaque bouton de l'écran doit tomber sur l'action qui porte son garde-fou : un texte de `main.slint`
+/// non reconnu deviendrait `Mdi`, permis pendant un déplacement.
+#[test]
+fn screen_buttons_map_to_guarded_actions() {
+    let slint = include_str!("../../ui/main.slint");
+    let quoted = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
+    let mut commands = Vec::new();
+    for (i, l) in slint.lines().enumerate() {
+        let Some(arg) = l
+            .split("root.command(")
+            .nth(1)
+            .and_then(|r| r.rsplit_once(')'))
+            .map(|(a, _)| a)
+        else {
+            continue;
+        };
+        if arg.contains("a.name") {
+            commands.extend(["X", "Y", "Z"].map(|a| arg.replace("\" + a.name + \"", a).replace('"', "")));
+        } else if arg.contains('"') {
+            commands.extend(quoted(arg));
+        } else {
+            // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus.
+            let list = slint
+                .lines()
+                .take(i)
+                .filter(|f| f.contains(&format!("for {arg} in [")))
+                .last();
+            commands.extend(quoted(list.expect("valeurs de la boucle")));
+        }
+    }
+    assert!(commands.len() > 15, "{commands:?}");
+    for c in &commands {
+        if let Action::Mdi { .. } = screen_command(c) {
+            assert!(["$$", "$#", "$G", "$I"].contains(&c.as_str()), "{c:?} devient Mdi");
+        }
+    }
+}
+
+/// The limits check blocks a start when it cannot be done, except when homing is off ($22=0), where it is
+/// impossible for good: a notice is shown at start instead.
+#[test]
+fn limits_check_blocks_when_the_travel_is_unknown() {
+    let prog = Some(([0.0, 0.0, -1.0], [50.0, 40.0, 5.0]));
+    assert!(limits_text(&Travel::Unknown, prog).contains("pas encore lue"));
+    assert!(limits_text(&Travel::NotHomed, prog).contains("Prise d'origine pas faite"));
+    assert_eq!(limits_text(&Travel::NoHoming, prog), "");
+    assert_eq!(limits_text(&Travel::Unknown, None), "", "aucun programme chargé");
+    let inside = Travel::Known([-100.0, -100.0, -30.0], [300.0, 300.0, 20.0]);
+    assert_eq!(limits_text(&inside, prog), "");
+    let low = Travel::Known([-100.0, -100.0, -0.5], [300.0, 300.0, 20.0]);
+    assert!(limits_text(&low, prog).starts_with("Z : le programme descend"));
+}

@@ -68,7 +68,13 @@ série). Une fois la page web validée, le supprimer à la main sur le CB1 :
   - `history.rs` : historique des usinages (`historique.csv`) ; `resume.rs` : reprise à une ligne
 - `src/leveling/` : carte de hauteurs et correction du programme (autonivelage PCB)
 - `src/web/` : serveur HTTP (tiny_http), SSE, routes ; page dans `web/`
-- `src/main.rs` : branchement interface ↔ liaison, `perform()` exécute toutes les actions
+- `src/app/` : l'application de l'écran
+  - `mod.rs` : état (`App`) ; `callbacks.rs` : rappels de l'interface, une fonction par page
+  - `events.rs` : boucle d'événements GRBL (liaison, demandes du web, avancement, connexion automatique)
+  - `perform.rs` : `perform()` exécute toutes les actions, de l'écran comme du web
+  - `job.rs`, `file_list.rs`, `path_view.rs`, `publish.rs`, `settings_view.rs`, `autolevel.rs` : programme chargé,
+    page Fichiers, vue du parcours, état publié, réglages, pilotage de l'autonivelage
+- `src/main.rs` : démarrage et `--bench`
 - `src/actions/` : actions et garde-fous communs à l'écran et au web
 - `src/shared.rs` : état publié pour le web ; `src/settings.rs` : réglages ; `src/surfacing.rs` : surfaçage
 - `src/testutil/` : données communes aux tests
