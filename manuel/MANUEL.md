@@ -77,9 +77,10 @@ Si le voyant ne s'allume pas : ne lance **pas** de palpage, la fraise descendrai
 
 ### 2.4 La broche (molette)
 
-Sur la 4040-PRO MAX, la vitesse se règle à la **molette du moteur**.
-Si les boutons MARCHE / ARRÊT de l'écran n'agissent pas sur ta broche, allume-la et
-éteins-la à la main : **toujours avant de lancer l'usinage et après la fin**.
+Sur la 4040-PRO MAX, la défonceuse a **son propre interrupteur** et la vitesse se règle à
+sa **molette**. Les boutons MARCHE / ARRÊT de l'écran ne l'arrêtent pas : allume-la et
+éteins-la à la main, **toujours avant de lancer l'usinage, après la fin, et avant de
+toucher la fraise**. STOP arrête les déplacements, pas la fraise.
 
 ---
 
@@ -139,6 +140,9 @@ Page **Tableau** :
    - **Pas à pas** : chaque appui avance du pas choisi.
    - **Continu (maintenir)** : la machine bouge tant que tu gardes le doigt appuyé.
    - Utilise **Z+ / Z−** pour descendre près de la pièce et bien viser, puis remonte.
+   - Une fois l'origine machine faite, la machine s'arrête au **bout de sa course** au lieu
+     d'aller taper la butée : un pas trop grand est raccourci, et un appui vers une butée déjà
+     atteinte est refusé. **ALLER À X0 Y0 / Z0** est refusé si le zéro est hors course.
 3. Appuie sur **ZÉRO XY**. Les positions X et Y affichent 0.000.
 
 > Le petit bouton **0** à droite de chaque axe fait le zéro d'un seul axe.
@@ -189,7 +193,7 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 ### Étape 6 — Lancer
 
 1. Lunettes, aspiration, mains hors de la zone.
-2. Allume la **broche** (molette ou bouton MARCHE) et règle sa vitesse.
+2. Allume la **défonceuse** à son interrupteur et règle sa vitesse à la molette.
 3. **Usinage** → **DÉMARRER**.
 4. Suis la progression : la partie **rouge** est usinée, le point blanc et rouge est la fraise,
    avec le temps écoulé et le temps restant estimé.
@@ -208,14 +212,16 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 
 ### Étape 7 — Changement d'outil (si le programme en contient, M6)
 
-1. L'usinage se met en attente, la broche est coupée, un bandeau orange s'affiche.
+1. L'usinage se met en attente et un bandeau orange s'affiche. **La défonceuse tourne
+   toujours** : coupe-la à son interrupteur avant de toucher la fraise.
 2. **Tableau** → **Z EN HAUT**, change la fraise.
 3. **Palpage** → refais le **zéro Z** avec la plaque (la nouvelle fraise n'a pas la même longueur).
    **Ne refais pas le zéro X/Y.** Avec l'autonivelage actif, pose la plaque n'importe où
    sur le PCB : l'écran tient compte de la carte (voir section 9).
-4. Retire la plaque, puis **Usinage** → **REPRENDRE** (la broche est relancée si
-   l'écran la commande ; sinon, rallume-la à la main avant). L'écran remet d'abord l'état
-   du programme (G0/G1, avance, G90…) que le palpage a modifié.
+4. Retire la plaque, **rallume la défonceuse**, puis **Usinage** → **REPRENDRE** →
+   **CONFIRMER** (second appui : il confirme que la fraise tourne ; sur le PC, une question
+   le demande). L'écran remet d'abord l'état du programme (G0/G1, avance, G90…) que le
+   palpage a modifié.
 
 > Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y et les
 > commandes `$` : ils décaleraient la suite de l'usinage.

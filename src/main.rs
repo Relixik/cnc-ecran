@@ -143,6 +143,8 @@ struct App {
     /// Axes dont la prise d'origine a été faite depuis la connexion : sans elle, les cotes machine (G53, course)
     /// ne veulent rien dire.
     homed: [bool; 3],
+    /// Un `$H` est en file ou en cours (GRBL ne répond pas à `?` pendant l'origine : l'état affiché est figé).
+    homing: bool,
     /// Message d'accueil reçu, premier état pas encore lu : une carte qui démarre en alarme a perdu sa position.
     after_boot: bool,
 }
@@ -741,6 +743,7 @@ fn gate(ui: &AppWindow, a: &App) -> Gate {
         // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
         out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
         homed: a.homed,
+        homing: a.homing,
     }
 }
 
@@ -761,14 +764,27 @@ fn free_step(text: &str) -> Result<f64, String> {
     }
 }
 
-fn jog_line(dx: i8, dy: i8, dz: i8, dist: f64, feed: f64) -> String {
+/// La défonceuse de la 4040-PRO MAX a son propre interrupteur : le M5 envoyé au M6 ne l'arrête pas.
+fn tool_change_text(tool: Option<u32>, line: usize) -> String {
+    let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
+    format!(
+        "Changement d'outil ({t}) à la ligne {line}. Coupez la défonceuse à son interrupteur : l'écran ne l'arrête pas. Remontez Z, changez la fraise, refaites le palpage Z (onglet Palpage), rallumez la défonceuse, puis REPRENDRE."
+    )
+}
+
+/// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
+fn jog_line(a: &App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
+    let delta = match (travel(a), a.wpos) {
+        (Travel::Known(lo, hi), Some(w)) => actions::jog_deltas(dir, dist, w.map(f64::from), lo, hi)?,
+        _ => dir.map(|d| f64::from(d) * dist),
+    };
     let mut s = String::from("$J=G91 G21");
-    for (name, d) in [("X", dx), ("Y", dy), ("Z", dz)] {
-        if d != 0 {
-            s += &format!(" {name}{:.3}", d as f64 * dist);
+    for (name, d) in ["X", "Y", "Z"].iter().zip(delta) {
+        if d != 0.0 {
+            s += &format!(" {name}{d:.3}");
         }
     }
-    s + &format!(" F{feed:.0}")
+    Ok(s + &format!(" F{feed:.0}"))
 }
 
 /// Pas et vitesse de jog de l'écran pour XY ou Z ; un index de pas négatif désigne le pas saisi au pavé.
@@ -849,12 +865,17 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             let _ = tx.send(Cmd::Disconnect);
         }
         Action::Jog { dx, dy, dz, step, feed } => {
-            send(&jog_line(dx, dy, dz, step, capped_feed(dx, dy, dz, feed, a.rates)));
+            send(&jog_line(
+                a,
+                [dx, dy, dz],
+                step,
+                capped_feed(dx, dy, dz, feed, a.rates),
+            )?);
         }
         Action::JogStart { dx, dy, dz, feed } => {
             let feed = capped_feed(dx, dy, dz, feed, a.rates);
             let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
-            send(&jog_line(dx, dy, dz, dist, feed));
+            send(&jog_line(a, [dx, dy, dz], dist, feed)?);
             if origin == Origin::Web {
                 a.jog_guard.start(Instant::now());
             }
@@ -867,8 +888,11 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             a.jog_guard.stop();
             let _ = tx.send(Cmd::Realtime(rt::JOG_CANCEL));
         }
-        Action::Home => send("$H"),
-        Action::HomeZ => send("$HZ"),
+        // Sans attendre `Ev::Homing` : un jog demandé entre-temps passerait le garde-fou.
+        Action::Home | Action::HomeZ => {
+            a.homing = true;
+            send(if matches!(action, Action::Home) { "$H" } else { "$HZ" });
+        }
         Action::Unlock => send("$X"),
         Action::Zero { x, y, z } => {
             // Un zéro X/Y rend la carte inutilisable : la surface ne compte plus.
@@ -897,11 +921,18 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             };
             send(&format!("G10 L20 P0 {axis}{}", fmt_num(value + surface)));
         }
-        Action::Goto { to } => send(match to {
-            Goto::Xy0 => "G90 G0 X0 Y0",
-            Goto::Z0 => "G90 G0 Z0",
-            Goto::ZTop => "G53 G0 Z0",
-        }),
+        Action::Goto { to } => {
+            if let Travel::Known(lo, hi) = travel(a)
+                && let Some(e) = actions::goto_refusal(to, lo, hi)
+            {
+                return Err(e);
+            }
+            send(match to {
+                Goto::Xy0 => "G90 G0 X0 Y0",
+                Goto::Z0 => "G90 G0 Z0",
+                Goto::ZTop => "G53 G0 Z0",
+            })
+        }
         Action::Wcs { name } => {
             if !["G54", "G55", "G56", "G57", "G58", "G59"].contains(&name.as_str()) {
                 return Err(format!("Repère inconnu : {name}"));
@@ -972,8 +1003,9 @@ fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Resul
             a.stop_requested = a.job_running;
             let _ = tx.send(Cmd::Stop);
         }
+        // Un 0x18 direct pendant le freinage d'une pause (Hold:1) lève l'alarme 3 : la liaison attend l'arrêt.
         Action::Reset => {
-            let _ = tx.send(Cmd::Realtime(rt::RESET));
+            let _ = tx.send(Cmd::Stop);
         }
         Action::CheckMode => send("$C"),
         Action::LoadFile { path } => load_file(ui, a, path)?,
@@ -1558,6 +1590,7 @@ fn main() -> Result<(), slint::PlatformError> {
         probe: None,
         grbl_settings: std::collections::BTreeMap::new(),
         homed: [false; 3],
+        homing: false,
         after_boot: false,
     }));
     {
@@ -2083,7 +2116,11 @@ fn main() -> Result<(), slint::PlatformError> {
             let Some(ui) = weak.upgrade() else { return };
             let mut a = app.borrow_mut();
 
-            let files_dirty = a.shared.lock().map(|mut s| std::mem::take(&mut s.files_dirty)).unwrap_or(false);
+            let files_dirty = a
+                .shared
+                .lock()
+                .map(|mut s| std::mem::take(&mut s.files_dirty))
+                .unwrap_or(false);
             if files_dirty {
                 refresh_files(&ui, &mut a);
             }
@@ -2108,9 +2145,11 @@ fn main() -> Result<(), slint::PlatformError> {
                             connected_msg(a.pending_resume.as_ref(), a.job.is_some(), a.web_error.as_deref(), &p);
                         set_msg(&ui, &text, error);
                     }
+                    Ev::Homing(h) => a.homing = h,
                     Ev::Disconnected(why) => {
                         a.connected = false;
                         a.homed = [false; 3];
+                        a.homing = false;
                         a.job_starting = false;
                         a.jog_guard.stop();
                         a.wpos = None;
@@ -2173,7 +2212,10 @@ fn main() -> Result<(), slint::PlatformError> {
                         }
                         if let Some(gc) = text.strip_prefix("[GC:") {
                             let words: Vec<&str> = gc.trim_end_matches(']').split_whitespace().collect();
-                            if let Some(w) = words.iter().find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(w)) {
+                            if let Some(w) = words
+                                .iter()
+                                .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(w))
+                            {
                                 ui.set_wcs((*w).into());
                             }
                             ui.set_spindle_running(words.iter().any(|w| *w == "M3" || *w == "M4"));
@@ -2182,9 +2224,16 @@ fn main() -> Result<(), slint::PlatformError> {
                             a.homing_dir = v;
                             a.path_dirty = true;
                         }
-                        for (k, key) in ["$110=", "$111=", "$112=", "$120=", "$121=", "$122="].iter().enumerate() {
+                        for (k, key) in ["$110=", "$111=", "$112=", "$120=", "$121=", "$122="]
+                            .iter()
+                            .enumerate()
+                        {
                             if let Some(v) = text.strip_prefix(key).and_then(|v| v.trim().parse::<f32>().ok()) {
-                                if k < 3 { a.rates[k] = v } else { a.accel[k - 3] = v }
+                                if k < 3 {
+                                    a.rates[k] = v
+                                } else {
+                                    a.accel[k - 3] = v
+                                }
                                 if !a.tp.is_empty() {
                                     a.est = a.tp.remaining_times(a.rates, a.accel);
                                     ui.set_loaded_info(job_info(&a).into());
@@ -2213,11 +2262,20 @@ fn main() -> Result<(), slint::PlatformError> {
                                 set_msg(&ui, "Palpage : aucun contact", true);
                             }
                         }
-                        let kind = if out { 1 } else if text.starts_with("Erreur") || text.starts_with("Alarme") { 2 } else { 0 };
+                        let kind = if out {
+                            1
+                        } else if text.starts_with("Erreur") || text.starts_with("Alarme") {
+                            2
+                        } else {
+                            0
+                        };
                         if let Ok(mut s) = a.shared.lock() {
                             s.push_console(text.clone(), kind as u8);
                         }
-                        a.console.push(ConsoleLine { text: text.into(), kind });
+                        a.console.push(ConsoleLine {
+                            text: text.into(),
+                            kind,
+                        });
                         if a.console.row_count() > CONSOLE_MAX {
                             a.console.remove(0);
                         }
@@ -2288,9 +2346,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ev::ToolChange { tool, line } => {
                         let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
                         ui.set_job_suspended(true);
-                        ui.set_tool_change_text(
-                            format!("Changement d'outil ({t}) à la ligne {line}. Broche arrêtée. Remontez Z, changez la fraise, refaites le palpage Z (onglet Palpage), puis reprenez.").into(),
-                        );
+                        ui.set_tool_change_text(tool_change_text(tool, line).into());
                         ui.set_page(2);
                         set_msg(&ui, &format!("Changement d'outil : installez l'outil {t}"), false);
                     }
@@ -2325,7 +2381,11 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ev::JobAborted(why) => {
                         a.job_running = false;
                         ui.set_locked(false);
-                        let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(a.job_first);
+                        let line =
+                            a.tp.segs
+                                .get(a.exec_seg)
+                                .map(|s| s.line as usize)
+                                .unwrap_or(a.job_first);
                         a.resume_hint = Some(line);
                         if let Some(p) = a.job_path.clone() {
                             save_resume(&p, line);
@@ -2334,7 +2394,11 @@ fn main() -> Result<(), slint::PlatformError> {
                         ui.set_job_suspended(false);
                         a.job_end = Some(Instant::now());
                         ui.set_job_running(false);
-                        set_msg(&ui, &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1), true);
+                        set_msg(
+                            &ui,
+                            &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1),
+                            true,
+                        );
                         let result = if a.stop_requested { "arrêté" } else { "interrompu" };
                         record_history(&mut a, result, &why, Some(line + 1));
                     }
@@ -2382,10 +2446,18 @@ fn main() -> Result<(), slint::PlatformError> {
                     "terminé".to_string()
                 } else if a.job_running && !a.est.is_empty() {
                     // Estimation corrigée par la vitesse réellement observée depuis le début.
-                    let start_seg = a.tp.segs.iter().position(|s| s.line as usize >= a.job_first).unwrap_or(0);
+                    let start_seg =
+                        a.tp.segs
+                            .iter()
+                            .position(|s| s.line as usize >= a.job_first)
+                            .unwrap_or(0);
                     let left = a.est[a.exec_seg.min(a.est.len() - 1)];
                     let done_est = a.est[start_seg] - left;
-                    let ratio = if done_est > 5.0 { (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0) } else { 1.0 };
+                    let ratio = if done_est > 5.0 {
+                        (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0)
+                    } else {
+                        1.0
+                    };
                     format!("≈ {}", fmt_duration(Duration::from_secs_f32(left * ratio)))
                 } else {
                     "-".to_string()
@@ -2393,7 +2465,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_progress_left(left.into());
             }
 
-            let warn = if a.job_running { String::new() } else { limits_problem(&a) };
+            let warn = if a.job_running {
+                String::new()
+            } else {
+                limits_problem(&a)
+            };
             if warn != a.job_warning {
                 ui.set_job_warning(warn.clone().into());
                 a.job_warning = warn;
@@ -2449,6 +2525,15 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The 4040-PRO MAX router has its own power switch: M5 does not stop it, so the banner must not say it stopped.
+    #[test]
+    fn tool_change_banner_asks_to_switch_the_router_off() {
+        let t = tool_change_text(Some(2), 120);
+        assert!(t.contains("T2") && t.contains("ligne 120"), "{t}");
+        assert!(t.contains("interrupteur"), "{t}");
+        assert!(!t.contains("Broche arrêtée"), "{t}");
+    }
 
     #[test]
     fn jog_feed_is_capped_by_the_slowest_moving_axis() {

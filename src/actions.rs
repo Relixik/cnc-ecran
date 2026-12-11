@@ -201,6 +201,8 @@ pub struct Gate {
     pub out_of_limits: bool,
     /// Axes dont la prise d'origine est faite (X, Y, Z).
     pub homed: [bool; 3],
+    /// A `$H` is queued or running.
+    pub homing: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -246,8 +248,54 @@ pub const DURING_TOOL_CHANGE: &str =
 pub const NOT_HOMED: &str =
     "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
+pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
 pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
+
+/// Stays this far inside the travel: GRBL rounds the jog target and refuses (error:15) one a hair outside.
+const TRAVEL_MARGIN: f64 = 0.01;
+
+/// Signed jog distance per axis, cut so the target stays inside the travel `lo..hi` (work coordinates). Each axis
+/// is cut on its own: a diagonal along an edge slides on it.
+pub fn jog_deltas(dir: [i8; 3], dist: f64, pos: [f64; 3], lo: [f32; 3], hi: [f32; 3]) -> Result<[f64; 3], String> {
+    let mut d = [0.0; 3];
+    for k in 0..3 {
+        let room = match dir[k].signum() {
+            1 => f64::from(hi[k]) - TRAVEL_MARGIN - pos[k],
+            -1 => pos[k] - f64::from(lo[k]) - TRAVEL_MARGIN,
+            _ => continue,
+        };
+        let step = dist.min(room);
+        if step >= 0.001 {
+            d[k] = f64::from(dir[k].signum()) * step;
+        }
+    }
+    if d.iter().all(|&v| v == 0.0) {
+        let axes: Vec<String> = ["X", "Y", "Z"]
+            .iter()
+            .zip(dir)
+            .filter(|(_, s)| *s != 0)
+            .map(|(n, s)| format!("{n}{}", if s > 0 { "+" } else { "-" }))
+            .collect();
+        return Err(format!(
+            "Bout de course : {} ne peut pas aller plus loin",
+            axes.join(" ")
+        ));
+    }
+    Ok(d)
+}
+
+/// Why going to the work zero is refused: it lies outside the travel.
+pub fn goto_refusal(to: Goto, lo: [f32; 3], hi: [f32; 3]) -> Option<String> {
+    let axes: &[usize] = match to {
+        Goto::Xy0 => &[0, 1],
+        Goto::Z0 => &[2],
+        Goto::ZTop => return None,
+    };
+    axes.iter()
+        .any(|&k| !(lo[k]..=hi[k]).contains(&0.0))
+        .then(|| "Le zéro pièce est hors de la course machine : refais le zéro avant d'y aller".into())
+}
 
 /// Sets the X or Y work origin (G10, G92), which would shift the rest of a suspended job.
 fn sets_xy_origin(w: &[(u8, f64)]) -> bool {
@@ -298,6 +346,29 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
     };
     let ok = |cond: bool| if cond { Ok(()) } else { busy() };
     match action {
+        Jog { .. }
+        | JogStart { .. }
+        | Home
+        | HomeZ
+        | Unlock
+        | Zero { .. }
+        | SetWork { .. }
+        | Goto { .. }
+        | Wcs { .. }
+        | SpindleOn { .. }
+        | Probe
+        | Mdi { .. }
+        | Macro { .. }
+        | CheckMode
+        | StartJob { .. }
+        | ResumeAt { .. }
+        | ResumeToolChange
+        | ProbeGrid { .. }
+        | CheckFlatness { .. }
+            if g.homing =>
+        {
+            Err(HOMING.into())
+        }
         Connect { .. } => ok(!g.job_running),
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         Disconnect | Reset => ok(g.connected && !g.job_running),
@@ -688,6 +759,86 @@ mod tests {
                 feed: 500.0
             }
         );
+    }
+
+    /// GRBL answers no `?` while homing, so the state stays the last Idle: a jog queued then would start on its own
+    /// when homing ends, and its 0x85 cancel is ignored outside the Jog state.
+    #[test]
+    fn check_homing_in_progress_refuses_every_line_but_stop_works() {
+        let g = Gate { homing: true, ..idle() };
+        for a in [
+            Action::Jog {
+                dx: 1,
+                dy: 0,
+                dz: 0,
+                step: 1.0,
+                feed: 500.0,
+            },
+            Action::JogStart {
+                dx: 1,
+                dy: 0,
+                dz: 0,
+                feed: 500.0,
+            },
+            Action::Home,
+            Action::HomeZ,
+            Action::Unlock,
+            Action::Zero {
+                x: true,
+                y: false,
+                z: false,
+            },
+            Action::Goto { to: Goto::Xy0 },
+            Action::Probe,
+            Action::Mdi { line: "G0 X1".into() },
+            Action::Macro { index: 0, name: None },
+            Action::CheckMode,
+            Action::StartJob { load: 0 },
+        ] {
+            assert_eq!(check(&a, &g).unwrap_err(), HOMING, "{a:?}");
+        }
+        for a in [Action::Stop, Action::Pause, Action::JogStop, Action::Reset] {
+            assert!(check(&a, &g).is_ok(), "{a:?}");
+        }
+    }
+
+    const LO: [f32; 3] = [-100.0, -50.0, -70.0];
+    const HI: [f32; 3] = [300.0, 350.0, 8.0];
+
+    /// A continuous jog asks for up to 400 mm: its target is brought back inside the travel, so it neither runs into
+    /// a limit switch ($20=0) nor gets refused whole with error:15 ($20=1).
+    #[test]
+    fn jog_target_stays_inside_the_travel() {
+        let d = jog_deltas([1, 0, 0], 133.0, [290.0, 0.0, 0.0], LO, HI).unwrap();
+        assert!((d[0] - 9.99).abs() < 1e-6 && d[1] == 0.0 && d[2] == 0.0, "{d:?}");
+        let d = jog_deltas([0, 0, -1], 400.0, [0.0, 0.0, 5.0], LO, HI).unwrap();
+        assert!((d[2] + 74.99).abs() < 1e-6, "{d:?}");
+        // Far from the edges, the step is untouched.
+        assert_eq!(
+            jog_deltas([-1, 1, 0], 10.0, [0.0, 0.0, 0.0], LO, HI).unwrap(),
+            [-10.0, 10.0, 0.0]
+        );
+        // Diagonal along an edge: the blocked axis stays, the other one moves.
+        let d = jog_deltas([1, -1, 0], 20.0, [0.0, -50.0, 0.0], LO, HI).unwrap();
+        assert_eq!(d, [20.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn jog_at_the_end_of_travel_is_refused() {
+        let e = jog_deltas([1, 0, 0], 10.0, [299.995, 0.0, 0.0], LO, HI).unwrap_err();
+        assert!(e.contains("X+"), "{e}");
+        assert!(jog_deltas([0, 0, 1], 1.0, [0.0, 0.0, 8.0], LO, HI).is_err());
+    }
+
+    #[test]
+    fn goto_work_zero_outside_the_travel_is_refused() {
+        assert!(goto_refusal(Goto::Xy0, LO, HI).is_none());
+        assert!(goto_refusal(Goto::Z0, LO, HI).is_none());
+        let far = [10.0, 5.0, 2.0];
+        assert!(goto_refusal(Goto::Xy0, far, [300.0, 350.0, 8.0]).is_some());
+        assert!(goto_refusal(Goto::Z0, far, [300.0, 350.0, 8.0]).is_some());
+        // Machine Z0 is always inside.
+        assert!(goto_refusal(Goto::ZTop, far, far).is_none());
     }
 
     #[test]

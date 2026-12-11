@@ -85,6 +85,8 @@ function button(label, action, rule, cls = "", iconName = "") {
   return rule ? guard(b, rule) : b;
 }
 const confirmed = (question, action) => () => (confirm(question) ? action : null);
+// The 4040-PRO MAX router has its own power switch: the screen cannot turn it back on after a tool change.
+const ROUTER_ON = "La défonceuse tourne ?\nElle a son propre interrupteur : rallume-la avant de reprendre l'usinage.";
 
 // --- Pop-up menus ---
 let openMenu = null;
@@ -1019,7 +1021,7 @@ function setupControls() {
           if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
         },
       },
-      { label: "Après changement d'outil", disabled: !can.toolChange(snap), run: () => act({ action: "resume_tool_change" }) },
+      { label: "Après changement d'outil", disabled: !can.toolChange(snap), run: () => confirm(ROUTER_ON) && act({ action: "resume_tool_change" }) },
     ]);
   $("exec").append(
     button("Lancer", () => ({ action: "start_job", load: snap.load_id }), can.start, "ok big", "play"),
@@ -1028,7 +1030,9 @@ function setupControls() {
     button("STOP", { action: "stop" }, (s) => s.connected, "stop", "stop"),
     resumeMenu,
   );
-  $("tool-change").appendChild(button("Reprendre", { action: "resume_tool_change" }, can.toolChange, "primary", "play"));
+  $("tool-change").appendChild(
+    button("Reprendre", confirmed(ROUTER_ON, { action: "resume_tool_change" }), can.toolChange, "primary", "play"),
+  );
 
   // Overrides: feed around its current value (click = back to 100 %), rapids 25/50/100. No spindle override: the
   // spindle speed is set by the motor's dial.

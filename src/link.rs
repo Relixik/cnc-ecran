@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::gcode::Modal;
+use crate::gcode::{Modal, code, words};
 use crate::grbl::{self, Line, Status};
 use crate::settings::fmt_num;
 use crate::sim::Sim;
@@ -82,6 +82,9 @@ pub enum Ev {
     Homed {
         z_only: bool,
     },
+    /// Un `$H` est en file ou en cours. Aussi envoyé après chaque ligne manuelle reçue, pour corriger l'écran
+    /// quand la ligne a été écartée.
+    Homing(bool),
 }
 
 /// Lignes d'un usinage, et pour chacune la ligne du programme d'origine (index à partir de 0) dont elle vient :
@@ -169,6 +172,19 @@ pub fn strip_m6(line: &str) -> Option<(String, Option<u32>)> {
     found.then_some((out, tool))
 }
 
+/// Ligne qui écrit l'EEPROM : l'AVR coupe la réception série pendant l'écriture, elle doit donc partir seule
+/// (doc GRBL 1.1 Interface, « EEPROM Issues »).
+fn writes_eeprom(line: &str) -> bool {
+    let up = line.trim().to_ascii_uppercase();
+    if up.starts_with('$') {
+        return up.contains('=') && !up.starts_with("$J=");
+    }
+    let w = words(&up);
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    let l = |n: i32| w.iter().any(|&(c, v)| c == b'L' && code(v) == n * 10);
+    (g(100) && (l(2) || l(20))) || g(281) || g(301)
+}
+
 struct Worker {
     ev: Sender<Ev>,
     port: Option<Box<dyn Port>>,
@@ -189,6 +205,13 @@ struct Worker {
     last_rx: Instant,
     watched: bool,
     silence_limit: Duration,
+    /// Une ligne qui écrit l'EEPROM attend son « ok » : rien d'autre ne part avant.
+    eeprom_wait: bool,
+    /// Une alarme a coupé les moteurs : un reset ne fait plus rien perdre. Après ALARM:1/2, GRBL ne répond plus
+    /// à `?` jusqu'au reset.
+    alarmed: bool,
+    /// Dernière valeur de `Ev::Homing` envoyée.
+    homing_shown: bool,
 }
 
 pub fn spawn() -> (Sender<Cmd>, Receiver<Ev>) {
@@ -241,6 +264,25 @@ impl Worker {
             last_rx: Instant::now(),
             watched: false,
             silence_limit: SILENCE_LIMIT,
+            eeprom_wait: false,
+            alarmed: false,
+            homing_shown: false,
+        }
+    }
+
+    /// Un `$H` attend son envoi ou sa réponse.
+    fn homing(&self) -> bool {
+        self.user_q
+            .iter()
+            .chain(&self.user_sent)
+            .any(|l| l.trim().to_ascii_uppercase().starts_with("$H"))
+    }
+
+    fn publish_homing(&mut self, always: bool) {
+        let h = self.homing();
+        if always || h != self.homing_shown {
+            self.homing_shown = h;
+            self.emit(Ev::Homing(h));
         }
     }
 
@@ -293,6 +335,7 @@ impl Worker {
                 if manual && self.stopping.is_none() {
                     self.user_q.push_back(line);
                 }
+                self.publish_homing(true);
             }
             Cmd::ResumeJob => {
                 if let Some(j) = self.job.as_mut().filter(|j| j.suspended) {
@@ -378,6 +421,10 @@ impl Worker {
         self.config_seen = false;
         self.user_sent.clear();
         self.watched = false;
+        self.eeprom_wait = false;
+        self.alarmed = false;
+        // L'écran remet son indicateur à zéro sur `Ev::Disconnected`.
+        self.homing_shown = false;
     }
 
     fn write_rt(&mut self, b: u8) {
@@ -394,6 +441,11 @@ impl Worker {
             self.emit(Ev::JobAborted("arrêt demandé".into()));
         }
         self.user_q.clear();
+        self.publish_homing(false);
+        if self.alarmed {
+            self.write_rt(rt::RESET);
+            return;
+        }
         // On ne se fie pas au dernier état connu (vieux de 200 ms) : des lignes
         // déjà dans le buffer de GRBL peuvent démarrer un mouvement à tout instant.
         self.write_rt(rt::HOLD);
@@ -443,8 +495,7 @@ impl Worker {
             self.last_rx = Instant::now();
         }
         // GRBL ne traite pas les `?` pendant une prise d'origine, qui peut durer plus de 30 s.
-        let homing = self.user_sent.iter().any(|l| l.starts_with("$H"));
-        if self.watched && !homing && self.last_rx.elapsed() > self.silence_limit {
+        if self.watched && !self.homing() && self.last_rx.elapsed() > self.silence_limit {
             let secs = self.silence_limit.as_secs_f32();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -483,6 +534,9 @@ impl Worker {
             return Ok(());
         }
         loop {
+            if self.eeprom_wait {
+                return Ok(());
+            }
             let (line, origin, idx) = if let Some(l) = self.user_q.front() {
                 (l.clone(), Origin::User, 0)
             } else if let Some(j) = self
@@ -507,7 +561,8 @@ impl Worker {
             };
             let len = line.len() + 1;
             // Une ligne trop longue passe seule quand le buffer est vide.
-            if self.inflight + len > RX_BUFFER && self.inflight > 0 {
+            let eeprom = writes_eeprom(&line);
+            if self.inflight > 0 && (eeprom || self.inflight + len > RX_BUFFER) {
                 return Ok(());
             }
             let Some(p) = self.port.as_mut() else {
@@ -517,6 +572,7 @@ impl Worker {
             p.write_all(b"\n")?;
             p.flush()?;
             self.inflight += len;
+            self.eeprom_wait = eeprom;
             self.pending.push_back((len, origin, idx));
             match origin {
                 Origin::User => {
@@ -534,8 +590,11 @@ impl Worker {
             return;
         };
         self.inflight = self.inflight.saturating_sub(len);
+        // Envoyée seule, la ligne EEPROM est la seule en vol : cette réponse est la sienne.
+        self.eeprom_wait = false;
         if origin != Origin::Job {
             let text = self.user_sent.pop_front();
+            self.publish_homing(false);
             if err.is_none()
                 && let Some(t @ ("$H" | "$HZ")) = text.as_deref()
             {
@@ -588,6 +647,7 @@ impl Worker {
                 });
             }
             Line::Alarm(n) => {
+                self.alarmed = true;
                 if self.job.take().is_some() {
                     self.emit(Ev::JobAborted(grbl::alarm_text(n)));
                 }
@@ -599,6 +659,7 @@ impl Worker {
             }
             Line::Status(st) => {
                 self.watched = true;
+                self.alarmed = st.state.starts_with("Alarm");
                 self.stop_progress(&st.state);
                 // GRBL en mode test répond « Check », jamais « Idle ».
                 let check = st.state == "Check";
@@ -633,8 +694,11 @@ impl Worker {
                 self.pending.clear();
                 self.user_sent.clear();
                 self.inflight = 0;
+                self.eeprom_wait = false;
+                self.alarmed = false;
                 self.stopping = None;
                 self.watched = false;
+                self.publish_homing(false);
                 self.emit(Ev::Console { text: w, out: false });
                 self.request_config();
             }
@@ -1095,5 +1159,173 @@ mod tests {
         assert!(!aborts(&evs).is_empty());
         let err = Map::from_probes(grid, &contacts, &ProbeParams::default(), [100.0, 100.0], 0).unwrap_err();
         assert!(err.contains("incomplète"), "{err}");
+    }
+
+    /// A port whose answers the test writes by hand; it records what the link sends.
+    #[derive(Clone, Default)]
+    struct ScriptPort {
+        sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        answers: std::sync::Arc<std::sync::Mutex<VecDeque<u8>>>,
+    }
+
+    impl Read for ScriptPort {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut a = self.answers.lock().unwrap();
+            let n = a.len().min(buf.len());
+            if n == 0 {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            for b in buf.iter_mut().take(n) {
+                *b = a.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+    }
+
+    impl Write for ScriptPort {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.sent.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ScriptPort {
+        /// Lines received so far, real-time bytes left out.
+        fn lines(&self) -> Vec<String> {
+            let sent = self.sent.lock().unwrap();
+            let text: String = sent
+                .iter()
+                .filter(|&&b| b != b'?' && b < 0x80)
+                .map(|&b| b as char)
+                .collect();
+            text.split('\n').filter(|l| !l.is_empty()).map(str::to_string).collect()
+        }
+
+        fn answer(&self, s: &str) {
+            self.answers.lock().unwrap().extend(s.bytes());
+        }
+    }
+
+    fn script_worker() -> (Worker, Receiver<Ev>, ScriptPort) {
+        let (tx, rx) = mpsc::channel();
+        let mut w = Worker::new(tx);
+        let port = ScriptPort::default();
+        w.port = Some(Box::new(port.clone()));
+        (w, rx, port)
+    }
+
+    /// GRBL's AVR drops serial bytes while it writes the EEPROM (G10 L2/L20, G28.1, G30.1, `$x=`): such a line goes
+    /// alone into an empty buffer, and nothing follows it before its `ok`.
+    #[test]
+    fn eeprom_writes_are_sent_alone() {
+        let (mut w, _rx, port) = script_worker();
+        let job = ["G0X1", "G10L20P0Z0", "G0X2", "G0X3"].map(String::from).to_vec();
+        w.handle_cmd(Cmd::StartJob(job.into()));
+        w.pump().unwrap();
+        assert_eq!(port.lines(), ["G0X1"], "G10 envoyé derrière une autre ligne");
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+        assert_eq!(
+            port.lines(),
+            ["G0X1", "G10L20P0Z0"],
+            "ligne envoyée pendant l'écriture EEPROM"
+        );
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+        assert_eq!(port.lines(), ["G0X1", "G10L20P0Z0", "G0X2", "G0X3"]);
+    }
+
+    /// After ALARM:1/2 GRBL answers nothing until a reset, and the motion is already killed: STOP resets at once
+    /// instead of waiting for a status report that never comes.
+    #[test]
+    fn stop_after_an_alarm_resets_at_once() {
+        let (mut w, _rx, port) = script_worker();
+        port.answer("ALARM:1\r\n");
+        w.pump().unwrap();
+        w.handle_cmd(Cmd::Stop);
+        assert!(
+            port.sent.lock().unwrap().contains(&rt::RESET),
+            "reset attendu sans rapport d'état"
+        );
+        assert!(w.stopping.is_none());
+    }
+
+    /// RESET right after PAUSE (the machine still braking, Hold:1) would raise ALARM:3: the reset waits for Hold:0.
+    #[test]
+    fn stop_while_braking_waits_for_the_hold_to_complete() {
+        let (mut w, _rx, port) = script_worker();
+        w.handle_cmd(Cmd::Stop);
+        port.answer("<Hold:1|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+        w.pump().unwrap();
+        assert!(
+            !port.sent.lock().unwrap().contains(&rt::RESET),
+            "reset pendant le freinage"
+        );
+        port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+        w.pump().unwrap();
+        assert!(port.sent.lock().unwrap().contains(&rt::RESET));
+    }
+
+    fn homing_events(rx: &Receiver<Ev>) -> Vec<bool> {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                Ev::Homing(h) => Some(h),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The link says when a `$H` is queued or running, and when it is over (done, refused or dropped).
+    #[test]
+    fn homing_in_progress_is_published() {
+        let (mut w, rx, port) = script_worker();
+        w.handle_cmd(Cmd::Send("$H".into()));
+        assert_eq!(homing_events(&rx), [true]);
+        w.pump().unwrap();
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+        assert_eq!(homing_events(&rx), [false]);
+        // Refused by GRBL.
+        w.handle_cmd(Cmd::Send("$HZ".into()));
+        w.pump().unwrap();
+        port.answer("error:5\r\n");
+        w.pump().unwrap();
+        assert_eq!(homing_events(&rx), [true, false]);
+        // Dropped by the link during a stop: the screen must not stay locked.
+        w.handle_cmd(Cmd::Stop);
+        w.handle_cmd(Cmd::Send("$H".into()));
+        assert_eq!(homing_events(&rx), [false]);
+    }
+
+    #[test]
+    fn eeprom_writers_are_recognized() {
+        for l in [
+            "G10L20P0Z0",
+            "G10 L2 P1 X0",
+            "G28.1",
+            "G30.1",
+            "$110=3000",
+            "$N0=G54",
+            "$I=x",
+            "$RST=$",
+            "g10l20p0z0",
+        ] {
+            assert!(writes_eeprom(l), "{l}");
+        }
+        for l in [
+            "G0X1",
+            "$J=G91X1F100",
+            "$H",
+            "$$",
+            "$G",
+            "G28",
+            "G10L1P1Z5",
+            "G38.2Z-10F20",
+        ] {
+            assert!(!writes_eeprom(l), "{l}");
+        }
     }
 }

@@ -403,6 +403,8 @@ export component AppWindow inherits Window {
     // Reset du contrôleur : un premier appui arme, le second confirme.
     in-out property <bool> reset-armed: false;
     in-out property <bool> restart-armed: false;
+    // Reprise après M6 : la défonceuse a son propre interrupteur, un second appui confirme qu'elle tourne.
+    in-out property <bool> resume-armed: false;
     in-out property <bool> power-armed: false;
     in-out property <bool> macros-open: false;
     in-out property <bool> settings-open: false;
@@ -1547,7 +1549,7 @@ export component AppWindow inherits Window {
                                             Icon { commands: Icons.tool; s: 28px; fill: Pal.warning; }
                                         }
                                         Text {
-                                            text: root.tool-change-text;
+                                            text: root.resume-armed ? "La défonceuse tourne ? Appuyez sur CONFIRMER pour reprendre l'usinage." : root.tool-change-text;
                                             color: Pal.text;
                                             font-size: 13px;
                                             wrap: word-wrap;
@@ -1555,11 +1557,18 @@ export component AppWindow inherits Window {
                                         }
                                         Btn {
                                             width: 150px;
-                                            text: "REPRENDRE";
+                                            text: root.resume-armed ? "CONFIRMER" : "REPRENDRE";
                                             icon: Icons.play;
-                                            bg: Pal.success;
+                                            bg: root.resume-armed ? Pal.warning : Pal.success;
                                             enabled: root.idle;
-                                            clicked => { root.resume-job(); }
+                                            clicked => {
+                                                if (root.resume-armed) {
+                                                    root.resume-armed = false;
+                                                    root.resume-job();
+                                                } else {
+                                                    root.resume-armed = true;
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2007,6 +2016,14 @@ export component AppWindow inherits Window {
         running: root.reset-armed;
         triggered => {
             root.reset-armed = false;
+        }
+    }
+
+    Timer {
+        interval: 6s;
+        running: root.resume-armed;
+        triggered => {
+            root.resume-armed = false;
         }
     }
 
