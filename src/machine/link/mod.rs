@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use crate::job::gcode::{Modal, code, raw_words, words};
 use crate::machine::grbl::{self, Line, Status};
 use crate::machine::sim::Sim;
-use crate::settings::fmt_num;
 
 /// Taille du buffer de réception de GRBL (128) moins une marge.
 const RX_BUFFER: usize = 127;
@@ -428,11 +427,7 @@ impl Worker {
                     // celui du programme, puis la broche coupée pour le changement.
                     let modal = Modal::after(&j.lines[..j.next]);
                     self.user_q.push_back(modal.restore_line());
-                    if modal.spindle != 50 {
-                        let speed = modal.speed.map(|s| format!("S{}", fmt_num(s))).unwrap_or_default();
-                        self.user_q.push_back(format!("M{}{speed}", modal.spindle / 10));
-                        self.user_q.push_back("G4P3".into());
-                    }
+                    self.user_q.extend(modal.spindle_lines());
                     self.emit(Ev::JobResumed);
                 }
             }

@@ -14,7 +14,8 @@ use super::job::{
     wcs_reset_text, wcs_text,
 };
 use super::perform::{
-    cancel_jog, capped_feed, cont_dist, free_step, gate_state, jog_from, jog_line, jog_report, jog_stop, screen_command,
+    cancel_jog, capped_feed, cont_dist, free_step, gate_state, jog_from, jog_line, jog_report, jog_stop,
+    screen_command, set_origin_line,
 };
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
@@ -107,6 +108,12 @@ fn ages_are_relative_and_keypad_titles_show_the_range() {
     assert_eq!(fmt_ago(2 * 86_400), "il y a 2 j");
     assert!(edit_title(2).ends_with("de 0.5 à 100"), "{}", edit_title(2));
     assert_eq!(edit_title(20), "Commande G-code à envoyer");
+}
+
+/// « Fixer Z » during an M6 of a program in inches: GRBL is still in G20 and would read the value in inches.
+#[test]
+fn origin_lines_are_in_millimetres() {
+    assert_eq!(set_origin_line("Z1.5"), "G21 G10 L20 P0 Z1.5");
 }
 
 #[test]

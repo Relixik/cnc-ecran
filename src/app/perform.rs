@@ -142,6 +142,11 @@ fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
     }
 }
 
+/// Fixe l'origine pièce sur `axes` (« X0 Z1.5 »), en mm : un programme en pouces laisse GRBL en G20.
+pub(super) fn set_origin_line(axes: &str) -> String {
+    format!("G21 G10 L20 P0 {axes}")
+}
+
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
 pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
     if a.jog_cancel.is_some() {
@@ -288,7 +293,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 .filter(|(on, _)| *on)
                 .map(|(_, w)| *w)
                 .collect();
-            send(&format!("G10 L20 P0 {}", axes.join(" ")));
+            send(&set_origin_line(&axes.join(" ")));
         }
         Action::SetWork { axis, value } => {
             let axis = axis.to_ascii_uppercase();
@@ -300,7 +305,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             } else {
                 0.0
             };
-            send(&format!("G10 L20 P0 {axis}{}", fmt_num(value + surface)));
+            send(&set_origin_line(&format!("{axis}{}", fmt_num(value + surface))));
         }
         Action::Goto { to } => {
             if let Travel::Known(lo, hi) = travel(a)
@@ -311,7 +316,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send(&match to {
                 Goto::Xy0 => "G90 G0 X0 Y0".to_string(),
                 Goto::Z0 => "G90 G0 Z0".to_string(),
-                Goto::ZTop => format!("G53 G0 Z{}", fmt_num(f64::from(z_top(a)))),
+                Goto::ZTop => resume::Raise::Machine(z_top(a)).line(),
             })
         }
         Action::Wcs { name } => {
@@ -454,9 +459,10 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 None => Some(line),
             };
             let raise = raise_z(a, tp.max[2]);
-            let Some((at, r)) = at.and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r))) else {
-                return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
-            };
+            let (at, r) = at
+                .ok_or_else(|| "aucun déplacement avant".to_string())
+                .and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r)))
+                .map_err(|e| format!("Reprise impossible à la ligne {n} : {e}"))?;
             let after: Vec<u32> = match &lv {
                 Some(l) => l.source[at..].to_vec(),
                 None => (at as u32..prog.len() as u32).collect(),

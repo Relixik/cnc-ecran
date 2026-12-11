@@ -311,10 +311,16 @@ pub fn goto_refusal(to: Goto, lo: [f32; 3], hi: [f32; 3]) -> Option<String> {
         .then(|| "Le zéro pièce est hors de la course machine : refais le zéro avant d'y aller".into())
 }
 
-/// Sets the X or Y work origin (G10, G92), which would shift the rest of a suspended job.
+/// Sets the X or Y work origin (G10, G92, G92.1 without an axis word), which would shift the rest of a suspended
+/// job.
 fn sets_xy_origin(w: &[(u8, f64)]) -> bool {
-    w.iter().any(|&(c, v)| c == b'G' && matches!(code(v), 100 | 920..=929))
-        && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y'))
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    g(921) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y')))
+}
+
+/// Ends a program (M2, M30): GRBL goes back to G54 and G1, which the rest of a suspended job does not expect.
+fn ends_program(w: &[(u8, f64)]) -> bool {
+    w.iter().any(|&(c, v)| c == b'M' && matches!(code(v), 20 | 300))
 }
 
 /// Selects a work system (G54…G59): the rest of a suspended job would run against other zeros.
@@ -342,7 +348,7 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
         ));
     }
     let w = words(&clean);
-    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w) || sets_wcs(&w)) {
+    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w) || sets_wcs(&w) || ends_program(&w)) {
         return Some(DURING_TOOL_CHANGE.into());
     }
     if g53_unhomed(&w, g.homed) {

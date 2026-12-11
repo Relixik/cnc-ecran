@@ -188,7 +188,7 @@ const renderHooks = [];
 const notice = { key: null, dismissed: null, actions: [] };
 function resumeAtHint() {
   const { load_id: load, resume_hint: line, job_name: name } = snap;
-  return confirm(`Reprendre ${name} à la ligne ${line + 1} ?\nLa fraise remonte, va au départ de cette ligne, redescend puis continue.`)
+  return confirm(`Reprendre ${name} à la ligne ${line + 1} ?\nLa fraise remonte, va au départ de cette ligne, redescend puis continue.`) && confirm(ROUTER_ON)
     ? { action: "resume_at", line, load }
     : null;
 }
@@ -1029,7 +1029,7 @@ function setupControls() {
           // The program shown at the click: a load during the prompt makes the resume refused.
           const load = snap.load_id;
           const n = prompt("Reprendre à la ligne n° (la fraise remonte, va au départ de cette ligne, redescend puis continue) :", String((snap.resume_hint ?? 0) + 1));
-          if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
+          if (n && +n >= 1 && confirm(ROUTER_ON)) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
         },
       },
       { label: "Après changement d'outil", disabled: !can.toolChange(snap), run: () => confirm(ROUTER_ON) && act({ action: "resume_tool_change" }) },
@@ -1177,7 +1177,7 @@ const historyTab = (() => {
         const j = await r.json().catch(() => ({}));
         if (!r.ok) return toast(j.error || `Erreur ${r.status}`);
         const n = prompt("Fichier rechargé. Reprendre à la ligne n° :", b.dataset.line || "");
-        if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
+        if (n && +n >= 1 && confirm(ROUTER_ON)) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
       };
     }
   }

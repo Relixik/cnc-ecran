@@ -179,7 +179,10 @@ fn tool_change_suspends_and_resumes() {
             _ => None,
         })
         .collect();
-    assert!(sent.contains(&"M3S12000".to_string()), "broche non relancée : {sent:?}");
+    assert!(
+        sent.contains(&"M3 S12000".to_string()),
+        "broche non relancée : {sent:?}"
+    );
 }
 
 /// Many posts write `T2` on its own line before `M6`: the banner still names the tool.
@@ -375,7 +378,7 @@ fn resume_after_tool_change_keeps_the_work_system() {
         w.pump().unwrap();
     }
     let sent = port.lines();
-    assert!(sent.iter().any(|l| l == "G21 G90 G17 G1 F100"), "{sent:?}");
+    assert!(sent.iter().any(|l| l == "G21 G90 G17 G94 G1 F100"), "{sent:?}");
     assert!(!sent.iter().any(|l| l.contains("G54")), "{sent:?}");
 }
 

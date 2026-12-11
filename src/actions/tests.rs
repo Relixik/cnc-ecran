@@ -460,6 +460,10 @@ fn check_tool_change_keeps_the_xy_origin_and_refuses_dollar_commands() {
         "g10l2p1x0",
         "G55",
         "g59 G0 Z5",
+        // G92.1 clears the X/Y offset without an axis word; M2/M30 put GRBL back in G54.
+        "G92.1",
+        "M2",
+        "m30",
     ] {
         assert_eq!(mdi(bad).unwrap_err(), DURING_TOOL_CHANGE, "{bad}");
     }

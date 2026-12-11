@@ -61,6 +61,8 @@ pub struct Modal {
     pub inches: bool,
     /// 170, 180 or 190.
     pub plane: i32,
+    /// G93: F is moves per minute, not mm/min.
+    pub inverse_time: bool,
     /// 540 to 590; `None` until the program selects one, GRBL then keeps the active system.
     pub wcs: Option<i32>,
     /// In program units, as written.
@@ -80,6 +82,7 @@ impl Default for Modal {
             absolute: true,
             inches: false,
             plane: 170,
+            inverse_time: false,
             wcs: None,
             feed: None,
             spindle: 50,
@@ -100,6 +103,8 @@ impl Modal {
                 (b'G', 200) => self.inches = true,
                 (b'G', 210) => self.inches = false,
                 (b'G', 170 | 180 | 190) => self.plane = n,
+                (b'G', 930) => self.inverse_time = true,
+                (b'G', 940) => self.inverse_time = false,
                 (b'G', 540..=590) if n % 10 == 0 => self.wcs = Some(n),
                 (b'M', 30 | 40 | 50) => self.spindle = n,
                 // M2/M30 end the program: GRBL stops the spindle.
@@ -121,13 +126,14 @@ impl Modal {
         m
     }
 
-    /// Units, distance mode, plane and work system (if the program chose one), as one line.
+    /// Units, distance mode, plane, feed mode and work system (if the program chose one), as one line.
     pub fn frame_line(&self) -> String {
         let mut s = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             if self.inches { "G20" } else { "G21" },
             if self.absolute { "G90" } else { "G91" },
-            g_word(self.plane)
+            g_word(self.plane),
+            if self.inverse_time { "G93" } else { "G94" }
         );
         if let Some(w) = self.wcs {
             s += &format!(" {}", g_word(w));
@@ -148,6 +154,18 @@ impl Modal {
             s += &format!(" F{}", crate::settings::fmt_num(f));
         }
         s
+    }
+
+    /// Spindle back on after a stop, with the time it needs to reach its speed (GRBL waits for nothing).
+    pub fn spindle_lines(&self) -> Vec<String> {
+        if self.spindle == 50 {
+            return Vec::new();
+        }
+        let speed = self
+            .speed
+            .map(|s| format!(" S{}", crate::settings::fmt_num(s)))
+            .unwrap_or_default();
+        vec![format!("M{}{speed}", self.spindle / 10), "G4 P3".into()]
     }
 }
 
@@ -394,26 +412,47 @@ mod tests {
         assert_eq!(m.motion, 382);
         assert_eq!((m.inches, m.absolute, m.plane, m.wcs), (true, false, 180, Some(550)));
         assert_eq!((m.spindle, m.speed, m.feed), (30, Some(12000.0), Some(5.0)));
-        assert_eq!(m.restore_line(), "G20 G91 G18 G55 G80 F5");
+        assert_eq!(m.restore_line(), "G20 G91 G18 G94 G55 G80 F5");
         let m = Modal::after(&lines(&["G54", "G1Z-1F150", "X5", "M30"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G54 G1 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G54 G1 F150");
         assert_eq!(m.spindle, 50);
     }
 
     /// A program that selects no work system runs in the one active at start: restoring must not force G54.
     #[test]
     fn restore_keeps_the_active_work_system_when_the_program_sets_none() {
-        assert_eq!(Modal::default().restore_line(), "G21 G90 G17 G0");
+        assert_eq!(Modal::default().restore_line(), "G21 G90 G17 G94 G0");
         let m = Modal::after(&lines(&["G1Z-1F150", "X5"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G1 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G1 F150");
+    }
+
+    /// Under G93, F is moves per minute: after a reset (G94), the program's F would be read as mm/min.
+    #[test]
+    fn restore_writes_the_feed_mode() {
+        let m = Modal::after(&lines(&["G93", "G1X5F2"]));
+        assert_eq!(m.restore_line(), "G21 G90 G17 G93 G1 F2");
+        let m = Modal::after(&lines(&["G93", "G94G1X5F200"]));
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G1 F200");
+    }
+
+    /// No S known: a bare M3 keeps the speed GRBL holds, as the program did.
+    #[test]
+    fn spindle_restarts_with_a_dwell() {
+        assert!(Modal::default().spindle_lines().is_empty());
+        assert!(Modal::after(&lines(&["M3S1000", "M5"])).spindle_lines().is_empty());
+        assert_eq!(
+            Modal::after(&lines(&["M4S9000"])).spindle_lines(),
+            ["M4 S9000", "G4 P3"]
+        );
+        assert_eq!(Modal::after(&lines(&["M3"])).spindle_lines(), ["M3", "G4 P3"]);
     }
 
     /// GRBL refuses G2/G3 without an axis word (error:26) and drops the whole line, units and feed included.
     #[test]
     fn restore_after_an_arc_cancels_the_motion_mode() {
         let m = Modal::after(&lines(&["G55", "G1Z-1F150", "G2X5Y5I2.5J2.5"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G55 G80 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G55 G80 F150");
         let m = Modal::after(&lines(&["G1Z-1F150", "G3X5Y5R5"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G80 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G80 F150");
     }
 }
