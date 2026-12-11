@@ -4,7 +4,7 @@
 //! on remonte Z, on se place au-dessus du point de départ de la ligne choisie, on redescend
 //! doucement, puis on enchaîne la suite du programme.
 
-use crate::job::gcode::{Modal, g_word};
+use crate::job::gcode::Modal;
 use crate::job::toolpath::Toolpath;
 
 pub struct Resume {
@@ -51,10 +51,12 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Option<
     let scale = if modal.inches { 25.4 } else { 1.0 };
     let plunge = modal.feed.map(|f| (f * scale).min(300.0)).unwrap_or(100.0);
 
-    let mut out = vec![
-        format!("G21 G90 {} {}", g_word(modal.plane), g_word(modal.wcs)),
-        raise.line(),
-    ];
+    let mm = Modal {
+        inches: false,
+        absolute: true,
+        ..modal.clone()
+    };
+    let mut out = vec![mm.frame_line(), raise.line()];
     if modal.spindle != 50 {
         out.push(format!(
             "M{} S{}",
@@ -113,5 +115,21 @@ mod tests {
         assert!(build(&lines, &tp, 99, Raise::Machine(-1.0)).is_none());
         let r = build(&lines, &tp, 7, Raise::Work(5.0)).unwrap();
         assert_eq!(r.lines[1], "G90 G0 Z5", "sans origine, pas de G53");
+    }
+
+    /// A program without G54…G59 resumes in the work system active now, not in G54.
+    #[test]
+    fn resume_keeps_the_active_work_system() {
+        let lines: Vec<String> = ["G21G90", "G0Z5", "G0X10Y10", "G1Z-1F100", "G1X30"]
+            .map(String::from)
+            .to_vec();
+        let tp = parse_from(&lines, [0.0; 3]);
+        let r = build(&lines, &tp, 4, Raise::Machine(-1.0)).unwrap();
+        assert_eq!(r.lines[0], "G21 G90 G17");
+        assert!(
+            !r.lines[..r.preamble].iter().any(|l| l.contains("G54")),
+            "{:?}",
+            &r.lines[..r.preamble]
+        );
     }
 }

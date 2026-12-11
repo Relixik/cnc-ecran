@@ -17,7 +17,7 @@ use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
-use super::job::{clear_resume, job_info, limits_problem, save_resume, sent_lines, soft_limits_text, tool_change_text};
+use super::job::{clear_resume, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text};
 use super::path_view::render_path;
 use super::perform::perform;
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
@@ -371,7 +371,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
 /// Où en est la fraise sur le parcours (GRBL accepte les lignes en avance), point de reprise et avancement affiché.
 fn track_job(ui: &AppWindow, a: &mut App) {
     if a.job_running && a.probe_run.is_none() {
-        let sent = sent_lines(a);
+        let sent = a.sent_line;
         if let Some(t) = a.wpos
             && let Some(i) = a.tp.locate(t, a.exec_seg, sent)
         {
@@ -387,7 +387,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
         }
     }
     if (a.job_running || a.progress.1 > 0) && a.probe_run.is_none() {
-        let done = sent_lines(a);
+        let done = a.sent_line;
         let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(a.progress.1);
         let frac = if !a.tp.is_empty() {
             a.tp.fraction(a.exec_seg)

@@ -91,18 +91,58 @@ pub(super) fn travel(a: &App) -> Travel {
         Some(true) if a.homed != [true; 3] => Travel::NotHomed,
         Some(true) => {
             let o = [a.wco.x as f32, a.wco.y as f32, a.wco.z as f32];
-            let t = [tx, ty, tz];
-            let guard = switch_guard(a);
-            let mut lo = [0.0f32; 3];
-            let mut hi = [0.0f32; 3];
+            let (mut lo, mut hi) = machine_travel(a, [tx, ty, tz]);
             for k in 0..3 {
-                let (l, h) = axis_range(t[k], positive_axis(a, k), a.homing_dir & (1 << k) != 0, guard);
-                lo[k] = l - o[k];
-                hi[k] = h - o[k];
+                lo[k] -= o[k];
+                hi[k] -= o[k];
             }
             Travel::Known(lo, hi)
         }
     }
+}
+
+/// Course machine en cotes machine, `t` : course de chaque axe ($130 à $132).
+fn machine_travel(a: &App, t: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let guard = switch_guard(a);
+    let mut lo = [0.0f32; 3];
+    let mut hi = [0.0f32; 3];
+    for k in 0..3 {
+        (lo[k], hi[k]) = axis_range(t[k], positive_axis(a, k), a.homing_dir & (1 << k) != 0, guard);
+    }
+    (lo, hi)
+}
+
+/// Déplacements en cotes machine (G53, G28, G30) qui sortent de la course machine : avec l'origine GRBL standard,
+/// le 0 machine est sur un contact d'origine.
+pub(super) fn machine_text(moves: &[gcode::MachineMove], lo: [f32; 3], hi: [f32; 3]) -> String {
+    let tol = 0.01;
+    moves
+        .iter()
+        .filter_map(|m| {
+            let (k, v) = (0..3).find_map(|k| {
+                let v = m.target[k]? as f32;
+                (v < lo[k] - tol || v > hi[k] + tol).then_some((k, v))
+            })?;
+            let axis = ["X", "Y", "Z"][k];
+            let what = if m.code == 530 {
+                format!("G53 va en {axis}{} machine", settings::fmt_num(f64::from(v)))
+            } else {
+                format!(
+                    "{} va à la position mémorisée dans GRBL (0 machine sauf {}.1)",
+                    gcode::g_word(m.code),
+                    gcode::g_word(m.code)
+                )
+            };
+            Some(format!(
+                "ligne {} : {what}, hors de la course machine ({axis} de {:.1} à {:.1}), sur un contact. Retire ou corrige la ligne.",
+                m.line + 1,
+                lo[k],
+                hi[k]
+            ))
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Course machine en repère pièce, quand elle est connue (cadre gris de la vue).
@@ -120,11 +160,23 @@ pub(super) fn limits_problem(a: &App) -> String {
         return String::new();
     }
     let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
-    [wcs_text(&a.prog_wcs, &a.wcs), limits_text(&travel(a), bounds)]
-        .into_iter()
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let machine = match (travel(a), a.travel) {
+        (Travel::Known(..), [Some(x), Some(y), Some(z)]) => {
+            let (lo, hi) = machine_travel(a, [x, y, z]);
+            machine_text(&a.prog_machine, lo, hi)
+        }
+        _ => String::new(),
+    };
+    [
+        inch_report_text(&a.grbl_settings),
+        wcs_text(&a.prog_wcs, &a.wcs),
+        limits_text(&travel(a), bounds),
+        machine,
+    ]
+    .into_iter()
+    .filter(|t| !t.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
@@ -189,9 +241,12 @@ pub(super) fn soft_limits_text(settings: &BTreeMap<u32, String>) -> String {
     }
 }
 
-/// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise et de l'autonivelage).
-pub(super) fn sent_lines(a: &App) -> usize {
-    a.sent_line
+/// Avec `$13=1`, GRBL donne les positions en pouces : course, coupe des jogs et palpages les liraient en mm.
+pub(super) fn inch_report_text(settings: &BTreeMap<u32, String>) -> String {
+    match settings.get(&13).map(|v| v.trim()) {
+        Some("1") => "Positions rapportées en pouces ($13=1) : l'écran travaille en mm. Remets $13=0 (console : $13=0) avant de lancer.".into(),
+        _ => String::new(),
+    }
 }
 
 pub(super) fn job_info(a: &App) -> String {
@@ -274,6 +329,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
     a.cut_zone = gcode::cut_bounds(&lines);
     a.prog_wcs = gcode::wcs_used(&lines);
+    a.prog_machine = gcode::machine_moves(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
     a.resume_hint = match &a.pending_resume {

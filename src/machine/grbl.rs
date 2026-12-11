@@ -257,6 +257,7 @@ pub fn alarm_text(n: u32) -> String {
         7 => "Origine : porte ouverte pendant la prise d'origine",
         8 => "Origine : impossible de dégager le fin de course",
         9 => "Origine : fin de course introuvable",
+        10 => "Origine : second fin de course de l'axe double introuvable",
         _ => "",
     };
     if t.is_empty() {
@@ -399,7 +400,7 @@ mod tests {
         for n in (1..=38).filter(|n| ![18, 19].contains(n)) {
             assert!(error_text(n).contains(" : "), "error:{n}");
         }
-        for n in 1..=9 {
+        for n in 1..=10 {
             assert!(alarm_text(n).contains(" : "), "ALARM:{n}");
         }
         assert!(error_text(24).contains("axes"), "{}", error_text(24));

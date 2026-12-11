@@ -237,8 +237,9 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
    plus haut du programme), puis remet l'état du programme (G0/G1, avance, G90…) que le
    palpage a modifié : le premier déplacement ne frôle pas les brides.
 
-> Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y et les
-> commandes `$` : ils décaleraient la suite de l'usinage.
+> Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y, le
+> changement de repère (G54 à G59) et les commandes `$` : ils décaleraient la suite de
+> l'usinage.
 
 ### Étape 8 — Fin
 
@@ -270,6 +271,7 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
 | Avertissement orange « Prise d'origine pas faite » | **PRISE D'ORIGINE** (barre du haut). Tes zéros pièce sont conservés. |
 | Avertissement orange « Repère : le programme passe en G54… » | Le fichier choisit un autre repère que celui de l'écran. Choisis ce repère (titre « repère G5x › ») et fais-y tes zéros, ou retire la ligne G54…G59 du fichier en FAO. |
+| Avertissement orange « ligne … : G53 / G28 … hors de la course machine » | Le fichier va en cotes machine sur un contact d'origine (souvent `G28` ou `G53 G0 Z0` en fin de programme). Retire la ligne en FAO, ou remplace-la par `G53 G0 Z-1`. |
 | Avertissement orange « Course machine pas encore lue » | Attends quelques secondes après la connexion ; si ça reste : **Machine → ACTUALISER → CONNECTER**. |
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
@@ -293,7 +295,9 @@ avec leur signification (lecture seule ; **RELIRE** les redemande à GRBL).
 **Macros** : **Tableau → MACROS…** (colonne « Aller à »). Elles se modifient depuis la
 page web (panneau Macros → **Modifier les macros…**) ou dans
 `~/.config/cnc-ecran/macros.txt` sur le CB1, une par ligne : `Nom | commande ; commande`.
-Exemple fourni : *Parking*, *Au-dessus du zéro*. Six macros au plus.
+Exemple fourni : *Au-dessus du zéro*. Six macros au plus. Les macros ne sont pas
+contrôlées par rapport à la course : n'y mets pas `G53 G0 X0 Y0` ni `G28`, qui vont sur
+les contacts d'origine avec une carte GRBL standard.
 
 ---
 

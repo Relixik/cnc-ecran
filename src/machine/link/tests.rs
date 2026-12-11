@@ -335,6 +335,29 @@ fn resume_after_tool_change_raises_z_first() {
     assert_eq!(sent.get(before).map(String::as_str), Some("G53 G0 Z-1"), "{sent:?}");
 }
 
+/// A program without G54…G59, started in G55: REPRENDRE after M6 must not switch to G54.
+#[test]
+fn resume_after_tool_change_keeps_the_work_system() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G21G90", "G1Z-1F100", "T2M6", "G1X50"]
+            .map(String::from)
+            .to_vec()
+            .into(),
+    ));
+    w.pump().unwrap();
+    port.answer("ok\r\nok\r\n<Idle|MPos:0.000,0.000,-60.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(w.job.as_ref().unwrap().suspended);
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
+    w.pump().unwrap();
+    let sent = port.lines();
+    assert!(sent.iter().any(|l| l == "G21 G90 G17 G1 F100"), "{sent:?}");
+    assert!(!sent.iter().any(|l| l.contains("G54")), "{sent:?}");
+}
+
 /// An error after a resume names the program's line, not the index in the resume list.
 #[test]
 fn error_after_resume_names_the_program_line() {
@@ -591,6 +614,21 @@ fn stop_during_homing_resets_at_once() {
     assert!(w.stopping.is_none());
 }
 
+/// A press and a release handled in the same loop turn: the jog cancel byte would reach GRBL before the queued
+/// `$J=` line, be ignored (not in the Jog state yet), and the full jog would then run with nobody holding it.
+#[test]
+fn jog_cancel_drops_queued_jogs() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$J=G91 G21 X266 F2000".into()));
+    w.handle_cmd(Cmd::Realtime(rt::JOG_CANCEL));
+    w.pump().unwrap();
+    assert!(
+        !port.lines().iter().any(|l| l.starts_with("$J=")),
+        "jog envoyé après son annulation : {:?}",
+        port.lines()
+    );
+}
+
 /// A link declared lost mid-job asks for a feed hold before letting go: a board that does not reset on port open
 /// would otherwise run its buffered lines with nobody watching. Outside a job, nothing is sent (a hold in Idle
 /// would leave GRBL paused).
@@ -802,6 +840,33 @@ fn build_options_are_asked_on_connect_and_published() {
     port.answer("[VER:1.1h.20190825:]\r\n[OPT:VZ,15,128]\r\nok\r\n");
     w.pump().unwrap();
     assert!(rx.try_iter().any(|e| matches!(e, Ev::Options(o) if o == "VZ")));
+}
+
+/// A board that does not reset on port open may still be in Hold (link lost mid-job): it answers error:8 to
+/// `$$` and `$I`. They are asked again once it is Idle, else the travel stays unknown and START is refused.
+#[test]
+fn settings_refused_by_a_busy_board_are_asked_again_once_idle() {
+    let (tx, _rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["$G", "$$", "$I"]);
+    port.answer("ok\r\n[GC:G0 G54 G17 G21 G90 G94 M5 M9 T0 F0 S0]\r\nok\r\nerror:8\r\nerror:8\r\n");
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert_eq!(
+        port.lines().len(),
+        3,
+        "réglages redemandés en Hold : {:?}",
+        port.lines()
+    );
+    port.answer("<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    port.answer("<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    let asked = |q: &str| port.lines().iter().filter(|l| *l == q).count();
+    assert_eq!((asked("$$"), asked("$I")), (2, 2), "{:?}", port.lines());
 }
 
 /// GRBL answers `ok` to the empty resync line sent on connect: that `ok` must not be taken for the answer to

@@ -241,8 +241,7 @@ impl JogGuard {
 }
 
 pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
-pub const DURING_TOOL_CHANGE: &str =
-    "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y)";
+pub const DURING_TOOL_CHANGE: &str = "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y, ni changement de repère)";
 pub const NOT_HOMED: &str =
     "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
@@ -318,6 +317,12 @@ fn sets_xy_origin(w: &[(u8, f64)]) -> bool {
         && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y'))
 }
 
+/// Selects a work system (G54…G59): the rest of a suspended job would run against other zeros.
+fn sets_wcs(w: &[(u8, f64)]) -> bool {
+    w.iter()
+        .any(|&(c, v)| c == b'G' && (540..=590).contains(&code(v)) && code(v) % 10 == 0)
+}
+
 /// Moves an axis in machine coordinates (G53) before that axis was homed.
 fn g53_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
     w.iter().any(|&(c, v)| c == b'G' && code(v) == 530)
@@ -337,7 +342,7 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
         ));
     }
     let w = words(&clean);
-    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w)) {
+    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w) || sets_wcs(&w)) {
         return Some(DURING_TOOL_CHANGE.into());
     }
     if g53_unhomed(&w, g.homed) {
@@ -400,6 +405,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Unlock => ok(manual && g.state == Kind::Alarm),
         Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
+        Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
         Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),

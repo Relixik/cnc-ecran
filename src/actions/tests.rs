@@ -451,7 +451,16 @@ fn check_tool_change_keeps_the_xy_origin_and_refuses_dollar_commands() {
     };
     let g = Gate { state: Kind::Idle, ..g };
     let mdi = |l: &str| check(&Action::Mdi { line: l.into() }, &g);
-    for bad in ["$H", "$RST=#", "$C", "G10 L20 P0 X0", "G92 Y5", "g10l2p1x0"] {
+    for bad in [
+        "$H",
+        "$RST=#",
+        "$C",
+        "G10 L20 P0 X0",
+        "G92 Y5",
+        "g10l2p1x0",
+        "G55",
+        "g59 G0 Z5",
+    ] {
         assert_eq!(mdi(bad).unwrap_err(), DURING_TOOL_CHANGE, "{bad}");
     }
     for good in ["G10 L20 P0 Z0", "G0 Z10", "G91 G0 Z5"] {
@@ -466,6 +475,7 @@ fn check_tool_change_keeps_the_xy_origin_and_refuses_dollar_commands() {
             z: false,
         },
         Action::SetWork { axis: 'y', value: 0.0 },
+        Action::Wcs { name: "G55".into() },
     ] {
         assert_eq!(check(&a, &g).unwrap_err(), DURING_TOOL_CHANGE, "{a:?}");
     }

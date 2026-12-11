@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use slint::VecModel;
 
 use crate::actions::JogGuard;
-use crate::job::history;
 use crate::job::toolpath::{Renderer, Toolpath, View};
+use crate::job::{gcode, history};
 use crate::leveling::heightmap;
 use crate::machine::grbl::Pos;
 use crate::machine::link::Cmd;
@@ -84,6 +84,7 @@ pub(super) struct App {
     job_path: Option<PathBuf>,
     /// Usinage en cours : première ligne du programme exécutée (reprise), et lignes du programme acquittées.
     job_first: usize,
+    /// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise et de l'autonivelage).
     sent_line: usize,
     /// Carte de hauteurs du PCB (autonivelage), appliquée seulement si `level_on`.
     map: Option<heightmap::Map>,
@@ -96,6 +97,8 @@ pub(super) struct App {
     cut_zone: Option<([f64; 2], [f64; 2])>,
     /// Repères (G54…G59) choisis par le programme chargé.
     prog_wcs: Vec<String>,
+    /// Déplacements en cotes machine (G53, G28, G30) du programme chargé.
+    prog_machine: Vec<gcode::MachineMove>,
     /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
     wcs: String,
     /// Ligne proposée pour une reprise (index à partir de 0).
@@ -217,6 +220,7 @@ impl App {
             flat_text: String::new(),
             cut_zone: None,
             prog_wcs: Vec::new(),
+            prog_machine: Vec::new(),
             wcs: String::new(),
             resume_hint: None,
             pending_resume: load_resume(),

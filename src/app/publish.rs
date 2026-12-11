@@ -11,7 +11,7 @@ use crate::shared::{self, Snapshot};
 
 use super::App;
 use super::format::fmt_ago;
-use super::job::{envelope, sent_lines};
+use super::job::envelope;
 use super::settings_view::surf_values;
 
 pub(super) fn set_msg(ui: &AppWindow, text: &str, error: bool) {
@@ -105,7 +105,7 @@ pub(super) fn publish(ui: &AppWindow, a: &App) {
         tool_change_text: ui.get_tool_change_text().into(),
         job_warning: a.job_warning.clone(),
         progress: ui.get_progress(),
-        lines_done: sent_lines(a),
+        lines_done: a.sent_line,
         lines_total: a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0),
         elapsed: ui.get_progress_elapsed().into(),
         left: ui.get_progress_left().into(),

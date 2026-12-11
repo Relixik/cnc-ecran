@@ -299,7 +299,7 @@ impl Worker {
     fn request_config(&mut self) {
         let wanted: &[&str] = if self.config_seen { &["$G"] } else { &["$G", "$$", "$I"] };
         for q in wanted {
-            if !self.user_q.iter().any(|l| l == q) {
+            if !self.user_q.iter().chain(&self.user_sent).any(|l| l == q) {
                 self.user_q.push_back(q.to_string());
             }
         }
@@ -361,7 +361,14 @@ impl Worker {
                     self.emit(Ev::JobResumed);
                 }
             }
-            Cmd::Realtime(b) => self.write_rt(b),
+            Cmd::Realtime(b) => {
+                // 0x85 part tout de suite : un `$J=` encore en file partirait après lui, et GRBL l'exécuterait.
+                if b == rt::JOG_CANCEL {
+                    self.user_q
+                        .retain(|l| !l.trim().to_ascii_uppercase().starts_with("$J="));
+                }
+                self.write_rt(b)
+            }
             Cmd::StartJob(JobLines { lines, source }) => {
                 if self.job.is_none() && !lines.is_empty() && source.len() == lines.len() {
                     let n = lines.len();
@@ -463,12 +470,9 @@ impl Worker {
         if self.job.take().is_some() {
             self.emit(Ev::JobAborted("arrêt demandé".into()));
         }
-        // Pendant `$H`, GRBL ignore `!` et `?` ; la position n'est pas encore connue, le reset ne perd rien.
-        let homing = self
-            .user_sent
-            .iter()
-            .any(|l| l.trim().to_ascii_uppercase().starts_with("$H"));
         self.user_q.clear();
+        // Pendant `$H`, GRBL ignore `!` et `?` ; la position n'est pas encore connue, le reset ne perd rien.
+        let homing = self.homing();
         self.publish_homing(false);
         if self.alarmed || homing {
             self.write_rt(rt::RESET);
@@ -714,6 +718,10 @@ impl Worker {
                 self.watched = true;
                 self.alarmed = st.state.starts_with("Alarm");
                 self.stop_progress(&st.state);
+                // Une carte trouvée en Run ou en Hold a refusé `$$` et `$I` (error:8) : on les redemande au repos.
+                if !self.config_seen && matches!(grbl::state_kind(&st.state), grbl::Kind::Idle | grbl::Kind::Alarm) {
+                    self.request_config();
+                }
                 // GRBL en mode test répond « Check », jamais « Idle ».
                 let check = st.state == "Check";
                 let idle = (st.state == "Idle" || check) && self.pending.is_empty();

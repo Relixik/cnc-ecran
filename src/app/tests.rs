@@ -2,11 +2,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::actions::{self, Action};
+use crate::job::gcode::MachineMove;
 use crate::job::toolpath;
 
 use super::Travel;
 use super::format::fmt_ago;
-use super::job::{axis_range, job_summary, limits_text, soft_limits_text, tool_change_text, wcs_text};
+use super::job::{
+    axis_range, inch_report_text, job_summary, limits_text, machine_text, soft_limits_text, tool_change_text, wcs_text,
+};
 use super::perform::{capped_feed, free_step, jog_from, screen_command};
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
@@ -208,6 +211,17 @@ fn console_warns_while_soft_limits_are_off() {
     assert_eq!(soft_limits_text(&s), "");
 }
 
+/// With `$13=1` GRBL reports positions in inches: travel checks, jog clipping and probing read them as mm.
+#[test]
+fn inch_reports_block_the_start() {
+    let mut s = std::collections::BTreeMap::new();
+    assert_eq!(inch_report_text(&s), "", "réglages pas encore lus");
+    s.insert(13, "1".to_string());
+    assert!(inch_report_text(&s).contains("$13=0"));
+    s.insert(13, "0".to_string());
+    assert_eq!(inch_report_text(&s), "");
+}
+
 /// Stock GRBL sets the homing switch at machine 0 and backs off by the pull-off ($27): the travel stops short of
 /// the switch on the homing side, else a jog to the end or `G53 G0 Z0` presses it again (ALARM:1 with $21=1).
 /// With the origin forced to 0 (`$I` option Z), the switch is already outside the travel.
@@ -235,4 +249,23 @@ fn limits_check_blocks_when_the_travel_is_unknown() {
     assert_eq!(limits_text(&inside, prog), "");
     let low = Travel::Known([-100.0, -100.0, -0.5], [300.0, 300.0, 20.0]);
     assert!(limits_text(&low, prog).starts_with("Z : le programme descend"));
+}
+
+/// G53 targets are machine coordinates, and G28/G30 go to a position stored in GRBL (machine 0 unless G28.1 set
+/// it): with stock GRBL, machine 0 is on the homing switch. Checked against the machine travel.
+#[test]
+fn machine_moves_outside_the_travel_are_flagged() {
+    let mv = |line, code, z| MachineMove {
+        line,
+        code,
+        target: [None, None, Some(z)],
+    };
+    let (lo, hi) = ([-400.0, -400.0, -78.0], [-1.0, -1.0, -1.0]);
+    assert_eq!(machine_text(&[mv(9, 530, -1.0)], lo, hi), "");
+    let t = machine_text(&[mv(41, 280, 0.0)], lo, hi);
+    assert!(t.contains("ligne 42") && t.contains("G28"), "{t}");
+    let t = machine_text(&[mv(3, 530, 0.0)], lo, hi);
+    assert!(t.contains("ligne 4") && t.contains("Z0"), "{t}");
+    // Origin forced to 0: machine 0 is the pulled-off position, inside the travel.
+    assert_eq!(machine_text(&[mv(41, 280, 0.0)], [0.0; 3], [400.0, 400.0, 78.0]), "");
 }
