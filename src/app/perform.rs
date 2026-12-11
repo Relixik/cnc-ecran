@@ -261,6 +261,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             if !gcode::WCS.contains(&name.as_str()) {
                 return Err(format!("Repère inconnu : {name}"));
             }
+            a.wcs_lost.clear();
             send(&name);
             send("$G");
         }

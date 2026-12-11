@@ -8,7 +8,8 @@ use crate::job::toolpath;
 use super::Travel;
 use super::format::fmt_ago;
 use super::job::{
-    axis_range, inch_report_text, job_summary, limits_text, machine_text, soft_limits_text, tool_change_text, wcs_text,
+    axis_range, inch_report_text, job_summary, limits_text, machine_text, soft_limits_text, tool_change_text,
+    wcs_reset_text, wcs_text,
 };
 use super::perform::{capped_feed, free_step, jog_from, screen_command};
 use super::publish::{connected_msg, probe_summary};
@@ -43,6 +44,18 @@ fn program_in_another_work_system_is_flagged() {
     assert!(!wcs_text(&used(&["G55", "G56"]), "G55").is_empty());
     // Active system not read yet ($G): nothing to compare.
     assert!(wcs_text(&used(&["G54"]), "").is_empty());
+}
+
+/// Every GRBL restart (reconnect, STOP) brings the work system back to G54: zeros set in G55 no longer apply, even
+/// for a program that names no work system.
+#[test]
+fn work_system_lost_on_a_restart_is_flagged() {
+    let t = wcs_reset_text("G55", "G54");
+    assert!(t.contains("G55") && t.contains("G54"), "{t}");
+    assert!(wcs_reset_text("", "G54").is_empty());
+    assert!(wcs_reset_text("G55", "G55").is_empty());
+    // Active system not read yet ($G).
+    assert!(wcs_reset_text("G55", "").is_empty());
 }
 
 /// The 4040-PRO MAX router has its own power switch: M5 does not stop it, so the banner must not say it stopped.

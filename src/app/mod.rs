@@ -101,6 +101,8 @@ pub(super) struct App {
     prog_machine: Vec<gcode::MachineMove>,
     /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
     wcs: String,
+    /// Repère actif avant un redémarrage de GRBL, quand ce n'était pas G54 ; vidé quand l'utilisateur choisit un repère.
+    wcs_lost: String,
     /// Ligne proposée pour une reprise (index à partir de 0).
     resume_hint: Option<usize>,
     /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
@@ -222,6 +224,7 @@ impl App {
             prog_wcs: Vec::new(),
             prog_machine: Vec::new(),
             wcs: String::new(),
+            wcs_lost: String::new(),
             resume_hint: None,
             pending_resume: load_resume(),
             last_resume_save: (Instant::now(), usize::MAX),

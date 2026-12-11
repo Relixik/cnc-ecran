@@ -1,9 +1,11 @@
 //! Simulateur GRBL 1.1 minimal, pour développer l'interface sans machine.
 //! Il se comporte comme un port série : on lui écrit des octets, il répond.
 //!
-//! Comme la vraie carte : tampon de réception de 128 octets (127 utilisables), lignes de 79 caractères au plus,
-//! WCO et Ov seulement dans un rapport sur dix, `Pn:P` quand la sonde touche, palpage sur une surface donnée,
-//! codes non supportés refusés (`error:20`). Les tests lisent ce qu'il a reçu et exécuté dans un `SimLog`.
+//! Comme la vraie carte : tampon de réception borné, lignes de 79 caractères au plus, WCO et Ov seulement dans un
+//! rapport sur dix, `Pn:P` quand la sonde touche, palpage sur une surface donnée, codes non supportés refusés
+//! (`error:20`), aucune ligne lue en Hold, commandes `$` refusées hors des états permis (`error:8`), alarme
+//! signalée avant le message d'accueil sur un reset en mouvement. Les tests lisent ce qu'il a reçu et exécuté dans
+//! un `SimLog`.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -11,11 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PLANNER: usize = 15;
+/// Durée du freinage après `!` en temps réel (divisée par l'accélération du temps).
+const BRAKE: Duration = Duration::from_millis(100);
 /// Vitesse max annoncée de la 4040-PRO MAX (mm/min).
 const RAPID: f64 = 2000.0;
 /// Course de la 4040-PRO MAX (mm), espace machine négatif comme GRBL.
 const TRAVEL: [f64; 3] = [400.0, 400.0, 75.0];
-/// Tampon circulaire de 128 octets : une case reste toujours vide.
+/// GRBL 1.1h garde 128 octets (anneau de 129 cases, `serial.c`) ; le simulateur s'arrête à 127, la limite de la
+/// liaison, pour que les tests vérifient sa marge.
 const RX_USABLE: usize = 127;
 /// `LINE_BUFFER_SIZE` de GRBL (80) moins la fin de ligne.
 const LINE_MAX: usize = 79;
@@ -44,6 +49,8 @@ pub struct SimOptions {
     pub soft_limits: bool,
     /// `$21` : fins de course.
     pub hard_limits: bool,
+    /// La prise d'origine ne trouve pas ses contacts (ALARM:9).
+    pub homing_fails: bool,
 }
 
 impl Default for SimOptions {
@@ -55,6 +62,7 @@ impl Default for SimOptions {
             surface: Box::new(|_, _| -10.0),
             soft_limits: false,
             hard_limits: true,
+            homing_fails: false,
         }
     }
 }
@@ -86,6 +94,8 @@ pub type SimLogRef = Arc<Mutex<SimLog>>;
 #[derive(Clone, Copy, PartialEq)]
 enum MoveKind {
     Normal,
+    /// G0 : soumis à la surcharge des rapides, pas à celle de l'avance.
+    Rapid,
     Jog,
     Home,
 }
@@ -108,8 +118,12 @@ pub struct Sim {
     pos: [f64; 3],
     planned: [f64; 3],
     wco: [f64; 3],
+    /// Part de G92 dans `wco` : effacée au reset, alors que le repère G54 (EEPROM) reste.
+    g92: [f64; 3],
     moves: VecDeque<Move>,
     hold: bool,
+    /// Fin du freinage après `!` (Hold:1) : la machine bouge encore, un reset lève ALARM:3.
+    braking: Option<Instant>,
     alarm: bool,
     check: bool,
     absolute: bool,
@@ -122,6 +136,7 @@ pub struct Sim {
     /// Broche modale : 3, 4, ou 5 (arrêtée).
     spindle_mode: u8,
     ov_feed: u32,
+    ov_rapid: u32,
     ov_spindle: u32,
     wco_count: u32,
     ov_count: u32,
@@ -135,8 +150,11 @@ pub struct Sim {
     surface: Surface,
     soft_limits: bool,
     hard_limits: bool,
+    homing_fails: bool,
     /// Après ALARM:1/2 : GRBL boucle sans rien traiter ni répondre jusqu'au reset.
     locked: bool,
+    /// La ligne qui a levé ALARM:2 reçoit son `ok` quand le reset sort de la boucle d'alarme.
+    lock_ok: bool,
     /// Ligne `[PRB:…]` du dernier palpage, répétée à la fin de `$#` comme GRBL.
     last_probe: String,
     log: Option<SimLogRef>,
@@ -156,8 +174,10 @@ impl Sim {
             pos: [0.0; 3],
             planned: [0.0; 3],
             wco: [0.0; 3],
+            g92: [0.0; 3],
             moves: VecDeque::new(),
             hold: false,
+            braking: None,
             alarm: false,
             check: false,
             absolute: true,
@@ -167,6 +187,7 @@ impl Sim {
             spindle: 0.0,
             spindle_mode: 5,
             ov_feed: 100,
+            ov_rapid: 100,
             ov_spindle: 100,
             wco_count: 0,
             ov_count: 0,
@@ -178,7 +199,9 @@ impl Sim {
             surface: opts.surface,
             soft_limits: opts.soft_limits,
             hard_limits: opts.hard_limits,
+            homing_fails: opts.homing_fails,
             locked: false,
+            lock_ok: false,
             last_probe: "[PRB:0.000,0.000,0.000:0]".into(),
             log,
         };
@@ -240,29 +263,36 @@ impl Sim {
             return "Check";
         }
         match self.moves.front() {
+            Some(_) if self.braking.is_some() => "Hold:1",
+            _ if self.hold => "Hold:0",
             None => "Idle",
-            Some(_) if self.hold => "Hold:0",
             Some(m) => match m.kind {
                 MoveKind::Jog => "Jog",
                 MoveKind::Home => "Home",
-                MoveKind::Normal => "Run",
+                MoveKind::Normal | MoveKind::Rapid => "Run",
             },
         }
     }
 
     fn advance(&mut self) {
         let now = Instant::now();
-        let mut dt = (now - self.last).as_secs_f64() * self.speed;
-        self.last = now;
-        if self.hold {
-            return;
+        let until = match (self.hold, self.braking) {
+            (false, _) => now,
+            // Pendant le freinage, le mouvement continue jusqu'à l'arrêt.
+            (true, Some(end)) => now.min(end),
+            (true, None) => self.last,
+        };
+        if self.braking.is_some_and(|end| now >= end) {
+            self.braking = None;
         }
+        let mut dt = until.saturating_duration_since(self.last).as_secs_f64() * self.speed;
+        self.last = now;
         while dt > 0.0 {
             let Some(m) = self.moves.front().copied() else { break };
-            let ov = if m.kind == MoveKind::Normal {
-                self.ov_feed as f64 / 100.0
-            } else {
-                1.0
+            let ov = match m.kind {
+                MoveKind::Normal => self.ov_feed as f64 / 100.0,
+                MoveKind::Rapid => self.ov_rapid as f64 / 100.0,
+                MoveKind::Jog | MoveKind::Home => 1.0,
             };
             let speed = m.feed * ov / 60.0;
             let d: Vec<f64> = (0..3).map(|i| m.target[i] - self.pos[i]).collect();
@@ -292,7 +322,7 @@ impl Sim {
     fn status(&mut self) {
         let p = self.pos;
         let f = match self.moves.front() {
-            Some(m) if !self.hold => m.feed,
+            Some(m) if !self.hold || self.braking.is_some() => m.feed,
             _ => 0.0,
         };
         let mut s = format!(
@@ -312,7 +342,7 @@ impl Sim {
             s += &format!("|WCO:{:.3},{:.3},{:.3}", w[0], w[1], w[2]);
             self.wco_count = WCO_EVERY;
         } else if self.ov_count == 0 {
-            s += &format!("|Ov:{},100,{}", self.ov_feed, self.ov_spindle);
+            s += &format!("|Ov:{},{},{}", self.ov_feed, self.ov_rapid, self.ov_spindle);
             self.ov_count = OV_EVERY;
         } else {
             self.ov_count -= 1;
@@ -322,13 +352,51 @@ impl Sim {
         self.say(&s);
     }
 
+    fn jogging(&self) -> bool {
+        self.moves.front().is_some_and(|m| m.kind == MoveKind::Jog)
+    }
+
+    fn cancel_jog(&mut self) {
+        if self.jogging() {
+            self.moves.clear();
+            self.planned = self.pos;
+        }
+    }
+
+    /// Reset (0x18), comme `mc_reset` : en mouvement, moteurs coupés et alarme (6 pendant `$H`, sinon 3), signalée
+    /// avant le redémarrage. La ligne bloquée sur une file pleine, ou le `$H` en cours, reçoit son `ok`.
     fn reset(&mut self) {
-        let was_moving = !self.moves.is_empty() && !self.hold;
+        if self.homing() {
+            self.alarm = true;
+            self.say("ALARM:6");
+        } else if !self.moves.is_empty() && (!self.hold || self.braking.is_some()) {
+            self.alarm = true;
+            self.say("ALARM:3");
+        }
+        if self.homing_ok || self.lock_ok || (self.moves.len() >= PLANNER && !self.lines.is_empty()) {
+            self.say("ok");
+        }
+        self.reboot();
+    }
+
+    /// Réinitialisation de `main.c` : tampon de réception vidé, état modal par défaut (`gc_init` : avance nulle,
+    /// G92 effacé), surcharges à 100 %, message d'accueil. L'alarme reste, et la carte dit comment la lever.
+    fn reboot(&mut self) {
+        self.lock_ok = false;
+        self.feed = 0.0;
+        self.ov_feed = 100;
+        self.ov_rapid = 100;
+        self.ov_spindle = 100;
+        for i in 0..3 {
+            self.wco[i] -= self.g92[i];
+        }
+        self.g92 = [0.0; 3];
         self.moves.clear();
         self.lines.clear();
         self.inp.clear();
         self.rx = 0;
         self.hold = false;
+        self.braking = None;
         self.check = false;
         self.locked = false;
         self.homing_ok = false;
@@ -340,13 +408,21 @@ impl Sim {
         self.motion = 0;
         self.wco_count = 0;
         self.ov_count = 0;
-        if was_moving {
-            self.alarm = true;
-        }
         self.welcome();
-        if was_moving {
-            self.say("ALARM:3");
+        if self.alarm {
+            self.say("[MSG:'$H'|'$X' to unlock]");
         }
+    }
+
+    /// Surcharge d'avance ou de broche : `step` 0 à 3 = +10, −10, +1, −1 %, bornée à 10–200 %.
+    fn nudge(ov: u32, step: u8) -> u32 {
+        let v = match step {
+            0 => ov + 10,
+            1 => ov.saturating_sub(10),
+            2 => ov + 1,
+            _ => ov.saturating_sub(1),
+        };
+        v.clamp(10, 200)
     }
 
     fn realtime(&mut self, b: u8) -> bool {
@@ -357,25 +433,27 @@ impl Sim {
         match b {
             b'?' if self.homing() => self.status_pending = true,
             b'?' => self.status(),
+            // GRBL ignore `!` en alarme, en mode test et pendant `$H` ; il annule un jog au lieu de le suspendre.
+            b'!' if self.alarm || self.check || self.homing() => {}
+            b'!' if self.jogging() => self.cancel_jog(),
             b'!' => {
-                if !self.moves.is_empty() {
-                    self.hold = true;
+                if !self.hold && !self.moves.is_empty() {
+                    self.braking = Some(Instant::now() + BRAKE.div_f64(self.speed));
                 }
+                self.hold = true;
             }
+            // GRBL ne reprend qu'une fois l'arrêt complet (Hold:0).
+            b'~' if self.braking.is_some() => {}
             b'~' => self.hold = false,
             0x18 => self.reset(),
-            0x85 => {
-                if self.moves.front().is_some_and(|m| m.kind == MoveKind::Jog) {
-                    self.moves.clear();
-                    self.planned = self.pos;
-                }
-            }
+            0x85 => self.cancel_jog(),
             0x90 => self.ov_feed = 100,
-            0x91 => self.ov_feed = (self.ov_feed + 10).min(200),
-            0x92 => self.ov_feed = self.ov_feed.saturating_sub(10).max(10),
+            0x91..=0x94 => self.ov_feed = Self::nudge(self.ov_feed, b - 0x91),
+            0x95 => self.ov_rapid = 100,
+            0x96 => self.ov_rapid = 50,
+            0x97 => self.ov_rapid = 25,
             0x99 => self.ov_spindle = 100,
-            0x9A => self.ov_spindle = (self.ov_spindle + 10).min(200),
-            0x9B => self.ov_spindle = self.ov_spindle.saturating_sub(10).max(10),
+            0x9A..=0x9D => self.ov_spindle = Self::nudge(self.ov_spindle, b - 0x9A),
             // GRBL ignore les autres octets étendus.
             b if b >= 0x80 => {}
             _ => return false,
@@ -436,6 +514,7 @@ impl Sim {
             (true, _) if jog => Err(15),
             (true, _) => {
                 self.lock("ALARM:2");
+                self.lock_ok = true;
                 Err(u32::MAX)
             }
             (false, true) => Ok((inside, true)),
@@ -474,7 +553,7 @@ impl Sim {
         if let Some(rest) = line.strip_prefix('$') {
             return self.dollar(rest);
         }
-        if self.alarm {
+        if self.alarm || self.jogging() {
             return Err(9);
         }
         let w = Self::words(&line);
@@ -529,7 +608,11 @@ impl Sim {
         if gs.contains(&100) || gs.contains(&920) {
             for &(c, v) in &w {
                 if let Some(i) = Self::axis(c) {
-                    self.wco[i] = self.planned[i] - v * scale;
+                    let wco = self.planned[i] - v * scale;
+                    if gs.contains(&920) {
+                        self.g92[i] += wco - self.wco[i];
+                    }
+                    self.wco[i] = wco;
                 }
             }
             self.wco_count = 0;
@@ -567,7 +650,11 @@ impl Sim {
         self.moves.push_back(Move {
             target: t,
             feed,
-            kind: MoveKind::Normal,
+            kind: if self.motion == 0 {
+                MoveKind::Rapid
+            } else {
+                MoveKind::Normal
+            },
             to_switch,
         });
         self.record(|l| {
@@ -623,6 +710,18 @@ impl Sim {
     }
 
     fn dollar(&mut self, rest: &str) -> Result<(), u32> {
+        // États permis par `system_execute_line`, sinon error:8.
+        let state = self.state();
+        let allowed = match rest {
+            "" | "G" | "X" => true,
+            "$" => !matches!(state, "Run" | "Hold:0"),
+            "C" => self.check || state == "Idle",
+            r if r.starts_with("J=") => matches!(state, "Idle" | "Jog"),
+            _ => matches!(state, "Idle" | "Alarm"),
+        };
+        if !allowed {
+            return Err(8);
+        }
         match rest {
             "H" => {
                 self.alarm = false;
@@ -659,7 +758,18 @@ impl Sim {
                 self.check = true;
                 self.say("[MSG:Enabled]");
             }
-            "X" => {
+            r if r.starts_with("RST=") => {
+                // `$RST=#` et `$RST=*` effacent aussi les repères.
+                if r.ends_with('#') || r.ends_with('*') {
+                    self.wco = [0.0; 3];
+                    self.g92 = [0.0; 3];
+                }
+                self.say("[MSG:Restoring defaults]");
+                self.say("ok");
+                self.reset();
+                return Err(u32::MAX);
+            }
+            "X" if self.alarm => {
                 self.alarm = false;
                 self.say("[MSG:Caution: Unlocked]");
             }
@@ -677,6 +787,10 @@ impl Sim {
                 self.feed,
                 self.spindle
             )),
+            "N" => {
+                self.say("$N0=");
+                self.say("$N1=");
+            }
             "#" => {
                 let w = self.wco;
                 self.say(&format!("[G54:{:.3},{:.3},{:.3}]", w[0], w[1], w[2]));
@@ -708,9 +822,6 @@ impl Sim {
                 }
             }
             r if r.starts_with("J=") => {
-                if self.alarm {
-                    return Err(9);
-                }
                 let w = Self::words(&r[2..]);
                 let rel = w.iter().any(|&(c, v)| c == 'G' && v as i32 == 91);
                 let mut feed = 0.0;
@@ -745,7 +856,19 @@ impl Sim {
     fn process_lines(&mut self) {
         if self.homing_ok && self.moves.is_empty() {
             self.homing_ok = false;
+            if self.homing_fails {
+                // `limits_go_home` : alarme et reset, puis `system_execute_line` répond quand même `ok`.
+                self.alarm = true;
+                self.say("ALARM:9");
+                self.say("ok");
+                self.reboot();
+                return;
+            }
             self.say("ok");
+        }
+        // En Hold, la boucle principale de GRBL est bloquée dans `protocol_exec_rt_suspend` : aucune ligne lue.
+        if self.hold {
+            return;
         }
         while self.moves.len() < PLANNER && !self.homing_ok {
             let Some(l) = self.lines.pop_front() else { break };

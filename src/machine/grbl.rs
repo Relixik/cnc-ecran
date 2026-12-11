@@ -53,12 +53,15 @@ pub enum Line {
     Feedback(String),
     /// Réglage `$100=800.000`
     Setting(u32, String),
+    /// Ligne de démarrage `$N0=G54` (réponse à `$N`) : G-code après le `=`, vide si la ligne n'est pas utilisée.
+    Startup(u32, String),
     /// `[PRB:x,y,z:1]` : contact en coordonnées machine, et s'il a touché.
     Probe([f64; 3], bool),
     /// `[GC:G0 G54 …]` : mots de l'état modal.
     Modal(Vec<String>),
-    /// `[OPT:VZH,15,128]` (réponse à `$I`) : lettres des options de compilation.
-    Options(String),
+    /// `[OPT:VZH,15,128]` (réponse à `$I`) : lettres des options de compilation, et taille du tampon de réception
+    /// quand la carte la donne.
+    Options(String, Option<usize>),
     Other(String),
 }
 
@@ -139,17 +142,23 @@ pub fn parse_line(raw: &str) -> Line {
         return Line::Modal(gc.split_whitespace().map(String::from).collect());
     }
     if let Some(opt) = s.strip_prefix("[OPT:").and_then(|o| o.strip_suffix(']')) {
-        let letters = opt.split(',').next().unwrap_or_default();
-        return Line::Options(letters.to_string());
+        let mut fields = opt.split(',');
+        let letters = fields.next().unwrap_or_default();
+        let rx_buffer = fields.nth(1).and_then(|n| n.trim().parse().ok());
+        return Line::Options(letters.to_string(), rx_buffer);
     }
     if s.starts_with('[') {
         return Line::Feedback(s.to_string());
     }
     if let Some(rest) = s.strip_prefix('$')
         && let Some((k, v)) = rest.split_once('=')
-        && let Ok(n) = k.parse()
     {
-        return Line::Setting(n, v.to_string());
+        if let Ok(n) = k.parse() {
+            return Line::Setting(n, v.to_string());
+        }
+        if let Some(Ok(n)) = k.strip_prefix('N').map(str::parse) {
+            return Line::Startup(n, v.to_string());
+        }
     }
     Line::Other(s.to_string())
 }
@@ -277,7 +286,7 @@ pub fn error_text(n: u32) -> String {
         6 => "impulsion de pas trop courte (3 µs minimum)",
         7 => "lecture de l'EEPROM impossible : réglages remis par défaut",
         8 => "commande refusée : la machine n'est pas au repos",
-        9 => "verrouillé par une alarme : faire l'origine ou débloquer",
+        9 => "G-code bloqué pendant une alarme (faire l'origine ou débloquer) ou un déplacement manuel en cours",
         10 => "limites logicielles impossibles sans prise d'origine",
         11 => "ligne trop longue (79 caractères au maximum)",
         12 => "réglage refusé : vitesse de pas trop élevée",
@@ -339,9 +348,9 @@ mod tests {
     /// `$I` lists the compile options: `H` single-axis homing (`$HZ`), `Z` origin forced to 0 after homing.
     #[test]
     fn build_options_are_read() {
-        assert_eq!(parse_line("[OPT:VZH,15,128]"), Line::Options("VZH".into()));
-        assert_eq!(parse_line("[OPT:V,15,128]"), Line::Options("V".into()));
-        assert_eq!(parse_line("[OPT:]"), Line::Options(String::new()));
+        assert_eq!(parse_line("[OPT:VZH,15,128]"), Line::Options("VZH".into(), Some(128)));
+        assert_eq!(parse_line("[OPT:V,15,64]"), Line::Options("V".into(), Some(64)));
+        assert_eq!(parse_line("[OPT:]"), Line::Options(String::new(), None));
         assert!(matches!(parse_line("[VER:1.1h.20190825:]"), Line::Feedback(_)));
     }
 
@@ -404,6 +413,8 @@ mod tests {
             assert!(alarm_text(n).contains(" : "), "ALARM:{n}");
         }
         assert!(error_text(24).contains("axes"), "{}", error_text(24));
+        // GRBL also locks G-code out during a jog (protocol.c: STATE_ALARM | STATE_JOG).
+        assert!(error_text(9).contains("déplacement manuel"), "{}", error_text(9));
     }
 
     #[test]

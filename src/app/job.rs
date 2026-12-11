@@ -170,6 +170,7 @@ pub(super) fn limits_problem(a: &App) -> String {
     [
         inch_report_text(&a.grbl_settings),
         wcs_text(&a.prog_wcs, &a.wcs),
+        wcs_reset_text(&a.wcs_lost, &a.wcs),
         limits_text(&travel(a), bounds),
         machine,
     ]
@@ -189,6 +190,17 @@ pub(super) fn wcs_text(used: &[String], active: &str) -> String {
     format!(
         "Repère : le programme passe en {} alors que le repère actif est {active}. Choisis ce repère en haut de l'écran et fais-y tes zéros, ou retire la ligne du programme.",
         other.join(", ")
+    )
+}
+
+/// Un redémarrage de GRBL (reconnexion, STOP) remet le repère G54 : les zéros faits dans un autre ne valent plus,
+/// même pour un programme qui ne nomme aucun repère.
+pub(super) fn wcs_reset_text(lost: &str, active: &str) -> String {
+    if lost.is_empty() || active.is_empty() || lost == active {
+        return String::new();
+    }
+    format!(
+        "Repère : GRBL a redémarré et est revenu en {active} (tu étais en {lost}). Choisis le repère en haut de l'écran avant de lancer."
     )
 }
 

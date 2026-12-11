@@ -19,6 +19,11 @@ const RX_BUFFER: usize = 127;
 const POLL_EVERY: Duration = Duration::from_millis(200);
 /// Sans aucune réponse de GRBL pendant ce temps, la liaison est déclarée perdue.
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
+const RESET_RETRY: Duration = Duration::from_secs(1);
+/// Sans un octet de la carte après l'ouverture du port, elle est remise à zéro.
+const CONNECT_SILENCE: Duration = Duration::from_millis(1500);
+/// Sans rapport d'état ni message d'accueil depuis l'ouverture du port (reset compris), la connexion est abandonnée.
+const CONNECT_LIMIT: Duration = Duration::from_millis(6500);
 pub const BAUD: u32 = 115_200;
 pub const SIM_PORT: &str = "Simulateur";
 
@@ -73,6 +78,10 @@ pub enum Ev {
     JobResumed,
     JobDone,
     JobAborted(String),
+    /// Usinage refusé avant son départ : rien n'a été envoyé.
+    JobRefused(String),
+    /// Ligne manuelle ou REPRISE non envoyée, ou suite manuelle annulée après un refus de GRBL.
+    LineRefused(String),
     /// Prise d'origine réussie : tous les axes, ou Z seul (`$HZ`).
     Homed {
         z_only: bool,
@@ -90,6 +99,8 @@ pub enum Ev {
     Options(String),
     /// GRBL vient de démarrer ou de redémarrer.
     Welcome,
+    /// Avertissement à afficher (ligne de démarrage `$N` qui déplace la machine).
+    Notice(String),
 }
 
 /// Lignes d'un usinage, et pour chacune la ligne du programme d'origine (index à partir de 0) dont elle vient :
@@ -177,6 +188,32 @@ fn writes_eeprom(line: &str) -> bool {
     (g(100) && (l(2) || l(20))) || g(281) || g(301)
 }
 
+/// `$n=v` ou `$RST=` : réglages GRBL changés.
+fn writes_setting(line: &str) -> bool {
+    let up = line.trim().to_ascii_uppercase();
+    up.starts_with("$RST=")
+        || up
+            .strip_prefix('$')
+            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.contains('='))
+}
+
+/// Ligne de démarrage qui déplace la machine : des axes hors réglage de décalage (G10, G92, G43.1), ou G28/G30.
+fn startup_moves(line: &str) -> bool {
+    let w = words(&line.to_ascii_uppercase());
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    let axes = w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z'));
+    g(280) || g(300) || (axes && !g(100) && !g(920) && !g(431))
+}
+
+fn is_jog(line: &str) -> bool {
+    line.trim().to_ascii_uppercase().starts_with("$J=")
+}
+
+/// Relecture d'état demandée par la liaison (`$G`, `$$`, `$I`, `$#`, `$N`) : sans effet sur la machine.
+fn is_report_query(line: &str) -> bool {
+    matches!(line, "$G" | "$$" | "$I" | "$#" | "$N")
+}
+
 /// Ligne de palpage (G38.2 à G38.5) : GRBL répond `[PRB:…]` avant son « ok ».
 fn is_probe(line: &str) -> bool {
     words(&line.to_ascii_uppercase())
@@ -207,9 +244,6 @@ struct Worker {
     silence_limit: Duration,
     /// Une ligne qui écrit l'EEPROM attend son « ok » : rien d'autre ne part avant.
     eeprom_wait: bool,
-    /// Une alarme a coupé les moteurs : un reset ne fait plus rien perdre. Après ALARM:1/2, GRBL ne répond plus
-    /// à `?` jusqu'au reset.
-    alarmed: bool,
     /// Dernière valeur de `Ev::Homing` envoyée.
     homing_shown: bool,
     /// ALARM:1/2 : GRBL boucle sans répondre jusqu'au reset (`protocol.c`), son silence n'est pas une panne.
@@ -218,6 +252,26 @@ struct Worker {
     stale: usize,
     /// Dernier rapport d'état : republié en « Alarm » sur une alarme, faute de rapport après ALARM:1/2.
     last_status: Option<Status>,
+    /// Un reset est parti : GRBL vide son tampon au début du reset puis exécute ce qui suit, alors qu'on oublie
+    /// tout sur son message d'accueil. Aucune ligne ne part avant lui.
+    welcome_wait: bool,
+    reset_at: Option<Instant>,
+    /// Octets en vol permis : `RX_BUFFER`, ou moins si la carte annonce un tampon plus petit (`$I`).
+    rx_limit: usize,
+    /// 0x85 reçu pendant qu'un `$J=` attendait sa réponse : GRBL l'ignore hors de l'état Jog, il est renvoyé
+    /// une fois le jog planifié.
+    jog_cancel_due: bool,
+    /// Rapports au repos reçus de suite, sans ligne en vol ni envoyée entre eux. GRBL répond à `?` entre le `ok`
+    /// d'un mouvement et le départ de son cycle (`protocol.c`) : un seul « Idle » ne prouve pas l'arrêt.
+    idle_reports: u32,
+    /// Connexion ou déconnexion demandée pendant un arrêt : faite une fois le reset parti, sinon la carte garderait
+    /// en Hold les lignes de l'usinage abandonné.
+    after_stop: Option<Cmd>,
+    /// Ouverture du port, et premier rapport d'état ou message d'accueil reçu depuis : des octets illisibles (mauvaise
+    /// vitesse) ne prouvent pas qu'une carte GRBL écoute.
+    opened: Instant,
+    heard: bool,
+    connect_limit: Duration,
 }
 
 pub fn spawn() -> io::Result<(Sender<Cmd>, Receiver<Ev>)> {
@@ -270,11 +324,19 @@ impl Worker {
             watched: false,
             silence_limit: SILENCE_LIMIT,
             eeprom_wait: false,
-            alarmed: false,
             homing_shown: false,
             limit_lock: false,
             stale: 0,
             last_status: None,
+            welcome_wait: false,
+            reset_at: None,
+            rx_limit: RX_BUFFER,
+            jog_cancel_due: false,
+            idle_reports: 0,
+            after_stop: None,
+            opened: Instant::now(),
+            heard: false,
+            connect_limit: CONNECT_LIMIT,
         }
     }
 
@@ -297,7 +359,11 @@ impl Worker {
     /// Relit l'état modal, et les réglages tant qu'ils n'ont pas été reçus : une carte qui redémarre perd ce
     /// qu'on lui a envoyé avant son message d'accueil.
     fn request_config(&mut self) {
-        let wanted: &[&str] = if self.config_seen { &["$G"] } else { &["$G", "$$", "$I"] };
+        let wanted: &[&str] = if self.config_seen {
+            &["$G"]
+        } else {
+            &["$G", "$$", "$I", "$N"]
+        };
         for q in wanted {
             if !self.user_q.iter().chain(&self.user_sent).any(|l| l == q) {
                 self.user_q.push_back(q.to_string());
@@ -311,7 +377,6 @@ impl Worker {
 
     fn run(&mut self, cmds: Receiver<Cmd>) {
         loop {
-            // Sans connexion : on attend simplement les commandes.
             if self.port.is_none() {
                 match cmds.recv_timeout(Duration::from_millis(200)) {
                     Ok(c) => self.handle_cmd(c),
@@ -335,13 +400,23 @@ impl Worker {
 
     fn handle_cmd(&mut self, c: Cmd) {
         match c {
+            c @ (Cmd::Connect(_) | Cmd::Disconnect) if self.stopping.is_some() => self.after_stop = Some(c),
             Cmd::Connect(name) => self.open(&name),
             Cmd::Disconnect => self.close(None),
             _ if self.port.is_none() => {}
             Cmd::Send(line) => {
                 let manual = self.job.as_ref().is_none_or(|j| j.suspended);
-                if manual && self.stopping.is_none() {
-                    self.user_q.push_back(line);
+                if !manual {
+                    self.emit(Ev::LineRefused(format!("« {line} » non envoyée : usinage en cours")));
+                } else if self.restarting() {
+                    self.emit(Ev::LineRefused(format!(
+                        "« {line} » non envoyée : {}, réessayer dans un instant",
+                        self.busy_reason()
+                    )));
+                } else {
+                    // Nettoyée comme GRBL le fait (espaces, commentaires, majuscules) : un long commentaire
+                    // déborderait son tampon de réception quand il ne lit pas (Hold). Un commentaire seul n'envoie rien.
+                    self.user_q.extend(grbl::clean_gcode_line(&line));
                 }
                 self.publish_homing(true);
             }
@@ -364,13 +439,24 @@ impl Worker {
             Cmd::Realtime(b) => {
                 // 0x85 part tout de suite : un `$J=` encore en file partirait après lui, et GRBL l'exécuterait.
                 if b == rt::JOG_CANCEL {
-                    self.user_q
-                        .retain(|l| !l.trim().to_ascii_uppercase().starts_with("$J="));
+                    self.user_q.retain(|l| !is_jog(l));
+                    self.jog_cancel_due = self.user_sent.iter().any(|l| is_jog(l));
                 }
                 self.write_rt(b)
             }
+            Cmd::StartJob(_) if self.restarting() => {
+                self.emit(Ev::JobRefused(format!(
+                    "{} : relancer dans un instant",
+                    self.busy_reason()
+                )));
+            }
+            Cmd::StartJob(_) if self.job.is_some() => {
+                self.emit(Ev::JobRefused("un usinage est déjà en cours".into()));
+            }
             Cmd::StartJob(JobLines { lines, source }) => {
-                if self.job.is_none() && !lines.is_empty() && source.len() == lines.len() {
+                if lines.is_empty() || source.len() != lines.len() {
+                    self.emit(Ev::JobRefused("programme vide".into()));
+                } else {
                     let n = lines.len();
                     self.job = Some(Job {
                         lines,
@@ -385,6 +471,11 @@ impl Worker {
                 }
             }
             Cmd::Pause => self.write_rt(rt::HOLD),
+            // Pendant un arrêt, `~` relancerait l'usinage abandonné ; avant le message d'accueil, des lignes laissées
+            // par la connexion précédente.
+            Cmd::Resume if self.restarting() => {
+                self.emit(Ev::LineRefused(format!("REPRISE ignorée : {}", self.busy_reason())));
+            }
             Cmd::Resume => self.write_rt(rt::RESUME),
             Cmd::Stop => self.stop(),
         }
@@ -414,14 +505,24 @@ impl Worker {
         self.port = Some(p);
         self.reset_state();
         self.emit(Ev::Connected(name.to_string()));
-        // Ligne vide pour resynchroniser, puis premier état. GRBL y répond « ok » : elle compte comme une ligne
-        // en vol. Une carte qui redémarre à l'ouverture la perd, son message d'accueil vide alors `pending`.
-        self.write_rt(b'\n');
-        self.inflight = 1;
-        self.pending.push_back((1, Origin::User, 0, false));
-        self.user_sent.push_back(String::new());
+        // La carte a pu redémarrer à l'ouverture du port, ou garder ce que la connexion précédente lui a laissé :
+        // une ligne à moitié reçue, que notre premier saut de ligne terminerait, ou des lignes en Hold. Aucune ligne
+        // avant un message d'accueil ; une carte trouvée au repos est remise à zéro (`reset_if_stale`).
+        self.welcome_wait = true;
+        self.last_rx = Instant::now();
+        self.opened = Instant::now();
         self.write_rt(rt::STATUS);
         self.request_config();
+    }
+
+    /// Message d'accueil attendu et carte au repos : un reset vide ce qu'elle garde sans lever d'alarme (un reset
+    /// en mouvement fait perdre la position). Renvoyé si l'accueil s'est perdu.
+    fn reset_if_stale(&mut self, state: &str) {
+        let at_rest = matches!(state, "Idle" | "Check" | "Hold:0" | "Sleep") || state.starts_with("Alarm");
+        let due = self.reset_at.is_none_or(|t| t.elapsed() > RESET_RETRY);
+        if self.welcome_wait && self.stopping.is_none() && at_rest && due {
+            self.reset();
+        }
     }
 
     fn close(&mut self, why: Option<String>) {
@@ -449,12 +550,50 @@ impl Worker {
         self.user_sent.clear();
         self.watched = false;
         self.eeprom_wait = false;
-        self.alarmed = false;
         // L'écran remet son indicateur à zéro sur `Ev::Disconnected`.
         self.homing_shown = false;
         self.limit_lock = false;
         self.stale = 0;
         self.last_status = None;
+        self.welcome_wait = false;
+        self.reset_at = None;
+        self.rx_limit = RX_BUFFER;
+        self.jog_cancel_due = false;
+        self.after_stop = None;
+        self.heard = false;
+    }
+
+    /// Fin d'un arrêt : le reset part, puis la connexion ou déconnexion demandée entre-temps.
+    fn stop_done(&mut self) {
+        self.stopping = None;
+        self.reset();
+        if let Some(c) = self.after_stop.take() {
+            self.handle_cmd(c);
+        }
+    }
+
+    fn busy_reason(&self) -> &'static str {
+        if self.stopping.is_some() {
+            "arrêt de la machine en cours"
+        } else {
+            "GRBL redémarre"
+        }
+    }
+
+    /// Arrêt ou reset en cours : rien ne part tant que GRBL n'a pas redémarré.
+    fn restarting(&self) -> bool {
+        self.stopping.is_some() || self.welcome_wait
+    }
+
+    fn reset(&mut self) {
+        self.write_rt(rt::RESET);
+        self.await_reboot();
+    }
+
+    /// Un reset est en cours (le nôtre, ou celui que GRBL fait après `$C`, `$RST=` ou une prise d'origine ratée).
+    fn await_reboot(&mut self) {
+        self.welcome_wait = true;
+        self.reset_at = Some(Instant::now());
     }
 
     fn write_rt(&mut self, b: u8) {
@@ -471,11 +610,13 @@ impl Worker {
             self.emit(Ev::JobAborted("arrêt demandé".into()));
         }
         self.user_q.clear();
-        // Pendant `$H`, GRBL ignore `!` et `?` ; la position n'est pas encore connue, le reset ne perd rien.
+        // Pendant `$H`, GRBL ignore `!` et `?` ; la position n'est pas encore connue, le reset ne perd rien. Après
+        // ALARM:1/2, il ne répond plus et les moteurs sont coupés. Toute autre alarme passe par la pause : un `$X`
+        // suivi d'un mouvement a pu la lever depuis le dernier rapport.
         let homing = self.homing();
         self.publish_homing(false);
-        if self.alarmed || homing {
-            self.write_rt(rt::RESET);
+        if self.limit_lock || homing {
+            self.reset();
             return;
         }
         // On ne se fie pas au dernier état connu (vieux de 200 ms) : des lignes
@@ -488,15 +629,16 @@ impl Worker {
     /// Appelé à chaque rapport d'état pendant un arrêt.
     fn stop_progress(&mut self, state: &str) {
         let Some(t) = self.stopping else { return };
-        let settled = t.elapsed() >= Duration::from_millis(150);
+        // Un rapport parti avant notre `!` dit l'état d'avant (une reprise a pu suivre) : seul un plus récent compte.
+        let fresh = t.elapsed() >= Duration::from_millis(150);
         // En mode test, rien ne bouge.
-        let safe = state == "Hold:0"
-            || state == "Check"
-            || state.starts_with("Alarm")
-            || (state == "Idle" && self.pending.is_empty() && settled);
+        let safe = fresh
+            && (state == "Hold:0"
+                || state == "Check"
+                || state.starts_with("Alarm")
+                || (state == "Idle" && self.pending.is_empty()));
         if safe {
-            self.stopping = None;
-            self.write_rt(rt::RESET);
+            self.stop_done();
         } else if matches!(grbl::state_kind(state), grbl::Kind::Run | grbl::Kind::Moving) {
             // Un nouveau bloc a démarré après notre pause : on la renvoie.
             self.write_rt(rt::HOLD);
@@ -504,7 +646,6 @@ impl Worker {
     }
 
     fn pump(&mut self) -> io::Result<()> {
-        // Lecture
         // Une commande traitée juste avant (déconnexion, connexion ratée) a pu fermer le port.
         let Some(port) = self.port.as_mut() else {
             return Ok(());
@@ -534,6 +675,17 @@ impl Worker {
                 format!("GRBL ne répond plus depuis {secs:.0} s"),
             ));
         }
+        if !self.heard && self.opened.elapsed() > self.connect_limit {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("GRBL ne répond pas : mauvais port, ou vitesse autre que {BAUD} bauds ?"),
+            ));
+        }
+        // Carte muette depuis l'ouverture du port (boucle d'ALARM:1/2, `$H` en cours) : un reset la ramène, et
+        // une carte qui démarre l'ignore.
+        if self.welcome_wait && self.reset_at.is_none() && self.last_rx.elapsed() > CONNECT_SILENCE {
+            self.reset();
+        }
         self.rx.extend_from_slice(&buf[..n]);
         while let Some(i) = self.rx.iter().position(|&b| b == b'\n') {
             let raw: Vec<u8> = self.rx.drain(..=i).collect();
@@ -543,18 +695,21 @@ impl Worker {
             }
         }
 
-        // Interrogation d'état
         if self.last_poll.elapsed() >= POLL_EVERY {
             self.last_poll = Instant::now();
             self.write_rt(rt::STATUS);
         }
-
-        // Arrêt : reset si GRBL ne confirme pas l'arrêt dans les temps
+        // Dernier recours si l'arrêt n'est jamais confirmé (porte ouverte, carte muette) : le reset arrête tout. Sauf
+        // pendant le parking de la porte (Door:2, Door:3) : ce sont des mouvements, un reset y lèverait ALARM:3.
+        let parking = self
+            .last_status
+            .as_ref()
+            .is_some_and(|s| matches!(s.state.as_str(), "Door:2" | "Door:3"));
         if let Some(t) = self.stopping
             && t.elapsed() > Duration::from_secs(5)
+            && !parking
         {
-            self.stopping = None;
-            self.write_rt(rt::RESET);
+            self.stop_done();
         }
 
         self.fill()
@@ -562,11 +717,14 @@ impl Worker {
 
     /// Envoie autant de lignes que le buffer de GRBL peut en recevoir.
     fn fill(&mut self) -> io::Result<()> {
-        if self.stopping.is_some() {
+        if self.restarting() {
             return Ok(());
         }
         loop {
-            if self.eeprom_wait {
+            // Une ligne manuelle ne part qu'après la réponse à la précédente : une suite (macro, palpage, reprise) qui
+            // continuerait après un refus déplacerait la machine depuis un état qu'elle n'a pas atteint.
+            let manual_wait = self.pending.iter().any(|e| e.1 == Origin::User);
+            if self.eeprom_wait || manual_wait {
                 return Ok(());
             }
             let (line, origin, idx) = if let Some(l) = self.user_q.front() {
@@ -594,7 +752,7 @@ impl Worker {
             let len = line.len() + 1;
             // Une ligne trop longue passe seule quand le buffer est vide.
             let eeprom = writes_eeprom(&line);
-            if self.inflight > 0 && (eeprom || self.inflight + len > RX_BUFFER) {
+            if self.inflight > 0 && (eeprom || self.inflight + len > self.rx_limit) {
                 return Ok(());
             }
             let Some(p) = self.port.as_mut() else {
@@ -604,6 +762,7 @@ impl Worker {
             p.write_all(b"\n")?;
             p.flush()?;
             self.inflight += len;
+            self.idle_reports = 0;
             self.eeprom_wait = eeprom;
             self.pending.push_back((len, origin, idx, is_probe(&line)));
             match origin {
@@ -626,16 +785,34 @@ impl Worker {
             return;
         };
         self.inflight = self.inflight.saturating_sub(len);
+        // GRBL répond aussi `ok` à un `$H` raté ou arrêté, après son alarme (8, 9 ou 6).
+        let after_alarm = self.stale > 0;
         self.stale = self.stale.saturating_sub(1);
         // Envoyée seule, la ligne EEPROM est la seule en vol : cette réponse est la sienne.
         self.eeprom_wait = false;
         if origin != Origin::Job {
             let text = self.user_sent.pop_front();
+            // GRBL passe en Jog avant de répondre : l'annulation arrive maintenant au bon état.
+            if self.jog_cancel_due && text.as_deref().is_some_and(is_jog) {
+                self.jog_cancel_due = false;
+                self.write_rt(rt::JOG_CANCEL);
+            }
             self.publish_homing(false);
             if err.is_none()
+                && !after_alarm
                 && let Some(t @ ("$H" | "$HZ")) = text.as_deref()
             {
                 self.emit(Ev::Homed { z_only: t == "$HZ" });
+            }
+            // Course, vitesses, `$22`… : les gardes jugent sur les réglages lus, à relire après une écriture.
+            if err.is_none() && text.as_deref().is_some_and(writes_setting) {
+                self.config_seen = false;
+                self.request_config();
+            }
+            if let Some(code) = err
+                && !after_alarm
+            {
+                self.refused(text.unwrap_or_default(), code);
             }
             return;
         }
@@ -663,6 +840,26 @@ impl Worker {
         self.emit(Ev::JobProgress { acked, total, line });
     }
 
+    /// Ligne manuelle refusée par GRBL : la suite écrite pour après elle est annulée (les relectures d'état restent),
+    /// et une reprise d'usinage s'arrête.
+    fn refused(&mut self, line: String, code: u32) {
+        // `$$` ou `$I` refusés par une carte occupée sont redemandés au repos (`request_config`).
+        if is_report_query(&line) {
+            return;
+        }
+        let why = grbl::error_text(code);
+        self.user_q.retain(|l| is_report_query(l));
+        if self.job.as_ref().is_some_and(|j| !j.suspended) {
+            self.job = None;
+            self.emit(Ev::JobAborted(format!("préambule de reprise « {line} » : {why}")));
+            self.stop();
+        } else {
+            self.emit(Ev::LineRefused(format!(
+                "« {line} » refusée par GRBL ({why}) : commandes suivantes annulées"
+            )));
+        }
+    }
+
     fn on_line(&mut self, s: &str) {
         match grbl::parse_line(s) {
             Line::Ok => {
@@ -677,19 +874,22 @@ impl Worker {
             }
             Line::Error(n) => {
                 // Les lignes en vol au moment d'une alarme sont refusées (error:9) : l'alarme reste le message.
-                let after_alarm = self.stale > 0;
-                self.ack(Some(n));
-                if !after_alarm {
+                // L'erreur d'abord : l'abandon ou l'annulation qui la suit reste le message affiché.
+                if self.stale == 0 {
                     self.emit(Ev::Error(n));
                 }
+                self.ack(Some(n));
                 self.emit(Ev::Console {
                     text: grbl::error_text(n),
                     out: false,
                 });
             }
             Line::Alarm(n) => {
-                self.alarmed = true;
                 self.limit_lock |= matches!(n, 1 | 2);
+                // Prise d'origine ratée ou arrêtée : GRBL répond `ok` au `$H` puis redémarre (`limits.c`).
+                if (6..=9).contains(&n) {
+                    self.await_reboot();
+                }
                 self.stale = self.pending.len();
                 // La suite d'une séquence manuelle (palpage…) supposait l'alarme absente ; les commandes `$`
                 // restent permises en alarme.
@@ -716,15 +916,19 @@ impl Worker {
             }
             Line::Status(st) => {
                 self.watched = true;
-                self.alarmed = st.state.starts_with("Alarm");
+                self.heard = true;
                 self.stop_progress(&st.state);
-                // Une carte trouvée en Run ou en Hold a refusé `$$` et `$I` (error:8) : on les redemande au repos.
+                self.reset_if_stale(&st.state);
+                // Une carte occupée juste après son accueil (lignes de démarrage `$N`) a refusé `$$` et `$I`
+                // (error:8) : on les redemande au repos.
                 if !self.config_seen && matches!(grbl::state_kind(&st.state), grbl::Kind::Idle | grbl::Kind::Alarm) {
                     self.request_config();
                 }
                 // GRBL en mode test répond « Check », jamais « Idle ».
                 let check = st.state == "Check";
-                let idle = (st.state == "Idle" || check) && self.pending.is_empty();
+                let at_rest = (st.state == "Idle" || check) && self.pending.is_empty();
+                self.idle_reports = if at_rest { self.idle_reports + 1 } else { 0 };
+                let idle = self.idle_reports >= 2;
                 let tool_change = match self.job.as_mut() {
                     Some(j) if idle && j.tool_wait => {
                         j.tool_wait = false;
@@ -755,24 +959,35 @@ impl Worker {
                 }
                 self.pending.clear();
                 self.user_sent.clear();
+                self.jog_cancel_due = false;
                 // Une suite de lignes manuelles supposait l'état d'avant le redémarrage.
                 self.user_q.clear();
                 self.inflight = 0;
                 self.eeprom_wait = false;
-                self.alarmed = false;
                 self.limit_lock = false;
                 self.stale = 0;
                 self.stopping = None;
-                self.watched = false;
+                self.welcome_wait = false;
+                self.watched = true;
+                self.heard = true;
                 self.publish_homing(false);
                 self.emit(Ev::Welcome);
                 self.emit(Ev::Console { text: w, out: false });
                 self.request_config();
+                if let Some(c) = self.after_stop.take() {
+                    self.handle_cmd(c);
+                }
             }
-            Line::Msg(m) => self.emit(Ev::Console {
-                text: format!("[MSG:{m}]"),
-                out: false,
-            }),
+            Line::Msg(m) => {
+                // Sortie du mode test, réglages d'usine : GRBL redémarre juste après son `ok` (`system.c`).
+                if m == "Disabled" || m == "Restoring defaults" {
+                    self.await_reboot();
+                }
+                self.emit(Ev::Console {
+                    text: format!("[MSG:{m}]"),
+                    out: false,
+                });
+            }
             Line::Feedback(t) | Line::Other(t) => self.emit(Ev::Console { text: t, out: false }),
             Line::Setting(n, v) => {
                 self.config_seen = true;
@@ -782,9 +997,20 @@ impl Worker {
                     out: false,
                 });
             }
+            Line::Startup(n, line) => {
+                if startup_moves(&line) {
+                    self.emit(Ev::Notice(format!(
+                        "Ligne de démarrage « {s} » : GRBL l'exécute à chaque redémarrage (connexion, STOP) et elle déplace la machine. Vide-la avec « $N{n}= »."
+                    )));
+                }
+                self.emit(Ev::Console {
+                    text: s.into(),
+                    out: false,
+                });
+            }
             Line::Probe(p, ok) => {
                 // `$#` se termine aussi par `[PRB:…]` (dernier palpage depuis l'allumage) : ce n'en est pas un.
-                if let Some(e) = self.pending.iter_mut().find(|e| e.3) {
+                if let Some(e) = self.pending.front_mut().filter(|e| e.3) {
                     e.3 = false;
                     self.emit(Ev::Probe(p, ok));
                 }
@@ -793,7 +1019,10 @@ impl Worker {
                     out: false,
                 });
             }
-            Line::Options(letters) => {
+            Line::Options(letters, rx_buffer) => {
+                if let Some(n) = rx_buffer {
+                    self.rx_limit = n.min(RX_BUFFER + 1).saturating_sub(1);
+                }
                 self.emit(Ev::Options(letters));
                 self.emit(Ev::Console {
                     text: s.into(),

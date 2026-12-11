@@ -108,6 +108,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.build_opts = None;
             ui.set_home_z(false);
             ui.set_soft_limits_warning("".into());
+            remember_lost_wcs(a);
             a.wcs.clear();
             a.job_starting = false;
             a.jog_guard.stop();
@@ -168,9 +169,13 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
         Ev::Welcome => {
             a.after_boot = true;
             a.limit_alarm = false;
+            remember_lost_wcs(a);
         }
         Ev::Modal(words) => {
             if let Some(w) = words.iter().find(|w| gcode::WCS.contains(&w.as_str())) {
+                if *w == a.wcs_lost {
+                    a.wcs_lost.clear();
+                }
                 ui.set_wcs(w.as_str().into());
                 a.wcs = w.clone();
             }
@@ -317,6 +322,15 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_job_suspended(false);
             set_msg(ui, "Usinage repris", false);
         }
+        Ev::LineRefused(why) | Ev::Notice(why) => set_msg(ui, &why, true),
+        Ev::JobRefused(why) => {
+            a.job_starting = false;
+            let (text, error) = match a.probe_run {
+                Some(_) => autolevel::finish(a, Err(why)),
+                None => (why, true),
+            };
+            set_msg(ui, &text, error);
+        }
         Ev::JobDone | Ev::JobAborted(_) if a.probe_run.is_some() => {
             a.job_running = false;
             ui.set_job_running(false);
@@ -365,6 +379,13 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             let result = if a.stop_requested { "arrêté" } else { "interrompu" };
             record_history(a, result, &why, Some(line + 1));
         }
+    }
+}
+
+/// GRBL redémarre en G54 : le repère d'avant est gardé pour l'avertissement (`wcs_reset_text`).
+fn remember_lost_wcs(a: &mut App) {
+    if !a.wcs.is_empty() && a.wcs != "G54" {
+        a.wcs_lost = a.wcs.clone();
     }
 }
 
