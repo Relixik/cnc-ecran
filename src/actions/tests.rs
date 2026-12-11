@@ -1,0 +1,517 @@
+use super::*;
+use crate::machine::grbl::Kind;
+
+fn idle() -> Gate {
+    Gate {
+        connected: true,
+        state: Kind::Idle,
+        job_loaded: true,
+        ..Default::default()
+    }
+}
+fn running() -> Gate {
+    Gate {
+        job_running: true,
+        state: Kind::Run,
+        ..idle()
+    }
+}
+
+#[test]
+fn check_mdi_refuses_realtime_and_control_bytes() {
+    for line in ["G0 Z5 (à côté)", "G0 X1!", "~", "$X\u{18}", "G0 X1\nG0 X2", "?"] {
+        let a = Action::Mdi { line: line.into() };
+        assert!(check(&a, &idle()).is_err(), "{line:?}");
+    }
+    assert!(
+        check(
+            &Action::Mdi {
+                line: "G0 X1 (cote)".into()
+            },
+            &idle()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn check_set_macros_refuses_what_macros_txt_cannot_hold() {
+    let m = |name: &str, cmds: &[&str]| MacroDef {
+        name: name.into(),
+        commands: cmds.iter().map(|c| c.to_string()).collect(),
+    };
+    let set = |macros: Vec<MacroDef>| check(&Action::SetMacros { macros }, &idle());
+    assert!(set(vec![m("Au-dessus du zéro", &["G53 G0 Z0", "G0 Z5"])]).is_ok());
+    assert!(set(vec![]).is_ok());
+    for bad in [
+        m("", &["G0 Z5"]),
+        m("A | B", &["G0 Z5"]),
+        m("# note", &["G0 Z5"]),
+        m("Vide", &[" "]),
+        m("Deux", &["G0 Z5 ; G0 X0"]),
+        m("Accent", &["G0 Z5 (dégagement)"]),
+        m("Temps réel", &["G0 Z5!"]),
+    ] {
+        assert!(set(vec![bad.clone()]).is_err(), "{bad:?}");
+    }
+    assert!(set((0..7).map(|i| m(&format!("M{i}"), &["G0 Z5"])).collect()).is_err());
+}
+
+#[test]
+fn check_stop_pause_always_allowed_while_running() {
+    for a in [Action::Stop, Action::Pause, Action::Override { byte: 0x91 }] {
+        assert!(check(&a, &running()).is_ok(), "{a:?}");
+    }
+    // GRBL reports Idle during a dwell, before the first status report, or during the spindle restart after M6.
+    let idle_job = Gate {
+        state: Kind::Idle,
+        ..running()
+    };
+    for a in [Action::Stop, Action::Pause, Action::Resume] {
+        assert!(check(&a, &idle_job).is_ok(), "{a:?}");
+    }
+}
+
+#[test]
+fn check_manual_refused_while_running() {
+    for a in [
+        Action::Jog {
+            dx: 1,
+            dy: 0,
+            dz: 0,
+            step: 1.0,
+            feed: 1000.0,
+        },
+        Action::Mdi { line: "G0 X0".into() },
+        Action::Probe,
+        Action::StartJob { load: 0 },
+        Action::Macro { index: 0, name: None },
+        Action::Home,
+    ] {
+        assert!(check(&a, &running()).is_err(), "{a:?}");
+    }
+}
+
+#[test]
+fn check_manual_allowed_during_tool_change() {
+    let g = Gate {
+        job_suspended: true,
+        state: Kind::Idle,
+        ..running()
+    };
+    assert!(check(&Action::Probe, &g).is_ok());
+    assert!(check(&Action::ResumeToolChange, &g).is_ok());
+    assert_eq!(
+        check(&Action::StartJob { load: 0 }, &g).unwrap_err(),
+        "Impossible pendant un usinage"
+    );
+}
+
+#[test]
+fn check_step_jog_while_jogging_but_zero_needs_idle() {
+    let g = Gate {
+        state: Kind::Moving,
+        ..idle()
+    };
+    assert!(
+        check(
+            &Action::Jog {
+                dx: 1,
+                dy: 0,
+                dz: 0,
+                step: 1.0,
+                feed: 1000.0
+            },
+            &g
+        )
+        .is_ok()
+    );
+    assert!(
+        check(
+            &Action::Zero {
+                x: true,
+                y: true,
+                z: false
+            },
+            &g
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn check_start_refused_when_another_program_was_loaded() {
+    let g = Gate { load_id: 2, ..idle() };
+    assert!(check(&Action::StartJob { load: 2 }, &g).is_ok());
+    for a in [Action::StartJob { load: 1 }, Action::ResumeAt { line: 5, load: 1 }] {
+        assert!(check(&a, &g).unwrap_err().contains("a changé"), "{a:?}");
+    }
+}
+
+#[test]
+fn check_out_of_limits_blocks_start() {
+    let e = check(
+        &Action::StartJob { load: 0 },
+        &Gate {
+            out_of_limits: true,
+            ..idle()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e, OUT_OF_LIMITS);
+}
+
+#[test]
+fn check_disconnected_refuses_motion() {
+    assert!(
+        check(
+            &Action::Jog {
+                dx: 0,
+                dy: 1,
+                dz: 0,
+                step: 1.0,
+                feed: 500.0
+            },
+            &Gate::default()
+        )
+        .is_err()
+    );
+    assert!(
+        check(
+            &Action::SetSetting {
+                field: SettingField::Plate,
+                value: 10.0
+            },
+            &Gate::default()
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn check_override_cannot_send_reset() {
+    assert!(check(&Action::Override { byte: 0x18 }, &running()).is_err());
+    assert!(check(&Action::Override { byte: b'!' }, &idle()).is_err());
+}
+
+#[test]
+fn check_homing_allowed_in_alarm_like_the_screen() {
+    let g = Gate {
+        state: Kind::Alarm,
+        ..idle()
+    };
+    assert!(check(&Action::HomeZ, &g).is_ok());
+    assert!(check(&Action::Unlock, &g).is_ok());
+    assert!(check(&Action::Unlock, &idle()).is_err());
+}
+
+#[test]
+fn jog_guard_expires_after_500ms() {
+    let t0 = Instant::now();
+    let mut g = JogGuard::default();
+    g.start(t0);
+    assert!(!g.expired(t0 + Duration::from_millis(400)));
+    assert!(g.expired(t0 + Duration::from_millis(501)));
+    assert!(!g.expired(t0 + Duration::from_millis(600)));
+}
+
+#[test]
+fn jog_guard_keep_extends() {
+    let t0 = Instant::now();
+    let mut g = JogGuard::default();
+    g.start(t0);
+    g.keep(t0 + Duration::from_millis(400));
+    assert!(!g.expired(t0 + Duration::from_millis(800)));
+    assert!(g.expired(t0 + Duration::from_millis(901)));
+}
+
+#[test]
+fn jog_guard_stop_disarms() {
+    let t0 = Instant::now();
+    let mut g = JogGuard::default();
+    g.start(t0);
+    g.stop();
+    assert!(!g.expired(t0 + Duration::from_secs(5)));
+}
+
+#[test]
+fn jog_guard_keep_without_start_does_nothing() {
+    let t0 = Instant::now();
+    let mut g = JogGuard::default();
+    g.keep(t0);
+    assert!(!g.expired(t0 + Duration::from_secs(5)));
+}
+
+#[test]
+fn reload_resume_is_a_load_refused_during_a_job() {
+    let a: Action = serde_json::from_str(r#"{"action":"reload_resume"}"#).unwrap();
+    assert_eq!(a, Action::ReloadResume);
+    assert!(check(&a, &idle()).is_ok());
+    assert!(
+        check(
+            &a,
+            &Gate {
+                connected: false,
+                ..idle()
+            }
+        )
+        .is_ok()
+    );
+    assert!(check(&a, &running()).is_err());
+}
+
+#[test]
+fn action_parses_from_json() {
+    let a: Action = serde_json::from_str(r#"{"action":"jog","dx":1,"dy":0,"dz":-1,"step":0.1,"feed":500}"#).unwrap();
+    assert_eq!(
+        a,
+        Action::Jog {
+            dx: 1,
+            dy: 0,
+            dz: -1,
+            step: 0.1,
+            feed: 500.0
+        }
+    );
+}
+
+/// GRBL answers no `?` while homing, so the state stays the last Idle: a jog queued then would start on its own
+/// when homing ends, and its 0x85 cancel is ignored outside the Jog state.
+#[test]
+fn check_homing_in_progress_refuses_every_line_but_stop_works() {
+    let g = Gate { homing: true, ..idle() };
+    for a in [
+        Action::Jog {
+            dx: 1,
+            dy: 0,
+            dz: 0,
+            step: 1.0,
+            feed: 500.0,
+        },
+        Action::JogStart {
+            dx: 1,
+            dy: 0,
+            dz: 0,
+            feed: 500.0,
+        },
+        Action::Home,
+        Action::HomeZ,
+        Action::Unlock,
+        Action::Zero {
+            x: true,
+            y: false,
+            z: false,
+        },
+        Action::Goto { to: Goto::Xy0 },
+        Action::Probe,
+        Action::Mdi { line: "G0 X1".into() },
+        Action::Macro { index: 0, name: None },
+        Action::CheckMode,
+        Action::StartJob { load: 0 },
+    ] {
+        assert_eq!(check(&a, &g).unwrap_err(), HOMING, "{a:?}");
+    }
+    for a in [Action::Stop, Action::Pause, Action::JogStop, Action::Reset] {
+        assert!(check(&a, &g).is_ok(), "{a:?}");
+    }
+}
+
+/// After ALARM:1/2 GRBL takes no line until a reset, which also clears its serial buffer: a `$H` sent then is
+/// lost, yet would keep the homing indicator on and every move refused until the reset.
+#[test]
+fn check_limit_alarm_refuses_every_line_until_a_reset() {
+    let g = Gate {
+        state: Kind::Alarm,
+        limit_alarm: true,
+        ..idle()
+    };
+    for a in [
+        Action::Jog {
+            dx: 1,
+            dy: 0,
+            dz: 0,
+            step: 1.0,
+            feed: 500.0,
+        },
+        Action::Home,
+        Action::HomeZ,
+        Action::Unlock,
+        Action::Probe,
+        Action::Mdi { line: "$X".into() },
+        Action::Macro { index: 0, name: None },
+        Action::CheckMode,
+    ] {
+        assert_eq!(check(&a, &g).unwrap_err(), RESET_FIRST, "{a:?}");
+    }
+    for a in [Action::Reset, Action::Stop, Action::Disconnect] {
+        assert!(check(&a, &g).is_ok(), "{a:?}");
+    }
+}
+
+const LO: [f32; 3] = [-100.0, -50.0, -70.0];
+const HI: [f32; 3] = [300.0, 350.0, 8.0];
+
+/// A continuous jog asks for up to 400 mm: its target is brought back inside the travel, so it neither runs into
+/// a limit switch ($20=0) nor gets refused whole with error:15 ($20=1).
+#[test]
+fn jog_target_stays_inside_the_travel() {
+    let d = jog_deltas([1, 0, 0], 133.0, [290.0, 0.0, 0.0], LO, HI).unwrap();
+    assert!((d[0] - 9.99).abs() < 1e-6 && d[1] == 0.0 && d[2] == 0.0, "{d:?}");
+    let d = jog_deltas([0, 0, -1], 400.0, [0.0, 0.0, 5.0], LO, HI).unwrap();
+    assert!((d[2] + 74.99).abs() < 1e-6, "{d:?}");
+    // Far from the edges, the step is untouched.
+    assert_eq!(
+        jog_deltas([-1, 1, 0], 10.0, [0.0, 0.0, 0.0], LO, HI).unwrap(),
+        [-10.0, 10.0, 0.0]
+    );
+    // Diagonal along an edge: the blocked axis stays, the other one moves.
+    let d = jog_deltas([1, -1, 0], 20.0, [0.0, -50.0, 0.0], LO, HI).unwrap();
+    assert_eq!(d, [20.0, 0.0, 0.0]);
+}
+
+#[test]
+fn jog_at_the_end_of_travel_is_refused() {
+    let e = jog_deltas([1, 0, 0], 10.0, [299.995, 0.0, 0.0], LO, HI).unwrap_err();
+    assert!(e.contains("X+"), "{e}");
+    assert!(jog_deltas([0, 0, 1], 1.0, [0.0, 0.0, 8.0], LO, HI).is_err());
+}
+
+#[test]
+fn goto_work_zero_outside_the_travel_is_refused() {
+    assert!(goto_refusal(Goto::Xy0, LO, HI).is_none());
+    assert!(goto_refusal(Goto::Z0, LO, HI).is_none());
+    let far = [10.0, 5.0, 2.0];
+    assert!(goto_refusal(Goto::Xy0, far, [300.0, 350.0, 8.0]).is_some());
+    assert!(goto_refusal(Goto::Z0, far, [300.0, 350.0, 8.0]).is_some());
+    // Machine Z0 is always inside.
+    assert!(goto_refusal(Goto::ZTop, far, far).is_none());
+}
+
+#[test]
+fn check_reset_refused_while_moving() {
+    for state in [Kind::Run, Kind::Moving] {
+        let g = Gate { state, ..idle() };
+        assert_eq!(check(&Action::Reset, &g).unwrap_err(), RESET_WHILE_MOVING);
+    }
+    for state in [Kind::Idle, Kind::Alarm, Kind::Hold] {
+        assert!(check(&Action::Reset, &Gate { state, ..idle() }).is_ok(), "{state:?}");
+    }
+}
+
+#[test]
+fn check_tool_change_keeps_the_xy_origin_and_refuses_dollar_commands() {
+    let g = Gate {
+        job_suspended: true,
+        ..running()
+    };
+    let g = Gate { state: Kind::Idle, ..g };
+    let mdi = |l: &str| check(&Action::Mdi { line: l.into() }, &g);
+    for bad in ["$H", "$RST=#", "$C", "G10 L20 P0 X0", "G92 Y5", "g10l2p1x0"] {
+        assert_eq!(mdi(bad).unwrap_err(), DURING_TOOL_CHANGE, "{bad}");
+    }
+    for good in ["G10 L20 P0 Z0", "G0 Z10", "G91 G0 Z5"] {
+        assert!(mdi(good).is_ok(), "{good}");
+    }
+    for a in [
+        Action::Home,
+        Action::HomeZ,
+        Action::Zero {
+            x: true,
+            y: false,
+            z: false,
+        },
+        Action::SetWork { axis: 'y', value: 0.0 },
+    ] {
+        assert_eq!(check(&a, &g).unwrap_err(), DURING_TOOL_CHANGE, "{a:?}");
+    }
+    assert!(
+        check(
+            &Action::Zero {
+                x: false,
+                y: false,
+                z: true
+            },
+            &g
+        )
+        .is_ok()
+    );
+    assert!(check(&Action::SetWork { axis: 'Z', value: 10.0 }, &g).is_ok());
+    assert!(check(&Action::Probe, &g).is_ok());
+}
+
+#[test]
+fn check_machine_coordinates_need_homing() {
+    let ztop = Action::Goto { to: Goto::ZTop };
+    assert_eq!(check(&ztop, &idle()).unwrap_err(), NOT_HOMED);
+    let z_homed = Gate {
+        homed: [false, false, true],
+        ..idle()
+    };
+    assert!(check(&ztop, &z_homed).is_ok());
+    let mdi = |l: &str, g: &Gate| check(&Action::Mdi { line: l.into() }, g);
+    assert!(mdi("G53 G0 Z0", &z_homed).is_ok());
+    assert_eq!(mdi("G53 G0 X0 Y0", &z_homed).unwrap_err(), NOT_HOMED);
+    assert!(mdi("G0 X0 Y0", &idle()).is_ok());
+}
+
+#[test]
+fn check_mdi_refuses_lines_grbl_cannot_hold() {
+    let long = format!("G1 X{} F100", "1".repeat(80));
+    assert!(
+        check(&Action::Mdi { line: long }, &idle())
+            .unwrap_err()
+            .contains("trop longue")
+    );
+    let comment = format!("G0 Z5 ({})", "x".repeat(100));
+    assert!(check(&Action::Mdi { line: comment }, &idle()).is_ok());
+}
+
+#[test]
+fn check_grid_probing_needs_the_program_an_idle_machine_and_an_open_probe() {
+    let grid = Action::ProbeGrid { load: 0 };
+    assert!(check(&grid, &idle()).is_ok());
+    assert!(check(&Action::CheckFlatness { load: 0 }, &idle()).is_ok());
+    let unloaded = Gate {
+        job_loaded: false,
+        ..idle()
+    };
+    assert_eq!(check(&grid, &unloaded).unwrap_err(), NO_PCB);
+    assert!(
+        check(&Action::ProbeGrid { load: 3 }, &idle())
+            .unwrap_err()
+            .contains("a changé")
+    );
+    let touching = Gate {
+        probe_contact: true,
+        ..idle()
+    };
+    assert!(check(&grid, &touching).unwrap_err().contains("touche déjà"));
+    assert!(
+        check(
+            &grid,
+            &Gate {
+                check_mode: true,
+                ..idle()
+            }
+        )
+        .is_err()
+    );
+    assert!(check(&grid, &running()).is_err());
+    let suspended = Gate {
+        job_suspended: true,
+        ..running()
+    };
+    assert!(
+        check(
+            &grid,
+            &Gate {
+                state: Kind::Idle,
+                ..suspended
+            }
+        )
+        .is_err(),
+        "pas pendant un M6"
+    );
+    assert!(check(&Action::SetLeveling { on: true }, &running()).is_err());
+    assert!(check(&Action::ClearMap, &idle()).is_ok());
+}
