@@ -194,6 +194,23 @@ impl Tracker {
     }
 }
 
+/// Work coordinate systems (`G54`…`G59`) a program selects, in order of first use.
+pub fn wcs_used(lines: &[String]) -> Vec<String> {
+    let mut used = Vec::new();
+    for l in lines {
+        for (c, v) in words(l) {
+            let n = code(v);
+            if c == b'G' && (540..=590).contains(&n) && n % 10 == 0 {
+                let w = g_word(n);
+                if !used.contains(&w) {
+                    used.push(w);
+                }
+            }
+        }
+    }
+    used
+}
+
 /// X/Y bounds (min, max) of the cutting moves (below Z0) of a program, in mm.
 pub fn cut_bounds(lines: &[String]) -> Option<([f64; 2], [f64; 2])> {
     let mut t = Tracker::new([0.0; 3]);
@@ -217,6 +234,15 @@ pub fn cut_bounds(lines: &[String]) -> Option<([f64; 2], [f64; 2])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_systems_used_by_a_program() {
+        assert_eq!(
+            wcs_used(&lines(&["G21", "G54 G0X0", "G1X5", "G55", "G54"])),
+            ["G54", "G55"]
+        );
+        assert!(wcs_used(&lines(&["G0X0", "G53G0Z0", "G54.1"])).is_empty());
+    }
 
     #[test]
     fn tracker_follows_units_relative_moves_and_missing_words() {

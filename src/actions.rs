@@ -242,7 +242,7 @@ impl JogGuard {
     }
 }
 
-pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine)";
+pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
 pub const DURING_TOOL_CHANGE: &str =
     "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y)";
 pub const NOT_HOMED: &str =

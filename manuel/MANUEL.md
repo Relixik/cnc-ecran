@@ -252,9 +252,10 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 
 | Message / situation | Que faire |
 |---|---|
-| Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. **DÉBLOQUER**, puis **PRISE D'ORIGINE**. |
+| Pastille **Alarme** | Lire le message en haut. Souvent : fin de course touché ou arrêt brutal. Après un fin de course (alarme 1 ou 2), GRBL ne répond plus : **Machine → RESET DU CONTRÔLEUR** d'abord. Puis **DÉBLOQUER** et **PRISE D'ORIGINE**. |
 | **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
 | Avertissement orange « Prise d'origine pas faite » | **PRISE D'ORIGINE** (barre du haut). Tes zéros pièce sont conservés. |
+| Avertissement orange « Repère : le programme passe en G54… » | Le fichier choisit un autre repère que celui de l'écran. Choisis ce repère (titre « repère G5x › ») et fais-y tes zéros, ou retire la ligne G54…G59 du fichier en FAO. |
 | Avertissement orange « Course machine pas encore lue » | Attends quelques secondes après la connexion ; si ça reste : **Machine → ACTUALISER → CONNECTER**. |
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |

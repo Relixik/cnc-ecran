@@ -95,6 +95,10 @@ struct App {
     flat_text: String,
     /// Zone X/Y des coupes (sous Z0) du programme chargé, calculée au chargement.
     cut_zone: Option<([f64; 2], [f64; 2])>,
+    /// Repères (G54…G59) choisis par le programme chargé.
+    prog_wcs: Vec<String>,
+    /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
+    wcs: String,
     /// Ligne proposée pour une reprise (index à partir de 0).
     resume_hint: Option<usize>,
     /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
@@ -424,72 +428,21 @@ fn human_size(n: u64) -> String {
     }
 }
 
-/// Résumé d'un programme : nombre de lignes et étendue des cotes en coordonnées pièce.
-/// Résumé court du programme (dimensions, profondeur, lignes) et bornes détaillées (affichées à l'appui).
-fn analyze(lines: &[String]) -> (String, String) {
-    let mut abs = true;
-    let mut cur = [0.0f64; 3];
-    let mut min = [f64::MAX; 3];
-    let mut max = [f64::MIN; 3];
-    for l in lines {
-        let b = l.as_bytes();
-        let mut i = 0;
-        let mut words: Vec<(u8, f64)> = Vec::new();
-        while i < b.len() {
-            let c = b[i];
-            let mut j = i + 1;
-            while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.' || b[j] == b'-' || b[j] == b'+') {
-                j += 1;
-            }
-            if let Ok(v) = l[i + 1..j].parse::<f64>() {
-                words.push((c, v));
-            }
-            i = j.max(i + 1);
-        }
-        for &(c, v) in &words {
-            if c == b'G' && v == 90.0 {
-                abs = true;
-            }
-            if c == b'G' && v == 91.0 {
-                abs = false;
-            }
-        }
-        // G10/G28/G53/G92 ne décrivent pas un trajet en coordonnées pièce.
-        if words
-            .iter()
-            .any(|&(c, v)| c == b'G' && [10.0, 28.0, 30.0, 53.0, 92.0].contains(&v))
-        {
-            continue;
-        }
-        let mut moved = false;
-        for &(c, v) in &words {
-            let k = match c {
-                b'X' => 0,
-                b'Y' => 1,
-                b'Z' => 2,
-                _ => continue,
-            };
-            cur[k] = if abs { v } else { cur[k] + v };
-            moved = true;
-        }
-        if moved {
-            for k in 0..3 {
-                min[k] = min[k].min(cur[k]);
-                max[k] = max[k].max(cur[k]);
-            }
-        }
-    }
-    if min[0] > max[0] {
-        let n = format!("{} lignes", lines.len());
+/// Résumé court du programme (dimensions, profondeur, lignes) et bornes détaillées (affichées à l'appui), en mm,
+/// lus sur le parcours calculé (unités G20/G21, arcs).
+fn job_summary(tp: &Toolpath, lines: usize) -> (String, String) {
+    if tp.is_empty() {
+        let n = format!("{lines} lignes");
         return (n.clone(), n);
     }
+    let (min, max) = (tp.min, tp.max);
     let short = format!(
         "{:.0} × {:.0} × {:.0} mm  ·  Z mini {:.1}  ·  {} lignes",
         max[0] - min[0],
         max[1] - min[1],
         max[2] - min[2],
         min[2],
-        lines.len()
+        lines
     );
     let bounds = format!(
         "X {:.1} → {:.1}  ·  Y {:.1} → {:.1}  ·  Z {:.1} → {:.1} mm",
@@ -562,11 +515,28 @@ fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
 /// Explication en clair quand le programme chargé ne peut pas être lancé depuis le zéro actuel : il sort de la
 /// course, ou la course n'est pas connue. Vide si rien n'empêche le lancement.
 fn limits_problem(a: &App) -> String {
-    let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
-    match a.connected {
-        true => limits_text(&travel(a), bounds),
-        false => String::new(),
+    if !a.connected {
+        return String::new();
     }
+    let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
+    [wcs_text(&a.prog_wcs, &a.wcs), limits_text(&travel(a), bounds)]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
+/// usinerait ailleurs que ce qui a été vérifié.
+fn wcs_text(used: &[String], active: &str) -> String {
+    let other: Vec<&str> = used.iter().map(String::as_str).filter(|w| *w != active).collect();
+    if active.is_empty() || other.is_empty() {
+        return String::new();
+    }
+    format!(
+        "Repère : le programme passe en {} alors que le repère actif est {active}. Choisis ce repère en haut de l'écran et fais-y tes zéros, ou retire la ligne du programme.",
+        other.join(", ")
+    )
 }
 
 fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>) -> String {
@@ -1354,8 +1324,9 @@ fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
     set_msg(ui, &format!("{name} chargé"), false);
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(a.rates, a.accel);
-    (a.job_summary, a.job_bounds) = analyze(&lines);
+    (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
     a.cut_zone = gcode::cut_bounds(&lines);
+    a.prog_wcs = gcode::wcs_used(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
     a.resume_hint = match &a.pending_resume {
@@ -1566,6 +1537,8 @@ fn main() -> Result<(), slint::PlatformError> {
         probe_run: None,
         flat_text: String::new(),
         cut_zone: None,
+        prog_wcs: Vec::new(),
+        wcs: String::new(),
         resume_hint: None,
         pending_resume: load_resume(),
         last_resume_save: (Instant::now(), usize::MAX),
@@ -2150,6 +2123,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         a.connected = false;
                         a.homed = [false; 3];
                         a.homing = false;
+                        a.wcs.clear();
                         a.job_starting = false;
                         a.jog_guard.stop();
                         a.wpos = None;
@@ -2217,6 +2191,7 @@ fn main() -> Result<(), slint::PlatformError> {
                                 .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(w))
                             {
                                 ui.set_wcs((*w).into());
+                                a.wcs = (*w).to_string();
                             }
                             ui.set_spindle_running(words.iter().any(|w| *w == "M3" || *w == "M4"));
                         }
@@ -2525,6 +2500,37 @@ fn main() -> Result<(), slint::PlatformError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A program in inches (G20): the dimensions shown are in mm, like the toolpath.
+    #[test]
+    fn job_summary_follows_program_units() {
+        let lines: Vec<String> = ["G20 G90", "G0 X0 Y0 Z0.2", "G1 Z-0.1 F10", "X2 Y1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (short, bounds) = job_summary(&toolpath::parse_from(&lines, [0.0; 3]), lines.len());
+        assert!(
+            short.starts_with("51 × 25 × 8 mm") && short.contains("Z mini -2.5"),
+            "{short}"
+        );
+        assert!(bounds.contains("X 0.0 → 50.8"), "{bounds}");
+        let (short, _) = job_summary(&toolpath::parse_from(&[], [0.0; 3]), 0);
+        assert_eq!(short, "0 lignes");
+    }
+
+    /// The limits check uses the active work offset: a program that switches to another one would be checked
+    /// against the wrong origin.
+    #[test]
+    fn program_in_another_work_system_is_flagged() {
+        let used = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let t = wcs_text(&used(&["G54"]), "G55");
+        assert!(t.contains("G54") && t.contains("G55"), "{t}");
+        assert!(wcs_text(&used(&["G55"]), "G55").is_empty());
+        assert!(wcs_text(&[], "G55").is_empty());
+        assert!(!wcs_text(&used(&["G55", "G56"]), "G55").is_empty());
+        // Active system not read yet ($G): nothing to compare.
+        assert!(wcs_text(&used(&["G54"]), "").is_empty());
+    }
 
     /// The 4040-PRO MAX router has its own power switch: M5 does not stop it, so the banner must not say it stopped.
     #[test]

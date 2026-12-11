@@ -39,14 +39,21 @@ pub struct SimOptions {
     /// Accélération du temps (1 = temps réel).
     pub speed: f64,
     pub surface: Surface,
+    /// `$20` : limites logicielles.
+    pub soft_limits: bool,
+    /// `$21` : fins de course.
+    pub hard_limits: bool,
 }
 
 impl Default for SimOptions {
+    /// Fins de course actives, limites logicielles coupées : réglages d'usine publiés de la 4040-PRO.
     fn default() -> Self {
         SimOptions {
             boot: Duration::ZERO,
             speed: 1.0,
             surface: Box::new(|_, _| -10.0),
+            soft_limits: false,
+            hard_limits: true,
         }
     }
 }
@@ -87,6 +94,8 @@ struct Move {
     target: [f64; 3],
     feed: f64,
     kind: MoveKind,
+    /// La cible demandée sortait de la course : le mouvement s'arrête sur le contact de fin de course.
+    to_switch: bool,
 }
 
 pub struct Sim {
@@ -118,6 +127,10 @@ pub struct Sim {
     status_pending: bool,
     speed: f64,
     surface: Surface,
+    soft_limits: bool,
+    hard_limits: bool,
+    /// Après ALARM:1/2 : GRBL boucle sans rien traiter ni répondre jusqu'au reset.
+    locked: bool,
     log: Option<SimLogRef>,
 }
 
@@ -153,6 +166,9 @@ impl Sim {
             status_pending: false,
             speed: opts.speed,
             surface: opts.surface,
+            soft_limits: opts.soft_limits,
+            hard_limits: opts.hard_limits,
+            locked: false,
             log,
         };
         if opts.boot.is_zero() {
@@ -245,6 +261,10 @@ impl Sim {
                 self.pos = m.target;
                 self.moves.pop_front();
                 dt -= t;
+                if m.to_switch {
+                    self.lock("ALARM:1");
+                    break;
+                }
             } else {
                 let k = dt / t;
                 for (p, di) in self.pos.iter_mut().zip(d) {
@@ -299,6 +319,7 @@ impl Sim {
         self.rx = 0;
         self.hold = false;
         self.check = false;
+        self.locked = false;
         self.planned = self.pos;
         self.spindle = 0.0;
         self.absolute = true;
@@ -316,6 +337,10 @@ impl Sim {
     }
 
     fn realtime(&mut self, b: u8) -> bool {
+        let realtime = matches!(b, b'?' | b'!' | b'~' | 0x18) || b >= 0x80;
+        if self.locked && b != 0x18 {
+            return realtime;
+        }
         match b {
             b'?' if self.homing() => self.status_pending = true,
             b'?' => self.status(),
@@ -381,16 +406,38 @@ impl Sim {
         out
     }
 
-    fn clamp(t: [f64; 3]) -> Option<[f64; 3]> {
+    /// Cible bornée à la course comme GRBL : `$20=1` refuse un jog (error:15) et lève ALARM:2 sur un G-code ;
+    /// sinon, avec `$21=1`, le mouvement va jusqu'au contact (`to_switch`). Sans les deux, il sort de la course.
+    fn bound(&mut self, t: [f64; 3], jog: bool) -> Result<([f64; 3], bool), u32> {
         // Comme la 4040-PRO MAX : origine à l'avant gauche en haut ($23=3, origine forcée à 0),
         // X et Y vont de 0 à +course, Z de 0 à -course.
+        let mut inside = t;
         for i in 0..3 {
             let (lo, hi) = if i < 2 { (0.0, TRAVEL[i]) } else { (-TRAVEL[i], 0.0) };
-            if t[i] > hi + 0.001 || t[i] < lo - 0.001 {
-                return None;
-            }
+            inside[i] = t[i].clamp(lo, hi);
         }
-        Some(t)
+        if (0..3).all(|i| (t[i] - inside[i]).abs() <= 0.001) {
+            return Ok((t, false));
+        }
+        match (self.soft_limits, self.hard_limits) {
+            (true, _) if jog => Err(15),
+            (true, _) => {
+                self.lock("ALARM:2");
+                Err(u32::MAX)
+            }
+            (false, true) => Ok((inside, true)),
+            (false, false) => Ok((t, false)),
+        }
+    }
+
+    /// Alarme de fin de course : moteurs coupés, puis GRBL ne répond plus à rien jusqu'au reset.
+    fn lock(&mut self, alarm: &str) {
+        self.moves.clear();
+        self.planned = self.pos;
+        self.alarm = true;
+        self.locked = true;
+        self.say(alarm);
+        self.say("[MSG:Reset to continue]");
     }
 
     fn axis(c: char) -> Option<usize> {
@@ -500,11 +547,12 @@ impl Sim {
         if feed <= 0.0 {
             return Err(22);
         }
-        let Some(t) = Self::clamp(target) else { return Err(15) };
+        let (t, to_switch) = self.bound(target, false)?;
         self.moves.push_back(Move {
             target: t,
             feed,
             kind: MoveKind::Normal,
+            to_switch,
         });
         self.record(|l| {
             l.moves.push(SimMove {
@@ -572,6 +620,7 @@ impl Sim {
                     target: [0.0; 3],
                     feed: 1500.0,
                     kind: MoveKind::Home,
+                    to_switch: false,
                 });
                 self.planned = [0.0; 3];
             }
@@ -582,6 +631,7 @@ impl Sim {
                     target: t,
                     feed: 1000.0,
                     kind: MoveKind::Home,
+                    to_switch: false,
                 });
                 self.planned = t;
             }
@@ -617,10 +667,15 @@ impl Sim {
                 self.say(&format!("[G54:{:.3},{:.3},{:.3}]", w[0], w[1], w[2]));
             }
             "$" => {
+                let limits = [
+                    format!("$20={}", u8::from(self.soft_limits)),
+                    format!("$21={}", u8::from(self.hard_limits)),
+                ];
+                self.say("$10=1");
+                for s in &limits {
+                    self.say(s);
+                }
                 for s in [
-                    "$10=1",
-                    "$20=0",
-                    "$21=0",
                     "$22=1",
                     "$23=3",
                     "$100=800.000",
@@ -657,11 +712,12 @@ impl Sim {
                 if feed <= 0.0 {
                     return Err(22);
                 }
-                let Some(t) = Self::clamp(t) else { return Err(15) };
+                let (t, to_switch) = self.bound(t, true)?;
                 self.moves.push_back(Move {
                     target: t,
                     feed,
                     kind: MoveKind::Jog,
+                    to_switch,
                 });
                 self.planned = t;
             }
@@ -693,9 +749,11 @@ impl Read for Sim {
             std::thread::sleep(Duration::from_millis(10));
             return Err(io::ErrorKind::TimedOut.into());
         }
-        self.advance();
-        self.process_lines();
-        if self.status_pending && !self.homing() {
+        if !self.locked {
+            self.advance();
+            self.process_lines();
+        }
+        if self.status_pending && !self.homing() && !self.locked {
             self.status_pending = false;
             self.status();
         }
@@ -716,7 +774,9 @@ impl Write for Sim {
         if self.frozen() || self.booting() {
             return Ok(buf.len());
         }
-        self.advance();
+        if !self.locked {
+            self.advance();
+        }
         for &b in buf {
             if self.realtime(b) {
                 continue;
@@ -794,14 +854,74 @@ G10L20P1Z20
         assert_eq!(s.wco[2], -30.0);
     }
 
-    #[test]
-    fn out_of_bounds_is_error_15() {
-        let mut s = Sim::new();
+    /// Runs the simulator long enough for short moves to finish (time sped up).
+    fn settle(s: &mut Sim) -> String {
+        let t = Instant::now();
+        let mut out = String::new();
+        while t.elapsed() < Duration::from_millis(100) {
+            out += &drain(s);
+        }
+        out
+    }
+
+    fn fast(soft_limits: bool, hard_limits: bool) -> Sim {
+        let mut s = Sim::with(
+            SimOptions {
+                speed: 1000.0,
+                soft_limits,
+                hard_limits,
+                ..Default::default()
+            },
+            None,
+        );
         drain(&mut s);
+        s
+    }
+
+    /// `$20=1`: a jog past the travel is refused (error:15); a G-code move raises ALARM:2, then GRBL answers
+    /// nothing, not even `?`, until a reset.
+    #[test]
+    fn soft_limits_refuse_jogs_and_lock_on_gcode() {
+        let mut s = fast(true, true);
+        s.write_all(b"$J=G91X-5F1000\n").unwrap();
+        assert!(settle(&mut s).contains("error:15"));
         s.write_all(b"G0X-5\n").unwrap();
-        assert!(drain(&mut s).contains("error:15"));
-        s.write_all(b"G0Z5\n").unwrap();
-        assert!(drain(&mut s).contains("error:15"));
+        let out = settle(&mut s);
+        assert!(out.contains("ALARM:2") && out.contains("Reset to continue"), "{out}");
+        s.write_all(b"?").unwrap();
+        assert_eq!(settle(&mut s), "");
+        s.write_all(&[0x18]).unwrap();
+        s.write_all(b"?").unwrap();
+        let out = settle(&mut s);
+        assert!(out.contains("Grbl 1.1h") && out.contains("<Alarm"), "{out}");
+    }
+
+    /// `$20=0`, `$21=1` (4040-PRO factory settings): a move past the travel runs into the switch, ALARM:1.
+    #[test]
+    fn hard_limits_stop_at_the_switch() {
+        let mut s = fast(false, true);
+        s.write_all(b"$J=G91X-5F1000\n").unwrap();
+        let out = settle(&mut s);
+        assert!(out.contains("ALARM:1"), "{out}");
+        s.write_all(b"?").unwrap();
+        assert_eq!(settle(&mut s), "");
+    }
+
+    #[test]
+    fn without_limits_moves_go_through() {
+        let mut s = fast(false, false);
+        s.write_all(b"G0X-5\n").unwrap();
+        let out = settle(&mut s);
+        assert!(!out.contains("ALARM") && !out.contains("error"), "{out}");
+        assert_eq!(s.pos[0], -5.0);
+    }
+
+    #[test]
+    fn settings_report_the_limit_switches() {
+        let mut s = fast(true, false);
+        s.write_all(b"$$\n").unwrap();
+        let out = settle(&mut s);
+        assert!(out.contains("$20=1") && out.contains("$21=0"), "{out}");
     }
 
     /// Plus de 127 octets non lus : GRBL perd les suivants, le journal le signale.
