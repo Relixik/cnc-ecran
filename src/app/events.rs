@@ -10,7 +10,7 @@ use super::autolevel;
 use crate::actions::Origin;
 use crate::job::{gcode, toolpath};
 use crate::machine::grbl::{self, Kind};
-use crate::machine::link::{self, Cmd, Ev, SIM_PORT, rt};
+use crate::machine::link::{self, Cmd, Ev, SIM_PORT};
 use crate::settings::fmt_num;
 use crate::web::WebReq;
 use crate::{AppWindow, AxisInfo, ConsoleLine};
@@ -19,7 +19,7 @@ use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
 use super::job::{clear_resume, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text};
 use super::path_view::render_path;
-use super::perform::perform;
+use super::perform::{cancel_jog, jog_report, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
 use super::settings_view::settings_rows;
 use super::{App, AppRef};
@@ -62,8 +62,7 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     }
 
     if a.jog_guard.expired(Instant::now()) {
-        a.jog_target = None;
-        let _ = a.tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+        cancel_jog(&mut a, Instant::now());
         set_msg(ui, "Déplacement arrêté : le navigateur ne répond plus", true);
     }
 
@@ -112,6 +111,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.wcs.clear();
             a.job_starting = false;
             a.jog_guard.stop();
+            a.jog_cancel = None;
             a.wpos = None;
             a.has_wco = false;
             a.path_dirty = true;
@@ -164,6 +164,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             if a.state.starts_with("Alarm") && !st.state.starts_with("Alarm") {
                 set_msg(ui, "Alarme levée", false);
             }
+            jog_report(a, &st.state, Instant::now());
             a.state = st.state;
         }
         Ev::Welcome => {

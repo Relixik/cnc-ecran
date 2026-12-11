@@ -15,7 +15,7 @@ use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
 
 use super::file_list::refresh_files;
-use super::job::{limits_problem, load_file, travel, z_top};
+use super::job::{inch_report_text, limits_problem, load_file, travel, z_top};
 use super::publish::set_msg;
 use super::settings_view::{apply_settings, setting_range, show_macros};
 use super::{App, Travel};
@@ -28,6 +28,13 @@ pub(super) const JOG_CONT_SECONDS: f64 = 8.0;
 
 pub(super) const JOG_CONT_MAX_MM: f64 = 500.0;
 
+/// Distance par axe d'un jog continu dans la direction `dir`. F est la vitesse sur la trajectoire : une diagonale
+/// sur `n` axes est √n fois plus longue que le déplacement de chaque axe.
+pub(super) fn cont_dist(dir: [i8; 3], feed: f64) -> f64 {
+    let axes = dir.iter().filter(|&&d| d != 0).count().max(1) as f64;
+    (feed / 60.0 * JOG_CONT_SECONDS / axes.sqrt()).min(JOG_CONT_MAX_MM)
+}
+
 pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
     Gate {
         connected: a.connected,
@@ -36,7 +43,7 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         job_loaded: ui.get_job_loaded(),
         load_id: a.load_id,
         state: if a.connected {
-            grbl::state_kind(&a.state)
+            gate_state(a, Instant::now())
         } else {
             Kind::Disconnected
         },
@@ -80,6 +87,51 @@ pub(super) fn jog_from(wpos: [f64; 3], last: Option<(Instant, [f64; 3])>, joggin
     }
 }
 
+/// Un rapport reçu moins longtemps après une annulation peut dire l'état d'avant (même règle que STOP).
+const CANCEL_SETTLE: Duration = Duration::from_millis(150);
+
+pub(super) const JOG_SETTLING: &str = "Attends l'arrêt du déplacement précédent";
+
+/// Annule le jog en cours (0x85). Jusqu'au rapport à l'arrêt suivant, la position lue est celle d'avant le freinage.
+pub(super) fn cancel_jog(a: &mut App, now: Instant) {
+    a.jog_guard.stop();
+    a.jog_target = None;
+    a.jog_cancel = Some(now);
+    let _ = a.tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+}
+
+/// Bouton ARRÊT du pavé, relâchement d'un jog continu. GRBL ignore 0x85 hors d'un jog : un « ALLER À… » (G0, état
+/// Run) s'arrête par l'arrêt sûr. Un usinage, même suspendu, ne s'arrête que par STOP.
+pub(super) fn jog_stop(a: &mut App, now: Instant) {
+    cancel_jog(a, now);
+    if a.state == "Run" && !a.job_running && !a.job_starting {
+        let _ = a.tx.send(Cmd::Stop);
+    }
+}
+
+/// Rapport d'état `state` reçu à `now` : Idle, assez longtemps après une annulation, la position est de nouveau sûre.
+pub(super) fn jog_report(a: &mut App, state: &str, now: Instant) {
+    let late = a
+        .jog_cancel
+        .is_some_and(|t| now.saturating_duration_since(t) >= CANCEL_SETTLE);
+    if state == "Idle" && late {
+        a.jog_cancel = None;
+    }
+}
+
+/// État vu par les garde-fous : un jog parti ou annulé depuis le dernier rapport compte comme un mouvement.
+pub(super) fn gate_state(a: &App, now: Instant) -> Kind {
+    let kind = grbl::state_kind(&a.state);
+    let recent = a
+        .jog_target
+        .is_some_and(|(sent, _)| now.saturating_duration_since(sent) < JOG_REPORT_LAG);
+    if kind == Kind::Idle && (recent || a.jog_cancel.is_some()) {
+        Kind::Moving
+    } else {
+        kind
+    }
+}
+
 /// Remontée avant de reprendre un programme : en haut de la course, ou sans prise d'origine (G53 ne désigne alors
 /// rien) au plus haut du programme `prog_top` (Z pièce), sans jamais descendre.
 fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
@@ -92,6 +144,15 @@ fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
 
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
 pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
+    if a.jog_cancel.is_some() {
+        return Err(JOG_SETTLING.into());
+    }
+    // La coupe à la course lirait les pouces comme des mm.
+    if !inch_report_text(&a.grbl_settings).is_empty() {
+        return Err(
+            "Positions rapportées en pouces ($13=1) : déplacement refusé. Remets $13=0 (console : $13=0).".into(),
+        );
+    }
     let now = Instant::now();
     let from = a
         .wpos
@@ -197,7 +258,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         }
         Action::JogStart { dx, dy, dz, feed } => {
             let feed = capped_feed(dx, dy, dz, feed, a.rates);
-            let dist = (feed / 60.0 * JOG_CONT_SECONDS).min(JOG_CONT_MAX_MM);
+            let dist = cont_dist([dx, dy, dz], feed);
             send(&jog_line(a, [dx, dy, dz], dist, feed)?);
             if origin == Origin::Web {
                 a.jog_guard.start(Instant::now());
@@ -207,11 +268,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             a.jog_guard.keep(Instant::now());
             return Ok(());
         }
-        Action::JogStop => {
-            a.jog_guard.stop();
-            a.jog_target = None;
-            let _ = tx.send(Cmd::Realtime(rt::JOG_CANCEL));
-        }
+        Action::JogStop => jog_stop(a, Instant::now()),
         // Sans attendre `Ev::Homing` : un jog demandé entre-temps passerait le garde-fou.
         Action::Home | Action::HomeZ => {
             a.homing = true;

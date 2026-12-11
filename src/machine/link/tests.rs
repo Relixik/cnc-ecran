@@ -668,6 +668,22 @@ fn jog_cancel_waits_for_a_jog_not_read_yet() {
     assert!(sent[before..].contains(&rt::JOG_CANCEL), "no cancel after the jog's ok");
 }
 
+/// DÉCONNECTER while someone holds a continuous jog: once the port is closed, the release goes nowhere and GRBL
+/// would run the whole jog. The link cancels it before letting go.
+#[test]
+fn disconnect_cancels_a_running_jog() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$J=G91X266F2000".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    let before = port.sent.lock().unwrap().len();
+    w.handle_cmd(Cmd::Disconnect);
+    assert!(w.port.is_none());
+    let sent = port.sent.lock().unwrap().clone();
+    assert!(sent[before..].contains(&rt::JOG_CANCEL), "no jog cancel on disconnect");
+}
+
 /// A link declared lost mid-job asks for a feed hold before letting go: a board that does not reset on port open
 /// would otherwise run its buffered lines with nobody watching. Outside a job, nothing is sent (a hold in Idle
 /// would leave GRBL paused).

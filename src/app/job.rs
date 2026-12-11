@@ -58,8 +58,12 @@ fn switch_guard(a: &App) -> f32 {
     pulloff.unwrap_or(1.0).max(1.0)
 }
 
-/// Espace machine positif pour l'axe `k` : déduit du signe de la position machine, sinon de `$23`.
+/// Espace machine positif pour l'axe `k` : seulement avec l'origine forcée à 0 (option Z de `$I`) et l'origine côté
+/// négatif ($23). Tant que `$I` n'est pas lu, déduit du signe de la position machine, sinon de `$23`.
 fn positive_axis(a: &App, k: usize) -> bool {
+    if a.build_opts.is_some() {
+        return a.build_opt('Z') && a.homing_dir & (1 << k) != 0;
+    }
     let m = a.mpos[k];
     if m > 0.5 {
         true
@@ -78,7 +82,7 @@ pub(super) fn z_top(a: &App) -> f32 {
 
 /// Course machine en repère pièce. GRBL standard : cotes machine de -course à 0.
 /// Avec l'origine forcée à 0 (cas probable de la 4040-PRO MAX), les axes dont l'origine
-/// est côté négatif ($23) vont de 0 à +course. Déduit du signe de la position machine.
+/// est côté négatif ($23) vont de 0 à +course (voir `positive_axis`).
 pub(super) fn travel(a: &App) -> Travel {
     let homing = a.grbl_settings.get(&22).map(|v| v.trim() != "0");
     let [Some(tx), Some(ty), Some(tz)] = a.travel else {

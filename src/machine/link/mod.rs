@@ -531,6 +531,8 @@ impl Worker {
         if why.is_some() && self.job.is_some() {
             self.write_rt(rt::HOLD);
         }
+        // Port fermé, le relâchement d'un jog continu n'irait plus nulle part. Sans effet hors de l'état Jog.
+        self.write_rt(rt::JOG_CANCEL);
         if self.port.take().is_some() {
             if self.job.take().is_some() {
                 self.emit(Ev::JobAborted("liaison fermée".into()));

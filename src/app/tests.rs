@@ -1,19 +1,24 @@
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+use slint::VecModel;
 
 use crate::actions::{self, Action};
 use crate::job::gcode::MachineMove;
 use crate::job::toolpath;
 
-use super::Travel;
 use super::format::fmt_ago;
 use super::job::{
     axis_range, inch_report_text, job_summary, limits_text, machine_text, soft_limits_text, tool_change_text,
     wcs_reset_text, wcs_text,
 };
-use super::perform::{capped_feed, free_step, jog_from, screen_command};
+use super::perform::{
+    cancel_jog, capped_feed, cont_dist, free_step, gate_state, jog_from, jog_line, jog_report, jog_stop, screen_command,
+};
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
+use super::{App, Travel};
 
 /// A program in inches (G20): the dimensions shown are in mm, like the toolpath.
 #[test]
@@ -247,6 +252,123 @@ fn travel_stays_off_the_homing_switch() {
     // Origin forced to 0: positive space on that side, nothing to remove.
     assert_eq!(axis_range(400.0, true, true, 0.0), (0.0, 400.0));
     assert_eq!(axis_range(75.0, false, false, 0.0), (-75.0, 0.0));
+}
+
+/// A 4040-PRO MAX connected, 400 × 400 × 78 mm, homed, work offset 0. `opts`: the `$I` build options.
+fn homed_app(opts: &str, homing_dir: u32, mpos: [f32; 3]) -> App {
+    let (tx, _) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    a.state = "Idle".into();
+    a.build_opts = Some(opts.into());
+    a.homing_dir = homing_dir;
+    a.travel = [Some(400.0), Some(400.0), Some(78.0)];
+    a.grbl_settings.insert(22, "1".into());
+    a.homed = [true; 3];
+    a.has_wco = true;
+    a.mpos = mpos;
+    a.wpos = Some(mpos);
+    a
+}
+
+/// Stock GRBL (no `Z` in `$I`) keeps every axis in negative space, whatever `$23`: an axis jogged to its far end
+/// (machine 0) must not be taken for a positive one.
+#[test]
+fn stock_origin_travel_stays_negative_at_machine_zero() {
+    let a = homed_app("VH", 3, [-0.01, -200.0, -10.0]);
+    let Travel::Known(lo, hi) = super::job::travel(&a) else {
+        panic!("travel unknown");
+    };
+    assert_eq!((lo[0], hi[0]), (-399.0, 0.0));
+    // Origin forced to 0: the axes homed to the negative side ($23) are positive.
+    let a = homed_app("VZH", 3, [0.01, 200.0, -10.0]);
+    let Travel::Known(lo, hi) = super::job::travel(&a) else {
+        panic!("travel unknown");
+    };
+    assert_eq!((lo[0], hi[0], lo[2], hi[2]), (0.0, 400.0, -78.0, 0.0));
+}
+
+/// After a cancel the last report was taken in motion, up to 230 ms before: the machine is further on. A jog is cut
+/// from a known position only, a report at rest taken after GRBL stopped (the wiki's advice after a cancel).
+#[test]
+fn a_jog_right_after_a_cancel_waits_for_a_report_at_rest() {
+    let mut a = homed_app("VZH", 3, [390.0, 200.0, -10.0]);
+    a.state = "Jog".into();
+    let t = Instant::now();
+    cancel_jog(&mut a, t);
+    // Braking report, then an Idle one taken before GRBL could stop.
+    jog_report(&mut a, "Jog", t + Duration::from_millis(40));
+    jog_report(&mut a, "Idle", t + Duration::from_millis(100));
+    assert!(jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).is_err());
+    jog_report(&mut a, "Idle", t + Duration::from_millis(200));
+    assert!(jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).is_ok());
+}
+
+/// F is the speed along the path: a diagonal moving each axis by the straight distance lasts √2 times longer.
+#[test]
+fn a_continuous_jog_lasts_8_s_at_most_even_in_diagonal() {
+    let feed = 1500.0;
+    for dir in [[1, 0, 0], [1, 1, 0], [1, -1, 1]] {
+        let d = cont_dist(dir, feed);
+        let n = dir.iter().filter(|&&s| s != 0).count() as f64;
+        let seconds = d * n.sqrt() / (feed / 60.0);
+        assert!((seconds - 8.0).abs() < 1e-9, "{dir:?}: {seconds} s");
+    }
+}
+
+/// The pad's ARRÊT sits next to « ALLER À… », which are G0 moves (Run): GRBL ignores 0x85 outside a jog, so the
+/// button must stop them the safe way. In a jog, 0x85 alone keeps the work offsets a reset would clear.
+#[test]
+fn pad_stop_also_stops_a_go_to() {
+    use crate::machine::link::Cmd;
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let sent = |a: &mut App, state: &str, job: bool| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.tx = tx;
+        a.state = state.into();
+        a.job_running = job;
+        jog_stop(a, Instant::now());
+        rx.try_iter().filter(|c| matches!(c, Cmd::Stop)).count()
+    };
+    assert_eq!(sent(&mut a, "Run", false), 1);
+    assert_eq!(sent(&mut a, "Jog", false), 0);
+    // A job (or its tool-change pause) is stopped with STOP, not by a jog release.
+    assert_eq!(sent(&mut a, "Run", true), 0);
+}
+
+/// With `$13=1` the positions come in inches: the travel cut would read 300 mm as 11.8 and allow 388 mm.
+#[test]
+fn jogs_are_refused_while_positions_come_in_inches() {
+    let mut a = homed_app("VZH", 3, [11.8, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).is_ok());
+    a.grbl_settings.insert(13, "1".into());
+    let e = jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).unwrap_err();
+    assert!(e.contains("$13=0"), "{e}");
+}
+
+/// The last report can still say Idle up to 230 ms after a jog left: an action that needs the machine at rest
+/// (a tool-change resume, a zero) waits for it.
+#[test]
+fn a_jog_just_sent_counts_as_moving() {
+    use crate::machine::grbl::Kind;
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let now = Instant::now();
+    assert_eq!(gate_state(&a, now), Kind::Idle);
+    a.jog_target = Some((now - Duration::from_millis(50), [101.0, 100.0, -10.0]));
+    assert_eq!(gate_state(&a, now), Kind::Moving);
+    let g = actions::Gate {
+        connected: true,
+        job_running: true,
+        job_suspended: true,
+        state: gate_state(&a, now),
+        homed: [true; 3],
+        ..Default::default()
+    };
+    assert!(actions::check(&Action::ResumeToolChange, &g).is_err());
+    assert_eq!(gate_state(&a, now + Duration::from_secs(1)), Kind::Idle);
+    // Cancelled and not yet seen at rest.
+    cancel_jog(&mut a, now);
+    assert_eq!(gate_state(&a, now + Duration::from_secs(1)), Kind::Moving);
 }
 
 /// The limits check blocks a start when it cannot be done, except when homing is off ($22=0), where it is
