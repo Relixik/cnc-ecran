@@ -460,7 +460,7 @@ fn probe_grid(w: &mut Worker, rx: &Receiver<Ev>, points: &[[f64; 2]]) -> (Vec<[f
 /// leveled PCB program cuts 0.1 mm into the copper everywhere, though the board is 0.4 mm out of flat.
 #[test]
 fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
-    use crate::leveling::heightmap::{Grid, Map, ProbeParams};
+    use crate::leveling::heightmap::{Grid, Map};
     let (mut w, rx, log) = sim_worker(SimOptions {
         speed: 1000.0,
         surface: Box::new(warped),
@@ -484,7 +484,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
     let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
     let (contacts, evs) = probe_grid(&mut w, &rx, &points);
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
-    let map = Map::from_probes(grid, &contacts, &ProbeParams::default(), [100.0, 100.0], 0).unwrap();
+    let map = Map::from_probes(grid, &contacts, [100.0, 100.0], 0).unwrap();
     let reference = warped(100.0 + grid.origin[0], 100.0 + grid.origin[1]);
     for (x, y) in [(2.0, 2.0), (16.0, 11.0), (30.0, 20.0)] {
         let want = warped(100.0 + x, 100.0 + y) - reference;
@@ -516,7 +516,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
 /// No contact on a point (ALARM:5): the probing stops there, and the contacts do not make a map.
 #[test]
 fn a_missed_contact_stops_the_grid_and_gives_no_map() {
-    use crate::leveling::heightmap::{Grid, Map, ProbeParams};
+    use crate::leveling::heightmap::{Grid, Map};
     let (mut w, rx, _) = sim_worker(SimOptions {
         speed: 1000.0,
         surface: Box::new(|x, _| if x > 110.0 { STOCK_TOP - 5.0 } else { STOCK_TOP - 0.1 }),
@@ -527,7 +527,7 @@ fn a_missed_contact_stops_the_grid_and_gives_no_map() {
     let (contacts, evs) = probe_grid(&mut w, &rx, &points);
     assert!(evs.iter().any(|e| matches!(e, Ev::Alarm(5))), "{:?}", aborts(&evs));
     assert!(!aborts(&evs).is_empty());
-    let err = Map::from_probes(grid, &contacts, &ProbeParams::default(), [100.0, 100.0], 0).unwrap_err();
+    let err = Map::from_probes(grid, &contacts, [100.0, 100.0], 0).unwrap_err();
     assert!(err.contains("incomplète"), "{err}");
 }
 

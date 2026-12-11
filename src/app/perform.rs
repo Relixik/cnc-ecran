@@ -56,6 +56,7 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         limit_alarm: a.limit_alarm,
         home_z: a.build_opt('H'),
         homing_off: a.grbl_settings.get(&22).is_some_and(|v| v.trim() == "0"),
+        map_valid: autolevel::valid_map(a).is_some(),
     }
 }
 
@@ -146,6 +147,18 @@ fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
 /// Fixe l'origine pièce sur `axes` (« X0 Z1.5 »), en mm : un programme en pouces laisse GRBL en G20.
 pub(super) fn set_origin_line(axes: &str) -> String {
     format!("G21 G10 L20 P0 {axes}")
+}
+
+/// Ligne du bouton ZÉRO sur les axes demandés.
+pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<String, String> {
+    let surface = if z { autolevel::zero_surface(a, x, y)? } else { 0.0 };
+    let z0 = format!("Z{}", fmt_num(surface));
+    let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, w)| *w)
+        .collect();
+    Ok(set_origin_line(&axes.join(" ")))
 }
 
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
@@ -302,21 +315,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send(if matches!(action, Action::Home) { "$H" } else { "$HZ" });
         }
         Action::Unlock => send("$X"),
-        Action::Zero { x, y, z } => {
-            // Un zéro X/Y rend la carte inutilisable : la surface ne compte plus.
-            let surface = if z && !x && !y {
-                autolevel::surface_offset(a)?
-            } else {
-                0.0
-            };
-            let z0 = format!("Z{}", fmt_num(surface));
-            let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
-                .iter()
-                .filter(|(on, _)| *on)
-                .map(|(_, w)| *w)
-                .collect();
-            send(&set_origin_line(&axes.join(" ")));
-        }
+        Action::Zero { x, y, z } => send(&zero_line(a, x, y, z)?),
         Action::SetWork { axis, value } => {
             let axis = axis.to_ascii_uppercase();
             if !matches!(axis, 'X' | 'Y' | 'Z') || !(-10000.0..=10000.0).contains(&value) {

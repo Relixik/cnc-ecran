@@ -15,11 +15,12 @@ use super::job::{
 };
 use super::perform::{
     cancel_jog, capped_feed, cont_dist, free_step, gate_state, goto_line, jog_from, jog_line, jog_report, jog_stop,
-    screen_command, set_origin_line,
+    screen_command, set_origin_line, zero_line,
 };
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
 use super::{App, Travel};
+use crate::leveling::heightmap::{Grid, Map};
 
 /// A program in inches (G20): the dimensions shown are in mm, like the toolpath.
 #[test]
@@ -465,4 +466,43 @@ fn machine_moves_outside_the_travel_are_flagged() {
     assert!(t.contains("ligne 4") && t.contains("Z0"), "{t}");
     // Origin forced to 0: machine 0 is the pulled-off position, inside the travel.
     assert_eq!(machine_text(&[mv(41, 280, 0.0)], [0.0; 3], [400.0, 400.0, 78.0]), "");
+}
+
+/// A height map measured under the work offset (100, 50), its reference point at X-1 Y-1 (the grid margin), the
+/// surface rising 0.01 mm per mm along X: h(0, 0) = 0.01, h(6, 0) = 0.07.
+fn mapped_app(wpos: [f32; 3]) -> App {
+    let mut a = homed_app("VH", 3, [0.0; 3]);
+    a.wco = crate::machine::grbl::Pos {
+        x: 100.0,
+        y: 50.0,
+        z: -40.0,
+    };
+    a.wpos = Some(wpos);
+    let g = Grid::over([-1.0, -1.0], [9.0, 9.0], 0.0, 5.0);
+    let mut h = vec![0.0; g.len()];
+    for j in 0..g.ny {
+        for i in 0..g.nx {
+            h[j * g.nx + i] = 0.01 * (g.point(i, j)[0] + 1.0);
+        }
+    }
+    a.map = Some(Map {
+        grid: g,
+        h,
+        wco: [100.0, 50.0],
+        time: 0,
+    });
+    a
+}
+
+/// The map holds while the X/Y origin stays: a Z zero made with it must put Z0 at the reference surface, not on
+/// the copper under the bit, or every depth of the leveled job is off by h(x, y).
+#[test]
+fn a_z_zero_keeps_the_map_frame_while_the_map_holds() {
+    let a = mapped_app([6.0, 0.0, 0.0]);
+    assert_eq!(zero_line(&a, false, false, true).unwrap(), "G21 G10 L20 P0 Z0.07");
+    // Zeroing X here moves the origin: the map no longer holds.
+    assert_eq!(zero_line(&a, true, true, true).unwrap(), "G21 G10 L20 P0 X0 Y0 Z0");
+    // ZÉRO XYZ right after « aller à X0 Y0 »: the origin stays, the map holds.
+    let a = mapped_app([0.0, 0.0, 0.0]);
+    assert_eq!(zero_line(&a, true, true, true).unwrap(), "G21 G10 L20 P0 X0 Y0 Z0.01");
 }

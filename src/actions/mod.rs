@@ -204,6 +204,8 @@ pub struct Gate {
     pub home_z: bool,
     /// Homing disabled (`$22=0`): machine coordinates never mean anything.
     pub homing_off: bool,
+    /// A height map holds for the current X/Y origin.
+    pub map_valid: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -321,6 +323,14 @@ fn sets_xy_origin(w: &[(u8, f64)]) -> bool {
     g(921) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y')))
 }
 
+/// Moves the work Z origin: G10 or G92 with Z, G92.1, or a tool offset (G43.1).
+fn sets_z_origin(w: &[(u8, f64)]) -> bool {
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    g(921) || g(431) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| c == b'Z'))
+}
+
+pub const MAP_Z_ORIGIN: &str = "Carte de hauteurs active : fais le zéro Z avec ZÉRO Z ou PALPER Z, qui tiennent compte de la carte, ou efface la carte (Palpage › Autonivelage)";
+
 /// Ends a program (M2, M30): GRBL goes back to G54 and G1, which the rest of a suspended job does not expect.
 fn ends_program(w: &[(u8, f64)]) -> bool {
     w.iter().any(|&(c, v)| c == b'M' && matches!(code(v), 20 | 300))
@@ -398,6 +408,9 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
     }
     if machine_unhomed(&w, g.homed) {
         return Some(not_homed(g).into());
+    }
+    if g.map_valid && sets_z_origin(&w) {
+        return Some(MAP_Z_ORIGIN.into());
     }
     if g.check_mode && writes_eeprom_in_check(&clean) {
         return Some(CHECK_MODE_EEPROM.into());

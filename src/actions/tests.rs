@@ -650,3 +650,21 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
     assert!(check_mode_job_refusal(&job).is_some());
     assert!(check_mode_job_refusal(&job[..2]).is_none());
 }
+
+/// A height map is relative to the Z0 the grid set on its reference point. ZÉRO Z and PALPER Z add the map height
+/// under the bit; a Z zero typed in the console or a macro would not, and shift every leveled depth by h(x, y).
+#[test]
+fn a_valid_map_refuses_z_origin_lines_typed_by_hand() {
+    let mapped = Gate {
+        map_valid: true,
+        ..idle()
+    };
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G10 L20 P0 Z0", "G10L2P1Z-40", "G92 Z0", "G92.1", "G43.1 Z0.1"] {
+        assert!(check(&mdi(l), &mapped).is_err(), "{l}");
+        assert!(check(&mdi(l), &idle()).is_ok(), "{l} sans carte");
+    }
+    for l in ["G10 L20 P0 X0 Y0", "G0 Z5", "G38.2 Z-2 F20"] {
+        assert!(check(&mdi(l), &mapped).is_ok(), "{l}");
+    }
+}

@@ -14,13 +14,16 @@ use crate::settings::fmt_num;
 pub const SPREAD_WARN: f64 = 0.15;
 /// Heights must stay below this (mm): leveling corrects every point below it and leaves the moves above alone.
 pub const LEVEL_LIMIT: f64 = 1.0;
+/// Narrowest side of a grid (mm): a step of 0 would make every height on that line NaN.
+const MIN_WIDTH: f64 = 1.0;
 /// Planned point and `[PRB]` must agree within this (mm), or the work offset changed during the probing.
 const XY_TOL: f64 = 0.05;
 
 /// Probing parameters (mm, mm/min).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProbeParams {
-    /// Work Z of the first approach.
+    /// Lowest work Z of the travel to the first point, reached by probing down: before the first contact, Z0 is
+    /// only the zero made before the grid.
     pub safe: f64,
     /// Rise after each contact, before moving to the next point.
     pub clear: f64,
@@ -28,22 +31,22 @@ pub struct ProbeParams {
     pub depth: f64,
     pub fast: f64,
     pub slow: f64,
-    /// Second, slow touch after the fast one; only the slow one is kept.
-    pub double: bool,
 }
 
 impl Default for ProbeParams {
     fn default() -> Self {
         ProbeParams {
-            safe: 1.0,
+            safe: 5.0,
             clear: 1.0,
             depth: 2.0,
             fast: 50.0,
             slow: 20.0,
-            double: true,
         }
     }
 }
+
+/// `[PRB]` lines per point: a fast touch, then a slow one, the only one kept.
+pub const TOUCHES: usize = 2;
 
 /// Regular grid: `nx` × `ny` points from `origin`, `step` apart, in work coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -56,15 +59,17 @@ pub struct Grid {
 
 impl Grid {
     /// Grid over `min`..`max` widened by `margin`, with at least 3 × 3 points and at most `step` between them.
-    /// The real step is shortened so the points land on the edges of the zone.
+    /// The real step is shortened so the points land on the edges of the zone. A zone narrower than `MIN_WIDTH`
+    /// (one row of holes, no margin) is widened to it around its centre.
     pub fn over(min: [f64; 2], max: [f64; 2], margin: f64, step: f64) -> Grid {
         let mut origin = [0.0; 2];
         let mut real = [0.0; 2];
         let mut n = [0usize; 2];
         for k in 0..2 {
-            let len = (max[k] - min[k] + 2.0 * margin).max(0.0);
+            let raw = max[k] - min[k] + 2.0 * margin;
+            let len = raw.max(MIN_WIDTH);
             n[k] = ((len / step).ceil() as usize + 1).max(3);
-            origin[k] = min[k] - margin;
+            origin[k] = min[k] - margin - (len - raw) / 2.0;
             real[k] = len / (n[k] - 1) as f64;
         }
         Grid {
@@ -104,7 +109,7 @@ impl Grid {
 }
 
 /// G-code probing `points` (work X/Y) from the current height `start_z`. `zero_first`: Z0 is set on the
-/// surface at the first point (the reference). Every contact prints one `[PRB]` line (two with `double`).
+/// surface at the first point (the reference). Every point prints `TOUCHES` `[PRB]` lines.
 pub fn probe_program(points: &[[f64; 2]], p: &ProbeParams, start_z: f64, zero_first: bool) -> Vec<String> {
     let mut out = vec!["G21G90".to_string()];
     if start_z < p.safe {
@@ -112,15 +117,16 @@ pub fn probe_program(points: &[[f64; 2]], p: &ProbeParams, start_z: f64, zero_fi
     }
     for (k, xy) in points.iter().enumerate() {
         out.push(format!("G0X{}Y{}", fmt_num(xy[0]), fmt_num(xy[1])));
-        if k == 0 {
-            out.push(format!("G0Z{}", fmt_num(p.safe)));
-        }
-        out.push(format!("G38.2Z-{}F{}", fmt_num(p.depth), fmt_num(p.fast)));
-        if p.double {
-            out.push("G91G0Z0.3".into());
-            out.push(format!("G38.2Z-0.6F{}", fmt_num(p.slow)));
-            out.push("G90".into());
-        }
+        // Z0 is on the copper now: a contact below the map's limit would be refused anyway.
+        let depth = if k > 0 && zero_first {
+            p.depth.min(LEVEL_LIMIT + 0.2)
+        } else {
+            p.depth
+        };
+        out.push(format!("G38.2Z-{}F{}", fmt_num(depth), fmt_num(p.fast)));
+        out.push("G91G0Z0.3".into());
+        out.push(format!("G38.2Z-0.6F{}", fmt_num(p.slow)));
+        out.push("G90".into());
         if k == 0 && zero_first {
             out.push("G10L20P0Z0".into());
         }
@@ -131,11 +137,11 @@ pub fn probe_program(points: &[[f64; 2]], p: &ProbeParams, start_z: f64, zero_fi
     out
 }
 
-/// Duration estimate of `probe_program` (s): descents at probing speed dominate.
+/// Duration estimate of `probe_program` (s): descents at probing speed dominate, the first one from `safe`.
 pub fn probe_seconds(points: usize, p: &ProbeParams) -> f64 {
     let fast = (p.clear + 0.1) / p.fast * 60.0;
-    let slow = if p.double { 0.4 / p.slow * 60.0 + 0.5 } else { 0.0 };
-    points as f64 * (fast + slow + 1.0)
+    let slow = 0.4 / p.slow * 60.0 + 0.5;
+    p.safe / p.fast * 60.0 + points as f64 * (fast + slow + 1.0)
 }
 
 /// Measured heights of a PCB, relative to the reference point.
@@ -148,20 +154,12 @@ pub struct Map {
     pub wco: [f64; 2],
     /// Unix time of the probing.
     pub time: u64,
-    pub feed: f64,
-    pub double: bool,
 }
 
 impl Map {
     /// Builds the map from the contacts of `probe_program` (in probing order, machine coordinates).
-    pub fn from_probes(
-        grid: Grid,
-        contacts: &[[f64; 3]],
-        p: &ProbeParams,
-        wco: [f64; 2],
-        time: u64,
-    ) -> Result<Map, String> {
-        let per = if p.double { 2 } else { 1 };
+    pub fn from_probes(grid: Grid, contacts: &[[f64; 3]], wco: [f64; 2], time: u64) -> Result<Map, String> {
+        let per = TOUCHES;
         let order = grid.order();
         if contacts.len() != order.len() * per {
             return Err(format!(
@@ -184,14 +182,7 @@ impl Map {
             }
             h[j * grid.nx + i] = c[2] - reference;
         }
-        let map = Map {
-            grid,
-            h,
-            wco,
-            time,
-            feed: p.slow,
-            double: p.double,
-        };
+        let map = Map { grid, h, wco, time };
         let (lo, hi) = map.range();
         if lo <= -LEVEL_LIMIT || hi >= LEVEL_LIMIT {
             return Err(format!(
@@ -275,6 +266,22 @@ mod tests {
         assert_eq!((tiny.nx, tiny.ny), (3, 3));
     }
 
+    /// A row of drill holes on one X with no margin: a zone 0 mm wide gave a step of 0, and the height on that
+    /// very line was 0/0 = NaN, sent as `Z NaN`.
+    #[test]
+    fn a_zone_without_width_still_gives_heights() {
+        let g = Grid::over([10.0, 0.0], [10.0, 20.0], 0.0, 5.0);
+        assert!(g.step[0] > 0.0);
+        let m = Map {
+            grid: g,
+            h: vec![0.0; g.len()],
+            wco: [0.0; 2],
+            time: 0,
+        };
+        assert_eq!(m.at(10.0, 5.0), 0.0);
+        assert!(m.contains(10.0, 5.0));
+    }
+
     #[test]
     fn probing_order_is_a_serpentine_from_the_reference() {
         let g = Grid::over([0.0, 0.0], [10.0, 10.0], 0.0, 5.0);
@@ -283,6 +290,9 @@ mod tests {
         assert_eq!(o.len(), 9);
     }
 
+    /// Before the first contact the Z zero is only the old one: the bit travels at Z5 at least and reaches the
+    /// first point by probing down, never by a rapid. With Z0 left on the spoilboard under a 1.6 mm PCB, a rapid
+    /// to Z1 would bury the V bit 0.6 mm into the copper.
     #[test]
     fn probe_program_zeroes_on_the_reference_only() {
         let p = ProbeParams::default();
@@ -291,9 +301,8 @@ mod tests {
             prog,
             [
                 "G21G90",
-                "G0Z1",
+                "G0Z5",
                 "G0X0Y0",
-                "G0Z1",
                 "G38.2Z-2F50",
                 "G91G0Z0.3",
                 "G38.2Z-0.6F20",
@@ -302,7 +311,8 @@ mod tests {
                 "G91G0Z1",
                 "G90",
                 "G0X5Y0",
-                "G38.2Z-2F50",
+                // Z0 is now on the copper and a map refuses heights of 1 mm: a clip that fell stops here.
+                "G38.2Z-1.2F50",
                 "G91G0Z0.3",
                 "G38.2Z-0.6F20",
                 "G90",
@@ -311,31 +321,44 @@ mod tests {
                 "G0Z5",
             ]
         );
-        let check = probe_program(&[[0.0, 0.0]], &ProbeParams { double: false, ..p }, 10.0, false);
+        let check = probe_program(&[[0.0, 0.0]], &p, 10.0, false);
         assert_eq!(
             check,
-            ["G21G90", "G0X0Y0", "G0Z1", "G38.2Z-2F50", "G91G0Z1", "G90", "G0Z5"]
+            [
+                "G21G90",
+                "G0X0Y0",
+                "G38.2Z-2F50",
+                "G91G0Z0.3",
+                "G38.2Z-0.6F20",
+                "G90",
+                "G91G0Z1",
+                "G90",
+                "G0Z5"
+            ]
         );
+        // Without a zero on the first point, every point goes down to the full depth.
+        let check = probe_program(&[[0.0, 0.0], [5.0, 0.0]], &p, 10.0, false);
+        assert_eq!(check.iter().filter(|l| l.starts_with("G38.2Z-2F")).count(), 2);
+        let low = probe_program(&[[0.0, 0.0]], &p, 3.0, true);
+        assert_eq!(low[..3], ["G21G90", "G0Z5", "G0X0Y0"]);
     }
 
     /// Contacts of a tilted surface z = 0.01 x + 0.02 y, probed under the work offset (100, 50).
-    fn tilted(g: Grid, p: &ProbeParams) -> Vec<[f64; 3]> {
-        let per = if p.double { 2 } else { 1 };
+    fn tilted(g: Grid) -> Vec<[f64; 3]> {
         g.order()
             .into_iter()
             .flat_map(|(i, j)| {
                 let [x, y] = g.point(i, j);
                 let c = [x + 100.0, y + 50.0, -40.0 + 0.01 * x + 0.02 * y];
-                std::iter::repeat_n(c, per)
+                std::iter::repeat_n(c, TOUCHES)
             })
             .collect()
     }
 
     #[test]
     fn map_is_relative_to_the_reference_and_interpolates() {
-        let p = ProbeParams::default();
         let g = Grid::over([0.0, 0.0], [20.0, 10.0], 0.0, 5.0);
-        let m = Map::from_probes(g, &tilted(g, &p), &p, [100.0, 50.0], 0).unwrap();
+        let m = Map::from_probes(g, &tilted(g), [100.0, 50.0], 0).unwrap();
         assert_eq!(m.h[0], 0.0);
         for (x, y) in [(0.0, 0.0), (7.3, 2.1), (20.0, 10.0), (13.0, 9.99)] {
             assert!((m.at(x, y) - (0.01 * x + 0.02 * y)).abs() < 1e-9, "({x}, {y})");
@@ -350,25 +373,24 @@ mod tests {
 
     #[test]
     fn incomplete_or_shifted_probing_gives_no_map() {
-        let p = ProbeParams::default();
         let g = Grid::over([0.0, 0.0], [10.0, 10.0], 0.0, 5.0);
-        let mut c = tilted(g, &p);
+        let mut c = tilted(g);
         c.pop();
         assert!(
-            Map::from_probes(g, &c, &p, [100.0, 50.0], 0)
+            Map::from_probes(g, &c, [100.0, 50.0], 0)
                 .unwrap_err()
                 .contains("incomplète")
         );
-        let c = tilted(g, &p);
+        let c = tilted(g);
         assert!(
-            Map::from_probes(g, &c, &p, [100.0, 49.0], 0)
+            Map::from_probes(g, &c, [100.0, 49.0], 0)
                 .unwrap_err()
                 .contains("origine a bougé")
         );
-        let mut c = tilted(g, &p);
+        let mut c = tilted(g);
         c[7][2] += 1.5;
         assert!(
-            Map::from_probes(g, &c, &p, [100.0, 50.0], 0)
+            Map::from_probes(g, &c, [100.0, 50.0], 0)
                 .unwrap_err()
                 .contains("trop grand")
         );
@@ -376,11 +398,16 @@ mod tests {
 
     #[test]
     fn map_round_trips_through_json() {
-        let p = ProbeParams::default();
         let g = Grid::over([0.0, 0.0], [10.0, 10.0], 0.0, 5.0);
-        let m = Map::from_probes(g, &tilted(g, &p), &p, [100.0, 50.0], 1_765_000_000).unwrap();
+        let m = Map::from_probes(g, &tilted(g), [100.0, 50.0], 1_765_000_000).unwrap();
         let path = std::env::temp_dir().join(format!("cnc-carte-{}.json", std::process::id()));
         m.save(&path).unwrap();
+        assert_eq!(Map::load(&path), Some(m.clone()));
+        // A map saved before `feed` and `double` were dropped still loads.
+        let old = serde_json::to_string(&m)
+            .unwrap()
+            .replacen('{', r#"{"feed":20.0,"double":true,"#, 1);
+        std::fs::write(&path, old).unwrap();
         assert_eq!(Map::load(&path), Some(m));
         std::fs::write(&path, "{").unwrap();
         assert_eq!(Map::load(&path), None);

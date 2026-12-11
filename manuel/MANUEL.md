@@ -381,8 +381,10 @@ directement, sans plaque. Pour le bois ou le plastique, on surface la pièce à 
 1. Règle le **pas de la grille** (5 mm par défaut, de 3 à 10) et la **marge** autour de la
    zone de coupe (0,5 mm). L'écran affiche la zone, le nombre de points et la durée.
 2. **PALPER LA GRILLE**, main près de l'arrêt d'urgence. La machine :
-   - va au premier point (coin avant gauche de la zone) et y refait le **zéro Z sur le
-     cuivre** ;
+   - monte à Z5 au moins (ou reste plus haut), va au-dessus du premier point (coin avant
+     gauche de la zone), y **descend en palpant** jusqu'au cuivre et refait le **zéro Z sur
+     le cuivre**. Le trajet se fait à Z5 de l'ancien zéro : vérifie qu'aucune bride ne
+     dépasse cette hauteur ;
    - palpe chaque point deux fois (rapide puis lent), en serpentin ;
    - remonte à Z5 à la fin.
 3. Message « Carte prête » : la carte affiche ses hauteurs et l'écart. Au-delà de
@@ -404,8 +406,10 @@ réactive à la main après un redémarrage.
 
 Ne refais **pas** la grille : **Palpage** → plaque posée **n'importe où sur le PCB** →
 **LANCER LE PALPAGE Z**. L'écran règle le zéro en tenant compte de la hauteur du cuivre
-sous la plaque. Même chose pour **ZÉRO Z** au Tableau. Hors du PCB, ces deux boutons sont
-refusés tant qu'une carte existe.
+sous la plaque. Même chose pour **ZÉRO Z** au Tableau, et pour **ZÉRO XYZ** fait en X0 Y0.
+Hors du PCB, ces boutons sont refusés tant qu'une carte existe. En console et dans les
+macros, un zéro Z tapé à la main (G10 ou G92 avec Z, G92.1, G43.1) est refusé tant que la
+carte est valable : il ne tiendrait pas compte de la carte.
 
 ### Contrôle de planéité
 

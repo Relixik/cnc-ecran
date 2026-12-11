@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use crate::job::toolpath;
-use crate::leveling::heightmap::{self, Grid, LEVEL_LIMIT, Map, ProbeParams, SPREAD_WARN};
+use crate::leveling::heightmap::{self, Grid, LEVEL_LIMIT, Map, ProbeParams, SPREAD_WARN, TOUCHES};
 use crate::leveling::level::{self, Leveled};
 use crate::settings::{self, fmt_num};
 
@@ -20,7 +20,6 @@ pub enum RunKind {
 
 pub struct ProbeRun {
     pub kind: RunKind,
-    pub params: ProbeParams,
     pub contacts: Vec<[f64; 3]>,
     pub points: usize,
 }
@@ -48,6 +47,21 @@ pub fn surface_offset(a: &App) -> Result<f64, String> {
         return Err(OUTSIDE_MAP.into());
     }
     Ok(m.at(x, y))
+}
+
+/// `surface_offset` for a zero of X (`x`), Y (`y`) and Z here: 0 when zeroing X/Y moves the origin, since the map
+/// then no longer holds.
+pub fn zero_surface(a: &App, x: bool, y: bool) -> Result<f64, String> {
+    let w = a.wpos.unwrap_or_default().map(f64::from);
+    let wco = [
+        a.wco.x + if x { w[0] } else { 0.0 },
+        a.wco.y + if y { w[1] } else { 0.0 },
+    ];
+    if valid_map(a).is_some_and(|m| m.matches(wco)) {
+        surface_offset(a)
+    } else {
+        Ok(0.0)
+    }
 }
 
 /// Cutting zone of the loaded program, widened by the margin.
@@ -78,7 +92,7 @@ fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> R
         .fold([f64::MIN; 2], |m, q| [m[0].max(q[0]), m[1].max(q[1])]);
     let bounds = (
         [lo[0] as f32, lo[1] as f32, -p.depth as f32],
-        [hi[0] as f32, hi[1] as f32, 5.0_f32.max(w[2])],
+        [hi[0] as f32, hi[1] as f32, (p.safe as f32).max(w[2])],
     );
     let problem = limits_text(&travel(a), Some(bounds));
     if !problem.is_empty() {
@@ -90,15 +104,13 @@ fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> R
 /// Starts the grid probing: the old map goes, since the probing sets Z0 on the new reference point.
 pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
     let g = grid(a)?;
-    let params = ProbeParams::default();
     let points: Vec<[f64; 2]> = g.order().into_iter().map(|(i, j)| g.point(i, j)).collect();
-    let prog = program(a, &points, &params, true)?;
+    let prog = program(a, &points, &ProbeParams::default(), true)?;
     a.map = None;
     a.level_on = false;
     let _ = std::fs::remove_file(map_path());
     a.probe_run = Some(ProbeRun {
         kind: RunKind::Grid(g),
-        params,
         contacts: Vec::new(),
         points: points.len(),
     });
@@ -109,12 +121,10 @@ pub fn start_flatness(a: &mut App) -> Result<Vec<String>, String> {
     let (lo, hi) = zone(a)?;
     let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     let points = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]], mid];
-    let params = ProbeParams::default();
-    let prog = program(a, &points, &params, false)?;
+    let prog = program(a, &points, &ProbeParams::default(), false)?;
     a.flat_text = String::new();
     a.probe_run = Some(ProbeRun {
         kind: RunKind::Flatness,
-        params,
         contacts: Vec::new(),
         points: points.len(),
     });
@@ -146,9 +156,9 @@ pub fn finish(a: &mut App, end: Result<(), String>) -> (String, bool) {
         };
         return (format!("{what} interrompu : {why}.{after}"), true);
     }
-    let per = if run.params.double { 2 } else { 1 };
+    let per = TOUCHES;
     match run.kind {
-        RunKind::Grid(g) => match Map::from_probes(g, &run.contacts, &run.params, [a.wco.x, a.wco.y], unix_now()) {
+        RunKind::Grid(g) => match Map::from_probes(g, &run.contacts, [a.wco.x, a.wco.y], unix_now()) {
             Ok(m) => {
                 let saved = m.save(&map_path());
                 let warn = m.spread() > SPREAD_WARN;
@@ -272,10 +282,9 @@ pub fn panel(a: &App) -> Panel {
     };
     let run = match &a.probe_run {
         Some(r) => {
-            let per = if r.params.double { 2 } else { 1 };
             format!(
                 "Palpage : point {} / {}",
-                (r.contacts.len() / per + 1).min(r.points),
+                (r.contacts.len() / TOUCHES + 1).min(r.points),
                 r.points
             )
         }
