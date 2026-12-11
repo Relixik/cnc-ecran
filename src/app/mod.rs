@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use slint::VecModel;
 
 use crate::actions::JogGuard;
-use crate::job::history;
 use crate::job::toolpath::{Renderer, Toolpath, View};
+use crate::job::{gcode, history};
 use crate::leveling::heightmap;
 use crate::machine::grbl::Pos;
 use crate::machine::link::Cmd;
@@ -84,6 +84,7 @@ pub(super) struct App {
     job_path: Option<PathBuf>,
     /// Usinage en cours : première ligne du programme exécutée (reprise), et lignes du programme acquittées.
     job_first: usize,
+    /// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise et de l'autonivelage).
     sent_line: usize,
     /// Carte de hauteurs du PCB (autonivelage), appliquée seulement si `level_on`.
     map: Option<heightmap::Map>,
@@ -96,8 +97,12 @@ pub(super) struct App {
     cut_zone: Option<([f64; 2], [f64; 2])>,
     /// Repères (G54…G59) choisis par le programme chargé.
     prog_wcs: Vec<String>,
+    /// Déplacements en cotes machine (G53, G28, G30) du programme chargé.
+    prog_machine: Vec<gcode::MachineMove>,
     /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
     wcs: String,
+    /// Repère actif avant un redémarrage de GRBL, quand ce n'était pas G54 ; vidé quand l'utilisateur choisit un repère.
+    wcs_lost: String,
     /// Ligne proposée pour une reprise (index à partir de 0).
     resume_hint: Option<usize>,
     /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
@@ -130,6 +135,10 @@ pub(super) struct App {
     history_rev: u64,
     /// Coupe-circuit des déplacements continus lancés depuis le web.
     jog_guard: JogGuard,
+    /// Dernier jog envoyé : quand, et sa cible en repère pièce (un jog suivant part de là, voir `jog_from`).
+    jog_target: Option<(Instant, [f64; 3])>,
+    /// Jog annulé, pas encore vu à l'arrêt : la position lue est périmée (voir `jog_report`).
+    jog_cancel: Option<Instant>,
     /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
     job_started_at: u64,
     stop_requested: bool,
@@ -152,6 +161,8 @@ pub(super) struct App {
     limit_alarm: bool,
     /// Message d'accueil reçu, premier état pas encore lu : une carte qui démarre en alarme a perdu sa position.
     after_boot: bool,
+    /// Options de compilation lues avec `$I` (`H` : `$HZ` possible, `Z` : origine forcée à 0) ; `None` avant.
+    build_opts: Option<String>,
 }
 
 /// Ce que l'écran sait de la course machine, en repère pièce.
@@ -198,7 +209,8 @@ impl App {
             path_env: None,
             exec_seg: 0,
             job_warning: String::new(),
-            rates: [3000.0, 3000.0, 1000.0],
+            // Vitesse max annoncée de la 4040-PRO MAX, en attendant `$110`-`$112`.
+            rates: [2000.0, 2000.0, 1000.0],
             accel: [300.0, 300.0, 300.0],
             est: Vec::new(),
             job_summary: String::new(),
@@ -212,7 +224,9 @@ impl App {
             flat_text: String::new(),
             cut_zone: None,
             prog_wcs: Vec::new(),
+            prog_machine: Vec::new(),
             wcs: String::new(),
+            wcs_lost: String::new(),
             resume_hint: None,
             pending_resume: load_resume(),
             last_resume_save: (Instant::now(), usize::MAX),
@@ -229,6 +243,8 @@ impl App {
             files_rev: 0,
             history_rev: 0,
             jog_guard: JogGuard::default(),
+            jog_target: None,
+            jog_cancel: None,
             job_started_at: 0,
             stop_requested: false,
             job_starting: false,
@@ -240,7 +256,13 @@ impl App {
             homing: false,
             limit_alarm: false,
             after_boot: false,
+            build_opts: None,
         }
+    }
+
+    /// Option de compilation listée par `$I` ; faux tant qu'elle n'est pas lue.
+    pub(super) fn build_opt(&self, letter: char) -> bool {
+        self.build_opts.as_deref().is_some_and(|o| o.contains(letter))
     }
 
     /// Lance le serveur web, affiche l'usinage interrompu et les réglages enregistrés.

@@ -53,10 +53,15 @@ pub enum Line {
     Feedback(String),
     /// Réglage `$100=800.000`
     Setting(u32, String),
+    /// Ligne de démarrage `$N0=G54` (réponse à `$N`) : G-code après le `=`, vide si la ligne n'est pas utilisée.
+    Startup(u32, String),
     /// `[PRB:x,y,z:1]` : contact en coordonnées machine, et s'il a touché.
     Probe([f64; 3], bool),
     /// `[GC:G0 G54 …]` : mots de l'état modal.
     Modal(Vec<String>),
+    /// `[OPT:VZH,15,128]` (réponse à `$I`) : lettres des options de compilation, et taille du tampon de réception
+    /// quand la carte la donne.
+    Options(String, Option<usize>),
     Other(String),
 }
 
@@ -136,14 +141,24 @@ pub fn parse_line(raw: &str) -> Line {
     if let Some(gc) = s.strip_prefix("[GC:").and_then(|g| g.strip_suffix(']')) {
         return Line::Modal(gc.split_whitespace().map(String::from).collect());
     }
+    if let Some(opt) = s.strip_prefix("[OPT:").and_then(|o| o.strip_suffix(']')) {
+        let mut fields = opt.split(',');
+        let letters = fields.next().unwrap_or_default();
+        let rx_buffer = fields.nth(1).and_then(|n| n.trim().parse().ok());
+        return Line::Options(letters.to_string(), rx_buffer);
+    }
     if s.starts_with('[') {
         return Line::Feedback(s.to_string());
     }
     if let Some(rest) = s.strip_prefix('$')
         && let Some((k, v)) = rest.split_once('=')
-        && let Ok(n) = k.parse()
     {
-        return Line::Setting(n, v.to_string());
+        if let Ok(n) = k.parse() {
+            return Line::Setting(n, v.to_string());
+        }
+        if let Some(Ok(n)) = k.strip_prefix('N').map(str::parse) {
+            return Line::Startup(n, v.to_string());
+        }
     }
     Line::Other(s.to_string())
 }
@@ -171,6 +186,14 @@ pub fn forbidden_char_line(text: &str) -> Option<usize> {
     text.lines()
         .enumerate()
         .find_map(|(i, l)| clean_gcode_line(l).filter(|c| forbidden_char(c)).map(|_| i + 1))
+}
+
+/// First line (file numbering) holding a GRBL system command (`$H`, `$X`, `$J=`…): in a job it would bypass the
+/// guards, and `$H` leaves GRBL silent past the link watchdog.
+pub fn system_command_line(text: &str) -> Option<usize> {
+    text.lines()
+        .enumerate()
+        .find_map(|(i, l)| clean_gcode_line(l).filter(|c| c.starts_with('$')).map(|_| i + 1))
 }
 
 /// Retire commentaires et espaces d'une ligne de G-code. Renvoie None si la ligne est vide.
@@ -243,6 +266,7 @@ pub fn alarm_text(n: u32) -> String {
         7 => "Origine : porte ouverte pendant la prise d'origine",
         8 => "Origine : impossible de dégager le fin de course",
         9 => "Origine : fin de course introuvable",
+        10 => "Origine : second fin de course de l'axe double introuvable",
         _ => "",
     };
     if t.is_empty() {
@@ -262,7 +286,7 @@ pub fn error_text(n: u32) -> String {
         6 => "impulsion de pas trop courte (3 µs minimum)",
         7 => "lecture de l'EEPROM impossible : réglages remis par défaut",
         8 => "commande refusée : la machine n'est pas au repos",
-        9 => "verrouillé par une alarme : faire l'origine ou débloquer",
+        9 => "G-code bloqué pendant une alarme (faire l'origine ou débloquer) ou un déplacement manuel en cours",
         10 => "limites logicielles impossibles sans prise d'origine",
         11 => "ligne trop longue (79 caractères au maximum)",
         12 => "réglage refusé : vitesse de pas trop élevée",
@@ -321,6 +345,15 @@ mod tests {
         );
     }
 
+    /// `$I` lists the compile options: `H` single-axis homing (`$HZ`), `Z` origin forced to 0 after homing.
+    #[test]
+    fn build_options_are_read() {
+        assert_eq!(parse_line("[OPT:VZH,15,128]"), Line::Options("VZH".into(), Some(128)));
+        assert_eq!(parse_line("[OPT:V,15,64]"), Line::Options("V".into(), Some(64)));
+        assert_eq!(parse_line("[OPT:]"), Line::Options(String::new(), None));
+        assert!(matches!(parse_line("[VER:1.1h.20190825:]"), Line::Feedback(_)));
+    }
+
     #[test]
     fn status_mpos_wco() {
         let l = parse_line("<Idle|MPos:1.000,-2.500,3.250|FS:0,0|WCO:0.000,1.000,2.000>");
@@ -376,10 +409,12 @@ mod tests {
         for n in (1..=38).filter(|n| ![18, 19].contains(n)) {
             assert!(error_text(n).contains(" : "), "error:{n}");
         }
-        for n in 1..=9 {
+        for n in 1..=10 {
             assert!(alarm_text(n).contains(" : "), "ALARM:{n}");
         }
         assert!(error_text(24).contains("axes"), "{}", error_text(24));
+        // GRBL also locks G-code out during a jog (protocol.c: STATE_ALARM | STATE_JOG).
+        assert!(error_text(9).contains("déplacement manuel"), "{}", error_text(9));
     }
 
     #[test]
@@ -405,5 +440,13 @@ mod tests {
         ] {
             assert_eq!(forbidden_char_line(example), None);
         }
+    }
+
+    /// A `$` line streamed as part of a job bypasses the guards, and `$H` silences GRBL past the link watchdog.
+    #[test]
+    fn system_commands_in_a_file_are_found_with_their_line() {
+        assert_eq!(system_command_line("G21\n(voir $H)\nG0 X1 ; $X\n"), None);
+        assert_eq!(system_command_line("G21\n\n $H\nG0 X1\n"), Some(3));
+        assert_eq!(system_command_line("$J=G91X1F100"), Some(1));
     }
 }

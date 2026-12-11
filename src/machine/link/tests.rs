@@ -22,7 +22,12 @@ fn sim_worker(opts: SimOptions) -> (Worker, Receiver<Ev>, SimLogRef) {
     run_for(&mut w, Duration::from_millis(50));
     w.handle_cmd(Cmd::Send(format!("G53G0X100Y100Z{STOCK_TOP}")));
     w.handle_cmd(Cmd::Send("G10L20P1X0Y0Z0".into()));
-    run_for(&mut w, Duration::from_millis(100));
+    // GRBL refuses `$` commands while moving: the test starts with the machine at rest.
+    let t = Instant::now();
+    while w.last_status.as_ref().is_none_or(|s| s.state != "Idle") || !w.pending.is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(5), "setup move never ended");
+        w.pump().unwrap();
+    }
     *log.lock().unwrap() = Default::default();
     rx.try_iter().for_each(drop);
     (w, rx, log)
@@ -131,11 +136,13 @@ fn job_done_only_when_motion_finished() {
 
 #[test]
 fn m6_detection() {
-    assert_eq!(strip_m6("T2M6"), Some(("T2".into(), Some(2))));
-    assert_eq!(strip_m6("M06T3"), Some(("T3".into(), Some(3))));
-    assert_eq!(strip_m6("G0Z10M6"), Some(("G0Z10".into(), None)));
+    assert_eq!(strip_m6("T2M6"), Some("T2".into()));
+    assert_eq!(strip_m6("M06T3"), Some("T3".into()));
+    assert_eq!(strip_m6("G0Z10M6"), Some("G0Z10".into()));
+    assert_eq!(strip_m6("M6.0"), Some(String::new()));
     assert_eq!(strip_m6("M3S1000"), None);
     assert_eq!(strip_m6("G1X60Y6"), None);
+    assert_eq!(strip_m6("M60"), None);
 }
 
 /// M6 : arrêt de l'envoi, suspension une fois immobile, commandes manuelles
@@ -159,7 +166,9 @@ fn tool_change_suspends_and_resumes() {
     w.handle_cmd(Cmd::Send("$J=G91X1F3000".into()));
     run_for(&mut w, Duration::from_millis(300));
     assert!(w.user_q.is_empty());
-    w.handle_cmd(Cmd::ResumeJob);
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
     run_for(&mut w, Duration::from_millis(5000));
     let evs: Vec<Ev> = rx.try_iter().collect();
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "usinage non terminé");
@@ -171,6 +180,25 @@ fn tool_change_suspends_and_resumes() {
         })
         .collect();
     assert!(sent.contains(&"M3S12000".to_string()), "broche non relancée : {sent:?}");
+}
+
+/// Many posts write `T2` on its own line before `M6`: the banner still names the tool.
+#[test]
+fn tool_number_on_its_own_line_is_shown() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        vec!["T2".to_string(), "M6".to_string(), "G0X1".to_string()].into(),
+    ));
+    w.pump().unwrap();
+    port.answer("ok\r\nok\r\n");
+    port.answer(IDLE);
+    w.pump().unwrap();
+    port.answer(IDLE);
+    w.pump().unwrap();
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e, Ev::ToolChange { tool: Some(2), line: 2 }))
+    );
 }
 
 /// STOP pendant un mouvement : pause, puis reset une fois arrêté, sans alarme.
@@ -281,7 +309,9 @@ fn tool_change_restores_the_program_modal_state() {
         w.handle_cmd(Cmd::Send(l.into()));
     }
     run_for(&mut w, Duration::from_millis(300));
-    w.handle_cmd(Cmd::ResumeJob);
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
     let evs = run_job(&mut w, &rx, Duration::from_secs(5));
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
     let l = log.lock().unwrap();
@@ -290,6 +320,63 @@ fn tool_change_restores_the_program_modal_state() {
         after.iter().all(|m| !m.rapid && m.feed == 100.0),
         "après le changement d'outil : {after:?}"
     );
+}
+
+/// After the probe the tool sits a few mm above the stock where the user probed; the next program line is often
+/// a rapid X/Y move. REPRENDRE raises Z first, before the modal state and the spindle.
+#[test]
+fn resume_after_tool_change_raises_z_first() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G21G90", "T2M6", "G0X50Y50"].map(String::from).to_vec().into(),
+    ));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    port.answer(IDLE);
+    w.pump().unwrap();
+    port.answer(IDLE);
+    w.pump().unwrap();
+    assert!(w.job.as_ref().unwrap().suspended);
+    // The M5 of the suspension.
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    let before = port.lines().len();
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
+    w.pump().unwrap();
+    let sent = port.lines();
+    assert_eq!(sent.get(before).map(String::as_str), Some("G53 G0 Z-1"), "{sent:?}");
+}
+
+/// A program without G54…G59, started in G55: REPRENDRE after M6 must not switch to G54.
+#[test]
+fn resume_after_tool_change_keeps_the_work_system() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G21G90", "G1Z-1F100", "T2M6", "G1X50"]
+            .map(String::from)
+            .to_vec()
+            .into(),
+    ));
+    w.pump().unwrap();
+    port.answer("ok\r\nok\r\n");
+    port.answer(IDLE);
+    w.pump().unwrap();
+    port.answer(IDLE);
+    w.pump().unwrap();
+    assert!(w.job.as_ref().unwrap().suspended);
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
+    // The M5 of the suspension, then the raise.
+    for _ in 0..3 {
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+    }
+    let sent = port.lines();
+    assert!(sent.iter().any(|l| l == "G21 G90 G17 G1 F100"), "{sent:?}");
+    assert!(!sent.iter().any(|l| l.contains("G54")), "{sent:?}");
 }
 
 /// An error after a resume names the program's line, not the index in the resume list.
@@ -478,7 +565,7 @@ impl ScriptPort {
         let sent = self.sent.lock().unwrap();
         let text: String = sent
             .iter()
-            .filter(|&&b| b != b'?' && b < 0x80)
+            .filter(|&&b| !matches!(b, b'?' | b'!' | b'~' | rt::RESET) && b < 0x80)
             .map(|&b| b as char)
             .collect();
         text.split('\n').filter(|l| !l.is_empty()).map(str::to_string).collect()
@@ -494,6 +581,8 @@ fn script_worker() -> (Worker, Receiver<Ev>, ScriptPort) {
     let mut w = Worker::new(tx);
     let port = ScriptPort::default();
     w.port = Some(Box::new(port.clone()));
+    // An established link: the settings were read, an Idle report does not ask for them.
+    w.config_seen = true;
     (w, rx, port)
 }
 
@@ -533,11 +622,111 @@ fn stop_after_an_alarm_resets_at_once() {
     assert!(w.stopping.is_none());
 }
 
+/// GRBL ignores `!` and `?` during a homing cycle: STOP resets at once instead of after the 5 s fallback. The
+/// position is not known yet, so the reset loses nothing.
+#[test]
+fn stop_during_homing_resets_at_once() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$H".into()));
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Stop);
+    assert!(
+        port.sent.lock().unwrap().contains(&rt::RESET),
+        "reset attendu pendant la prise d'origine"
+    );
+    assert!(w.stopping.is_none());
+}
+
+/// A press and a release handled in the same loop turn: the jog cancel byte would reach GRBL before the queued
+/// `$J=` line, be ignored (not in the Jog state yet), and the full jog would then run with nobody holding it.
+#[test]
+fn jog_cancel_drops_queued_jogs() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$J=G91 G21 X266 F2000".into()));
+    w.handle_cmd(Cmd::Realtime(rt::JOG_CANCEL));
+    w.pump().unwrap();
+    assert!(
+        !port.lines().iter().any(|l| l.starts_with("$J=")),
+        "jog envoyé après son annulation : {:?}",
+        port.lines()
+    );
+}
+
+/// The release comes while the `$J=` is written but not read yet (GRBL busy printing `$$`): GRBL ignores 0x85 outside
+/// the Jog state, then runs the whole jog with nobody holding it. The cancel goes again once the jog is planned.
+#[test]
+fn jog_cancel_waits_for_a_jog_not_read_yet() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$J=G91X100F1000".into()));
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Realtime(rt::JOG_CANCEL));
+    w.pump().unwrap();
+    let before = port.sent.lock().unwrap().len();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    let sent = port.sent.lock().unwrap().clone();
+    assert!(sent[before..].contains(&rt::JOG_CANCEL), "no cancel after the jog's ok");
+}
+
+/// DÉCONNECTER while someone holds a continuous jog: once the port is closed, the release goes nowhere and GRBL
+/// would run the whole jog. The link cancels it before letting go.
+#[test]
+fn disconnect_cancels_a_running_jog() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$J=G91X266F2000".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    let before = port.sent.lock().unwrap().len();
+    w.handle_cmd(Cmd::Disconnect);
+    assert!(w.port.is_none());
+    let sent = port.sent.lock().unwrap().clone();
+    assert!(sent[before..].contains(&rt::JOG_CANCEL), "no jog cancel on disconnect");
+}
+
+/// A link declared lost mid-job asks for a feed hold before letting go: a board that does not reset on port open
+/// would otherwise run its buffered lines with nobody watching. Outside a job, nothing is sent (a hold in Idle
+/// would leave GRBL paused).
+#[test]
+fn lost_link_holds_a_running_job() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(vec!["G1X100F1000".to_string()].into()));
+    w.pump().unwrap();
+    w.close(Some("GRBL ne répond plus".into()));
+    assert!(port.sent.lock().unwrap().contains(&rt::HOLD), "pause attendue");
+
+    let (mut w, _rx, port) = script_worker();
+    w.close(Some("GRBL ne répond plus".into()));
+    assert!(!port.sent.lock().unwrap().contains(&rt::HOLD), "pause hors usinage");
+}
+
+/// `$#` ends with the last probe since power-up (`[PRB:…]`): only a G38 line in flight makes it a probe result.
+#[test]
+fn probe_line_of_a_parameter_report_is_not_a_probe() {
+    let probes = |rx: &Receiver<Ev>| rx.try_iter().filter(|e| matches!(e, Ev::Probe(..))).count();
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$#".into()));
+    w.pump().unwrap();
+    port.answer("[G54:0.000,0.000,0.000]\r\n[PRB:1.000,2.000,-3.000:1]\r\nok\r\n");
+    w.pump().unwrap();
+    assert_eq!(probes(&rx), 0, "$# pris pour un palpage");
+
+    w.handle_cmd(Cmd::Send("G91".into()));
+    w.handle_cmd(Cmd::Send("G38.2 Z-10 F100".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    port.answer("[PRB:1.000,2.000,-3.000:1]\r\nok\r\n");
+    w.pump().unwrap();
+    assert_eq!(probes(&rx), 1);
+}
+
 /// RESET right after PAUSE (the machine still braking, Hold:1) would raise ALARM:3: the reset waits for Hold:0.
 #[test]
 fn stop_while_braking_waits_for_the_hold_to_complete() {
     let (mut w, _rx, port) = script_worker();
     w.handle_cmd(Cmd::Stop);
+    settle_stop(&mut w);
     port.answer("<Hold:1|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
     w.pump().unwrap();
     assert!(
@@ -662,6 +851,8 @@ fn error_9_after_an_alarm_is_not_reported() {
 #[test]
 fn grbl_answers_come_as_typed_events() {
     let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("G38.2Z-10F20".into()));
+    w.pump().unwrap();
     port.answer("$130=400.000\r\n[PRB:1.000,2.000,-3.000:1]\r\n[GC:G0 G55 M3]\r\nGrbl 1.1h ['$' for help]\r\n");
     w.pump().unwrap();
     let evs: Vec<Ev> = rx.try_iter().collect();
@@ -690,23 +881,52 @@ fn grbl_answers_come_as_typed_events() {
     assert!(console.contains(&"[PRB:1.000,2.000,-3.000:1]"), "{console:?}");
 }
 
-/// GRBL answers `ok` to the empty resync line sent on connect: that `ok` must not be taken for the answer to
-/// `$G`, else every later answer is one line early (a `$H` reported done while homing).
+/// The build options (`$I`) are asked on connect with the settings: they tell whether `$HZ` exists and where
+/// the homing switches sit in machine coordinates.
 #[test]
-fn resync_line_answer_is_counted() {
+fn build_options_are_asked_on_connect_and_published() {
+    let (tx, rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    for answer in [WELCOME, "ok\r\n", "ok\r\n"] {
+        port.answer(answer);
+        w.pump().unwrap();
+    }
+    assert!(port.lines().contains(&"$I".to_string()), "{:?}", port.lines());
+    port.answer("[VER:1.1h.20190825:]\r\n[OPT:VZ,15,128]\r\nok\r\n");
+    w.pump().unwrap();
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::Options(o) if o == "VZ")));
+}
+
+const WELCOME: &str = "\r\nGrbl 1.1h ['$' for help]\r\n";
+
+/// A board busy right after its welcome (startup lines `$N` moving it) answers error:8 to `$$` and `$I`. They are
+/// asked again once it is Idle, else the travel stays unknown and START is refused.
+#[test]
+fn settings_refused_by_a_busy_board_are_asked_again_once_idle() {
     let (tx, _rx) = mpsc::channel();
     let mut w = Worker::new(tx);
     let port = ScriptPort::default();
     w.attach(Box::new(port.clone()), "test");
-    w.pump().unwrap();
-    assert_eq!(port.lines(), ["$G", "$$"]);
-    port.answer("ok\r\n");
-    w.pump().unwrap();
-    assert_eq!(
-        w.user_sent.front().map(String::as_str),
-        Some("$G"),
-        "ok de la ligne vide pris pour $G"
-    );
+    for answer in [
+        WELCOME,
+        "[GC:G0 G54 G17 G21 G90 G94 M5 M9 T0 F0 S0]\r\nok\r\n",
+        "error:8\r\n",
+        "error:8\r\n",
+        "error:8\r\n",
+        "<Run|MPos:0.000,0.000,0.000|FS:500,0>\r\n",
+    ] {
+        port.answer(answer);
+        w.pump().unwrap();
+    }
+    assert_eq!(port.lines(), ["$G", "$$", "$I", "$N"], "réglages redemandés en Run");
+    for answer in [IDLE, "ok\r\n", "ok\r\n", "ok\r\n", "ok\r\n"] {
+        port.answer(answer);
+        w.pump().unwrap();
+    }
+    let asked = |q: &str| port.lines().iter().filter(|l| *l == q).count();
+    assert_eq!((asked("$$"), asked("$I")), (2, 2), "{:?}", port.lines());
 }
 
 /// The board reboots on its own (brown-out, USB) while a macro still has lines queued: they were meant for the
@@ -714,28 +934,501 @@ fn resync_line_answer_is_counted() {
 #[test]
 fn queued_manual_lines_are_dropped_on_a_reboot() {
     let (mut w, _rx, port) = script_worker();
-    // 58 + 59 bytes fill the 127-byte buffer: the third line waits.
-    let (a, b) = (
-        format!("G1X1.{}F100", "0".repeat(48)),
-        format!("G0Y2.{}", "0".repeat(53)),
-    );
-    let c = format!("G91G0Z5.{}", "0".repeat(20));
-    for l in [&a, &b, &c] {
-        w.handle_cmd(Cmd::Send(l.clone()));
+    for l in ["G1X1F100", "G0Y2", "G91G0Z5"] {
+        w.handle_cmd(Cmd::Send(l.into()));
     }
     w.pump().unwrap();
-    assert_eq!(
-        port.lines(),
-        [a.clone(), b.clone()],
-        "la troisième ligne doit attendre de la place"
-    );
+    assert_eq!(port.lines(), ["G1X1F100"], "one manual line at a time");
     port.answer("\r\nGrbl 1.1h ['$' for help]\r\n");
     w.pump().unwrap();
     assert!(
-        !port.lines().contains(&c),
+        !port.lines().iter().any(|l| l == "G0Y2" || l == "G91G0Z5"),
         "ligne de la macro envoyée après le redémarrage"
     );
     assert!(port.lines().contains(&"$G".to_string()), "état modal pas relu");
+}
+
+/// STOP then START at once (both hands, or the screen and the web): the new job would leave right behind the
+/// reset, run on the board, and be dropped by the link on the welcome. The start is refused until the stop is over.
+#[test]
+fn start_during_a_stop_is_refused() {
+    let (mut w, rx, log) = sim_worker(fast());
+    let job = ["G0X10", "T2M6", "G0X20"].map(String::from).to_vec();
+    w.handle_cmd(Cmd::StartJob(job.into()));
+    let t = Instant::now();
+    while !rx.try_iter().any(|e| matches!(e, Ev::ToolChange { .. })) {
+        assert!(t.elapsed() < Duration::from_secs(2), "no tool change");
+        w.pump().unwrap();
+    }
+    w.handle_cmd(Cmd::Stop);
+    log.lock().unwrap().moves.clear();
+    w.handle_cmd(Cmd::StartJob(vec!["G0X80".to_string()].into()));
+    run_for(&mut w, Duration::from_millis(500));
+    assert_eq!(log.lock().unwrap().moves, [], "the board moved after STOP");
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::JobRefused(_))));
+}
+
+/// GRBL empties its receive buffer when the reset starts, then runs whatever comes next: until its welcome, a line
+/// would run on a board the link already forgot about.
+#[test]
+fn no_line_leaves_between_a_reset_and_the_welcome() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    settle_stop(&mut w);
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET));
+    // The first Idle report asks for the settings, not yet read.
+    port.answer("<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert_eq!(port.lines(), Vec::<String>::new(), "line sent before the welcome");
+    port.answer("\r\nGrbl 1.1h ['$' for help]\r\n");
+    w.pump().unwrap();
+    assert!(port.lines().contains(&"$G".to_string()), "{:?}", port.lines());
+}
+
+/// The cable is pulled while `G1X10F500` is half written, on a board that does not reset when the port opens: GRBL
+/// keeps the half line. A newline from the link would end it, and the board would cut to X10 through the stock.
+#[test]
+fn half_line_left_by_a_lost_link_is_not_run() {
+    let log = SimLogRef::default();
+    let mut sim = Sim::with(fast(), Some(log.clone()));
+    // Its welcome went to the previous connection.
+    let mut buf = [0u8; 256];
+    while sim.read(&mut buf).is_ok() {}
+    sim.write_all(b"G1X10F500").unwrap();
+    let (tx, rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    w.attach(Box::new(sim), "test");
+    run_for(&mut w, Duration::from_millis(300));
+    assert_eq!(log.lock().unwrap().moves, [], "half line run");
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::Setting(..))), "settings not read");
+}
+
+/// A board found in Hold after a lost link still holds the old job's lines (GRBL reads none in Hold): `~` would run
+/// them, and their `ok`s would be taken for the answers to new lines (a `$H` reported done before it starts).
+#[test]
+fn board_found_in_hold_is_reset_before_any_line() {
+    let (tx, rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("$H".into()));
+    w.handle_cmd(Cmd::Resume);
+    w.pump().unwrap();
+    port.answer("ok\r\nok\r\nok\r\nok\r\nok\r\n");
+    w.pump().unwrap();
+    assert!(
+        !rx.try_iter().any(|e| matches!(e, Ev::Homed { .. })),
+        "old ok taken for $H"
+    );
+    let sent = port.sent.lock().unwrap().clone();
+    assert!(sent.contains(&rt::RESET), "board in Hold not reset");
+    assert!(!sent.contains(&rt::RESUME), "old lines resumed");
+}
+
+/// A board found running (link lost mid-job, buffer still draining) must not be reset in motion (ALARM:3, position
+/// lost): the link waits for it to stop.
+#[test]
+fn board_found_running_is_reset_once_at_rest() {
+    let (tx, _rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    port.answer("<Run|MPos:5.000,0.000,0.000|FS:1000,0>\r\n");
+    w.pump().unwrap();
+    assert!(!port.sent.lock().unwrap().contains(&rt::RESET), "reset in motion");
+    assert_eq!(port.lines(), Vec::<String>::new());
+    port.answer("<Idle|MPos:9.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET));
+}
+
+/// GRBL answers `ok` to a `$H` that failed (ALARM:9, no switch found) or was stopped (ALARM:6): the alarm comes
+/// first, and the homing is not done.
+#[test]
+fn failed_homing_is_not_reported_done() {
+    let homed = |rx: &Receiver<Ev>| rx.try_iter().any(|e| matches!(e, Ev::Homed { .. }));
+    let (mut w, rx, _) = sim_worker(SimOptions {
+        homing_fails: true,
+        ..fast()
+    });
+    w.handle_cmd(Cmd::Send("$H".into()));
+    run_for(&mut w, Duration::from_millis(300));
+    assert!(!homed(&rx), "homing reported done after ALARM:9");
+
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$H".into()));
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Stop);
+    port.answer("ALARM:6\r\nok\r\n");
+    w.pump().unwrap();
+    assert!(!homed(&rx), "homing reported done after ALARM:6");
+}
+
+/// `[OPT:…,64]`: a board with a smaller receive buffer than GRBL's 128 bytes would lose bytes without a word. The
+/// link never keeps more in flight than the board says it holds.
+#[test]
+fn announced_receive_buffer_is_honoured() {
+    let (mut w, _rx, port) = script_worker();
+    port.answer("[OPT:V,15,64]\r\n");
+    w.pump().unwrap();
+    let job: Vec<String> = (1..=20).map(|i| format!("G1X{i}.00000F1000")).collect();
+    w.handle_cmd(Cmd::StartJob(job.into()));
+    w.pump().unwrap();
+    let sent: usize = port.lines().iter().map(|l| l.len() + 1).sum();
+    assert!(sent <= 63, "{sent} bytes in flight for a 64-byte buffer");
+}
+
+/// REPRISE right after STOP (both hands, or the other interface): a `~` reaching GRBL in Hold:0 before the reset
+/// restarts the aborted job's blocks, then the reset lands in motion (ALARM:3).
+#[test]
+fn resume_is_ignored_during_a_stop() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.handle_cmd(Cmd::Resume);
+    assert!(
+        !port.sent.lock().unwrap().contains(&rt::RESUME),
+        "~ sent during the stop"
+    );
+}
+
+/// A report already on its way when STOP sends `!` tells the state from before it: REPRISE then STOP within a poll,
+/// and a stale « Hold:0 » would reset a machine that restarted (ALARM:3). Only a report 150 ms after `!` counts.
+#[test]
+fn stop_waits_for_a_report_newer_than_its_hold() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(
+        !port.sent.lock().unwrap().contains(&rt::RESET),
+        "reset on a stale report"
+    );
+    settle_stop(&mut w);
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET));
+}
+
+/// `$X` then a manual move, then STOP before the next report: the last report still says Alarm, but the machine
+/// moves. Outside ALARM:1/2 GRBL answers `?`, so STOP goes through the hold like anywhere else.
+#[test]
+fn stop_after_an_ordinary_alarm_still_holds_first() {
+    let (mut w, _rx, port) = script_worker();
+    port.answer("<Alarm|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("$X".into()));
+    w.handle_cmd(Cmd::Send("G0X100".into()));
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Stop);
+    let sent = port.sent.lock().unwrap().clone();
+    let stop = sent.iter().rposition(|&b| b == b'\n').unwrap_or(0);
+    assert!(!sent[stop..].contains(&rt::RESET), "reset at once on a stale Alarm");
+    assert!(sent[stop..].contains(&rt::HOLD));
+}
+
+/// A board left in the ALARM:1/2 loop by a lost link answers nothing, not even `?`: without a reset the screen
+/// stays « connected » with no state at all.
+#[test]
+fn silent_board_on_connect_is_reset() {
+    let (tx, _rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    let t = Instant::now();
+    while t.elapsed() < CONNECT_SILENCE + Duration::from_millis(100) {
+        w.pump().unwrap();
+    }
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET), "silent board not reset");
+}
+
+/// A manual line during a stop or before the welcome cannot go out: the screen says so, else the user believes
+/// a zero was set.
+#[test]
+fn manual_line_during_a_stop_is_refused_aloud() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.handle_cmd(Cmd::Send("G10 L20 P0 Z0".into()));
+    let refused = rx
+        .try_iter()
+        .any(|e| matches!(e, Ev::LineRefused(m) if m.contains("G10 L20 P0 Z0")));
+    assert!(refused, "line dropped without a word");
+    w.pump().unwrap();
+    assert!(!port.lines().iter().any(|l| l.starts_with("G10")));
+}
+
+/// `$130=300` typed in MDI changes the travel the guards use: the settings are read again once GRBL took it.
+#[test]
+fn settings_are_read_again_after_a_write() {
+    let (mut w, _rx, port) = script_worker();
+    port.answer("$130=400.000\r\n");
+    w.pump().unwrap();
+    let asked = |p: &ScriptPort| p.lines().iter().filter(|l| *l == "$$").count();
+    w.handle_cmd(Cmd::Send("$130=300".into()));
+    w.pump().unwrap();
+    assert_eq!(asked(&port), 0);
+    // `$130=300`, then `$G`.
+    for _ in 0..2 {
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+    }
+    assert_eq!(asked(&port), 1, "{:?}", port.lines());
+}
+
+/// A manual line with a long comment fits GRBL once cleaned, but its raw text does not fit the 128-byte buffer: in
+/// Hold GRBL reads nothing, the newline is lost, and the next line merges with it (one answer for two lines).
+#[test]
+fn manual_lines_go_out_cleaned() {
+    let (mut w, _rx, log) = sim_worker(fast());
+    w.handle_cmd(Cmd::Pause);
+    run_for(&mut w, Duration::from_millis(50));
+    w.handle_cmd(Cmd::Send(format!("G0 X1 ({})", "x".repeat(140))));
+    run_for(&mut w, Duration::from_millis(100));
+    assert!(!log.lock().unwrap().overflow, "receive buffer overflowed");
+    w.handle_cmd(Cmd::Resume);
+    run_for(&mut w, Duration::from_millis(100));
+    assert_eq!(log.lock().unwrap().lines, ["G0X1"]);
+}
+
+/// A macro typed with a letter O for a zero: GRBL refuses its first line, and the rapid move written for after it
+/// must not run at the wrong height.
+#[test]
+fn a_refused_manual_line_cancels_the_rest_of_its_sequence() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("G0 Z1O".into()));
+    w.handle_cmd(Cmd::Send("G0 X0 Y0".into()));
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["G0Z1O"], "next line sent before the answer");
+    port.answer("error:20\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["G0Z1O"]);
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e, Ev::LineRefused(m) if m.contains("G0Z1O")))
+    );
+}
+
+/// Leaving check mode (`$C`), restoring defaults (`$RST=`) and a failed homing make GRBL reset itself: a line
+/// written before its welcome would run on the fresh board, and its answer be counted for another line.
+#[test]
+fn resets_made_by_grbl_are_waited_for() {
+    for (line, answer) in [
+        ("$C", "[MSG:Disabled]\r\nok\r\n"),
+        ("$RST=$", "[MSG:Restoring defaults]\r\nok\r\n"),
+        ("$H", "ALARM:9\r\nok\r\n"),
+    ] {
+        let (mut w, _rx, port) = script_worker();
+        port.answer("<Check|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+        w.pump().unwrap();
+        w.handle_cmd(Cmd::Send(line.into()));
+        w.pump().unwrap();
+        port.answer(answer);
+        w.pump().unwrap();
+        w.handle_cmd(Cmd::Send("G0X1".into()));
+        w.pump().unwrap();
+        assert_eq!(port.lines(), [line], "line sent before the welcome");
+        port.answer(WELCOME);
+        w.pump().unwrap();
+        assert!(!w.restarting(), "{line}: welcome not taken");
+    }
+}
+
+/// GRBL answers `?` between the `ok` of a move and the start of its cycle: that one « Idle » comes while the rapid
+/// is about to leave. The end of the job waits for a second one.
+#[test]
+fn one_idle_report_right_after_the_last_ok_does_not_end_the_job() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(vec!["G0X1".to_string()].into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    port.answer(IDLE);
+    w.pump().unwrap();
+    assert!(!rx.try_iter().any(|e| matches!(e, Ev::JobDone)), "done before the move");
+    port.answer(IDLE);
+    w.pump().unwrap();
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::JobDone)));
+}
+
+/// DÉCONNECTER right after STOP: closing the port before the reset leaves the board in Hold with the aborted job's
+/// lines, which any `~` would run. The link finishes the stop, then closes.
+#[test]
+fn disconnect_during_a_stop_waits_for_the_reset() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.handle_cmd(Cmd::Disconnect);
+    assert!(w.port.is_some(), "port closed before the reset");
+    settle_stop(&mut w);
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET));
+    assert!(w.port.is_none());
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::Disconnected(None))));
+}
+
+/// Wrong port or wrong speed: bytes come, but never a status report nor a welcome. The link gives up with a
+/// message instead of staying « connected » with no state.
+#[test]
+fn a_board_that_never_answers_closes_the_link() {
+    let (tx, _rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.connect_limit = Duration::from_millis(100);
+    w.attach(Box::new(port.clone()), "test");
+    let t = Instant::now();
+    let err = loop {
+        port.answer("\u{7f}\u{1}x\r\n");
+        if let Err(e) = w.pump() {
+            break e;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "link kept open");
+    };
+    assert!(err.to_string().contains("ne répond pas"), "{err}");
+}
+
+/// A board that welcomes, then goes silent before its first status report, is watched too.
+#[test]
+fn silence_right_after_the_welcome_closes_the_link() {
+    let (mut w, _rx, port) = script_worker();
+    w.silence_limit = Duration::from_millis(50);
+    port.answer(WELCOME);
+    w.pump().unwrap();
+    let t = Instant::now();
+    while w.pump().is_ok() {
+        assert!(t.elapsed() < Duration::from_secs(1), "silence not seen");
+    }
+}
+
+/// Before the first welcome nothing is being stopped: the refusal says what is really going on.
+#[test]
+fn refusal_before_the_welcome_does_not_speak_of_a_stop() {
+    let (tx, rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    w.attach(Box::new(ScriptPort::default()), "test");
+    w.handle_cmd(Cmd::Send("G0X1".into()));
+    let why = rx.try_iter().find_map(|e| match e {
+        Ev::LineRefused(m) => Some(m),
+        _ => None,
+    });
+    assert!(why.as_deref().is_some_and(|m| !m.contains("arrêt")), "{why:?}");
+}
+
+/// Commands the link cannot carry out say so: a manual line during a job (REPRENDRE on the screen, then a zero
+/// from the web judged on the suspended state), a second start, an empty job, REPRISE during a stop.
+#[test]
+fn commands_dropped_by_the_link_are_reported() {
+    let refusals = |rx: &Receiver<Ev>| {
+        rx.try_iter()
+            .filter(|e| matches!(e, Ev::LineRefused(_) | Ev::JobRefused(_)))
+            .count()
+    };
+    let (mut w, rx, _port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(vec!["G0X1".to_string()].into()));
+    rx.try_iter().for_each(drop);
+    w.handle_cmd(Cmd::Send("G10L20P0Z0".into()));
+    assert_eq!(refusals(&rx), 1, "manual line during a job");
+    w.handle_cmd(Cmd::StartJob(vec!["G0X2".to_string()].into()));
+    assert_eq!(refusals(&rx), 1, "second start");
+
+    let (mut w, rx, _port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(Vec::new().into()));
+    assert_eq!(refusals(&rx), 1, "empty job");
+    w.handle_cmd(Cmd::Stop);
+    w.handle_cmd(Cmd::Resume);
+    assert_eq!(refusals(&rx), 1, "resume during a stop");
+}
+
+/// GRBL answers lines in order: a `[PRB]` belongs to the line it is executing, the oldest in flight, not to a
+/// probe further down the buffer.
+#[test]
+fn a_probe_report_belongs_to_the_oldest_line_in_flight() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G0X1", "G38.2Z-10F20"].map(String::from).to_vec().into(),
+    ));
+    w.pump().unwrap();
+    port.answer("[PRB:1.000,2.000,-3.000:1]\r\n");
+    w.pump().unwrap();
+    assert!(!rx.try_iter().any(|e| matches!(e, Ev::Probe(..))));
+}
+
+/// Door opened during a STOP: GRBL parks (Door:2) or comes back (Door:3), both moves. The 5 s fallback reset would
+/// land in motion (ALARM:3); it waits for the door states at rest.
+#[test]
+fn stop_fallback_does_not_reset_a_parking_move() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.stopping = w.stopping.map(|t| t - Duration::from_secs(6));
+    port.answer("<Door:2|MPos:0.000,0.000,0.000|FS:500,0>\r\n");
+    w.pump().unwrap();
+    assert!(!port.sent.lock().unwrap().contains(&rt::RESET), "reset while parking");
+}
+
+/// GRBL runs its startup lines (`$N0`, `$N1`) after every reset outside alarm: on each reconnect and each STOP.
+/// One that moves the machine is read on connect and reported.
+#[test]
+fn a_startup_line_that_moves_is_reported() {
+    let (tx, rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    for answer in [WELCOME, "ok\r\n", "ok\r\n", "ok\r\n"] {
+        port.answer(answer);
+        w.pump().unwrap();
+    }
+    assert_eq!(port.lines().last().map(String::as_str), Some("$N"));
+    port.answer("$N0=G54G21\r\n$N1=G0X10\r\nok\r\n");
+    w.pump().unwrap();
+    let notes: Vec<String> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            Ev::Notice(m) => Some(m),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("$N1=G0X10"), "{notes:?}");
+}
+
+/// Suspends a scripted job on its M6 and resumes it: returns the lines sent before the resume.
+fn suspend_and_resume(w: &mut Worker, port: &ScriptPort) -> usize {
+    w.handle_cmd(Cmd::StartJob(["T2M6", "G1X5F100"].map(String::from).to_vec().into()));
+    w.pump().unwrap();
+    for answer in [IDLE, IDLE, "ok\r\n"] {
+        port.answer(answer);
+        w.pump().unwrap();
+    }
+    assert!(w.job.as_ref().is_some_and(|j| j.suspended), "{:?}", port.lines());
+    let before = port.lines().len();
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53G0Z-1".into(),
+    });
+    w.pump().unwrap();
+    before
+}
+
+const IDLE: &str = "<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n";
+
+/// REPRENDRE after an M6: the raise refused (a jog from the other interface still running) must not let the job go
+/// on from the probing height.
+#[test]
+fn a_refused_resume_raise_aborts_the_job() {
+    let (mut w, rx, port) = script_worker();
+    let before = suspend_and_resume(&mut w, &port);
+    assert_eq!(port.lines()[before..], ["G53G0Z-1"], "preamble not sent line by line");
+    port.answer("error:9\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    assert_eq!(port.lines().len(), before + 1, "{:?}", port.lines());
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::JobAborted(_))));
+}
+
+/// Makes the current stop old enough for its next report to count.
+fn settle_stop(w: &mut Worker) {
+    w.stopping = w.stopping.map(|t| t - Duration::from_millis(200));
 }
 
 #[test]

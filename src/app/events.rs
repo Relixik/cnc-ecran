@@ -8,18 +8,18 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use super::autolevel;
 use crate::actions::Origin;
-use crate::job::toolpath;
+use crate::job::{gcode, toolpath};
 use crate::machine::grbl::{self, Kind};
-use crate::machine::link::{self, Cmd, Ev, SIM_PORT, rt};
+use crate::machine::link::{self, Cmd, Ev, SIM_PORT};
 use crate::settings::fmt_num;
 use crate::web::WebReq;
 use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
-use super::job::{clear_resume, job_info, limits_problem, save_resume, sent_lines, tool_change_text};
+use super::job::{clear_resume, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text};
 use super::path_view::render_path;
-use super::perform::perform;
+use super::perform::{cancel_jog, jog_report, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
 use super::settings_view::settings_rows;
 use super::{App, AppRef};
@@ -62,7 +62,7 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     }
 
     if a.jog_guard.expired(Instant::now()) {
-        let _ = a.tx.send(Cmd::Realtime(rt::JOG_CANCEL));
+        cancel_jog(&mut a, Instant::now());
         set_msg(ui, "Déplacement arrêté : le navigateur ne répond plus", true);
     }
 
@@ -93,14 +93,25 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             set_msg(ui, &text, error);
         }
         Ev::Homing(h) => a.homing = h,
+        Ev::Options(o) => {
+            a.build_opts = Some(o);
+            ui.set_home_z(a.build_opt('H'));
+            a.renderer.invalidate();
+            a.path_dirty = true;
+        }
         Ev::Disconnected(why) => {
             a.connected = false;
             a.homed = [false; 3];
             a.homing = false;
             a.limit_alarm = false;
+            a.build_opts = None;
+            ui.set_home_z(false);
+            ui.set_soft_limits_warning("".into());
+            remember_lost_wcs(a);
             a.wcs.clear();
             a.job_starting = false;
             a.jog_guard.stop();
+            a.jog_cancel = None;
             a.wpos = None;
             a.has_wco = false;
             a.path_dirty = true;
@@ -153,17 +164,19 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             if a.state.starts_with("Alarm") && !st.state.starts_with("Alarm") {
                 set_msg(ui, "Alarme levée", false);
             }
+            jog_report(a, &st.state, Instant::now());
             a.state = st.state;
         }
         Ev::Welcome => {
             a.after_boot = true;
             a.limit_alarm = false;
+            remember_lost_wcs(a);
         }
         Ev::Modal(words) => {
-            if let Some(w) = words
-                .iter()
-                .find(|w| ["G54", "G55", "G56", "G57", "G58", "G59"].contains(&w.as_str()))
-            {
+            if let Some(w) = words.iter().find(|w| gcode::WCS.contains(&w.as_str())) {
+                if *w == a.wcs_lost {
+                    a.wcs_lost.clear();
+                }
                 ui.set_wcs(w.as_str().into());
                 a.wcs = w.clone();
             }
@@ -196,6 +209,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
             a.grbl_settings.insert(n, v);
             ui.set_grbl_settings(settings_rows(&a.grbl_settings));
+            ui.set_soft_limits_warning(soft_limits_text(&a.grbl_settings).into());
         }
         Ev::Probe(p, touched) => {
             // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
@@ -309,6 +323,15 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_job_suspended(false);
             set_msg(ui, "Usinage repris", false);
         }
+        Ev::LineRefused(why) | Ev::Notice(why) => set_msg(ui, &why, true),
+        Ev::JobRefused(why) => {
+            a.job_starting = false;
+            let (text, error) = match a.probe_run {
+                Some(_) => autolevel::finish(a, Err(why)),
+                None => (why, true),
+            };
+            set_msg(ui, &text, error);
+        }
         Ev::JobDone | Ev::JobAborted(_) if a.probe_run.is_some() => {
             a.job_running = false;
             ui.set_job_running(false);
@@ -360,10 +383,17 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
     }
 }
 
+/// GRBL redémarre en G54 : le repère d'avant est gardé pour l'avertissement (`wcs_reset_text`).
+fn remember_lost_wcs(a: &mut App) {
+    if !a.wcs.is_empty() && a.wcs != "G54" {
+        a.wcs_lost = a.wcs.clone();
+    }
+}
+
 /// Où en est la fraise sur le parcours (GRBL accepte les lignes en avance), point de reprise et avancement affiché.
 fn track_job(ui: &AppWindow, a: &mut App) {
     if a.job_running && a.probe_run.is_none() {
-        let sent = sent_lines(a);
+        let sent = a.sent_line;
         if let Some(t) = a.wpos
             && let Some(i) = a.tp.locate(t, a.exec_seg, sent)
         {
@@ -379,7 +409,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
         }
     }
     if (a.job_running || a.progress.1 > 0) && a.probe_run.is_none() {
-        let done = sent_lines(a);
+        let done = a.sent_line;
         let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(a.progress.1);
         let frac = if !a.tp.is_empty() {
             a.tp.fraction(a.exec_seg)

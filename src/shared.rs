@@ -29,6 +29,10 @@ pub struct Snapshot {
     pub ov: [u32; 3],
     pub probe_contact: bool,
     pub check_mode: bool,
+    /// `$I` lists single-axis homing: the « Prise d'origine Z » button is shown.
+    pub home_z: bool,
+    /// Why MDI lines and macros are not checked against the travel (`$20=0`), or empty.
+    pub soft_limits_warning: String,
     /// Probe plate, max depth, probe feed, retract (mm, mm/min), spindle speed (rpm).
     pub settings: [f64; 5],
     pub macros: Vec<String>,

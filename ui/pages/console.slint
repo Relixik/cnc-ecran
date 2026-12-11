@@ -10,6 +10,8 @@ export component ConsolePage inherits VerticalLayout {
     in property <[ConsoleLine]> console;
     in property <bool> manual;
     in property <bool> hide-ok;
+    // Vide, ou pourquoi les commandes saisies ne sont pas contrôlées ($20=0).
+    in property <string> soft-limits-warning;
     callback edit(int);
     callback command(string);
     callback toggle-hide-ok();
@@ -59,6 +61,12 @@ export component ConsolePage inherits VerticalLayout {
                         cbox.follow = true;
                     }
                 }
+            }
+            if root.soft-limits-warning != "": Text {
+                text: root.soft-limits-warning;
+                color: Pal.warning;
+                font-size: 13px;
+                wrap: word-wrap;
             }
             HorizontalLayout {
                 height: 48px;

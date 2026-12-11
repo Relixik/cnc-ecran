@@ -130,6 +130,12 @@ function render(s) {
   st.title = s.connected ? `État GRBL : ${s.state}` : "";
   $("unlock").hidden = !(s.connected && s.state_kind === KIND.alarm);
   $("pins").hidden = !s.connected;
+  // `$HZ` only when `$I` lists single-axis homing: stock GRBL 1.1h gets stuck in the homing state.
+  if ($("home-z")) $("home-z").hidden = !s.home_z;
+  if ($("soft-limits")) {
+    $("soft-limits").textContent = s.soft_limits_warning;
+    $("soft-limits").hidden = !s.soft_limits_warning;
+  }
   for (const el of $("pins").children) el.classList.toggle("on", s.pins.includes(el.dataset.pin));
 
   const ports = $("ports");
@@ -548,7 +554,7 @@ function fileBrowser(root) {
 const STEPS = [0.01, 0.1, 1, 10, 100];
 const FEEDS_XY = [100, 500, 1000, 2000, 3000];
 const FEEDS_Z = [50, 100, 300, 500, 1000];
-const jogState = { xy: { step: 1, feed: 1000 }, z: { step: 1, feed: 300 }, continuous: false, timer: null };
+const jogState = { xy: { step: 1, feed: 1000 }, z: { step: 1, feed: 300 }, continuous: false, timer: null, sent: Promise.resolve() };
 const editable = (el) => el && ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName);
 /** Max feed GRBL accepts for these axes ($110-$112); unknown before the first `$$`. */
 function feedCap(axis) {
@@ -639,16 +645,19 @@ function stepper(values, get, set, cap = () => Infinity) {
   return r;
 }
 
+// Start and stop go one after the other: a stop overtaking its start on the Wi-Fi would leave the jog running
+// until the dead-man switch.
+const jogSend = (action) => (jogState.sent = jogState.sent.then(() => act(action)));
 function jogStart(dx, dy, dz) {
   jogStop();
-  act({ action: "jog_start", dx, dy, dz, feed: jogFeed(dz) });
+  jogSend({ action: "jog_start", dx, dy, dz, feed: jogFeed(dz) });
   jogState.timer = setInterval(() => act({ action: "jog_keep" }), 250);
 }
 function jogStop() {
   if (jogState.timer === null) return;
   clearInterval(jogState.timer);
   jogState.timer = null;
-  act({ action: "jog_stop" });
+  jogSend({ action: "jog_stop" });
 }
 function jogStep(dx, dy, dz) {
   act({ action: "jog", dx, dy, dz, step: jogState[jogAxis(dz)].step, feed: jogFeed(dz) });
@@ -954,7 +963,7 @@ function setupControls() {
       textOf("label", "Machine"),
       rowOf(
         button("Prise d'origine ($H)", { action: "home" }, homing, "", "home"),
-        button("Prise d'origine Z", { action: "home_z" }, homing),
+        Object.assign(button("Prise d'origine Z", { action: "home_z" }, homing), { id: "home-z" }),
         button("Déverrouiller ($X)", { action: "unlock" }, (s) => can.manual(s) && s.state_kind === KIND.alarm, "", "unlock"),
       ),
     ),
@@ -1073,7 +1082,8 @@ function setupControls() {
   guard(input, can.manual);
   const queries = rowOf(...["$$", "$#", "$G", "$I"].map((q) => button(q, { action: "mdi", line: q }, can.manual)));
   queries.classList.add("queries");
-  $("mdi").append(rowOf(input), queries);
+  const softLimits = Object.assign(document.createElement("div"), { id: "soft-limits", className: "warning", hidden: true });
+  $("mdi").append(softLimits, rowOf(input), queries);
 }
 
 setupControls();

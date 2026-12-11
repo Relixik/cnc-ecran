@@ -183,6 +183,10 @@ impl Settings {
 const MACROS_HEADER: &str = "# Macros de l'écran CNC : une par ligne, « Nom | commande ; commande ; ... »\n\
                              # Les lignes commençant par # sont ignorées.\n";
 
+/// Macros d'une nouvelle installation. Aucune ne va en X0 ou Y0 machine : avec l'origine GRBL standard, ce sont des
+/// contacts d'origine (et les macros ne sont pas contrôlées par rapport à la course).
+const DEFAULT_MACROS: &str = "Au-dessus du zéro | G53 G0 Z-1 ; G90 G0 X0 Y0 ; G0 Z5\n";
+
 /// Nombre maximum de macros affichées.
 pub const MACROS_MAX: usize = 6;
 
@@ -195,13 +199,7 @@ pub fn load_macros() -> Vec<(String, Vec<String>)> {
     let path = macros_path();
     if !path.exists() {
         let _ = std::fs::create_dir_all(config_dir());
-        let _ = std::fs::write(
-            &path,
-            format!(
-                "{MACROS_HEADER}Parking | G53 G0 Z0 ; G53 G0 X0 Y0\n\
-                 Au-dessus du zéro | G53 G0 Z0 ; G90 G0 X0 Y0 ; G0 Z5\n"
-            ),
-        );
+        let _ = std::fs::write(&path, format!("{MACROS_HEADER}{DEFAULT_MACROS}"));
     }
     std::fs::read_to_string(path)
         .map(|text| parse_macros(&text))
@@ -265,6 +263,16 @@ mod tests {
             ]
         );
         assert_eq!(s.probe_lines_at(-0.05)[3], "G10 L20 P0 Z15.3");
+    }
+
+    #[test]
+    fn default_macros_stay_off_the_x_y_homing_switches() {
+        let macros = parse_macros(DEFAULT_MACROS);
+        assert!(!macros.is_empty());
+        let lines: Vec<String> = macros.into_iter().flat_map(|(_, c)| c).collect();
+        for m in crate::job::gcode::machine_moves(&lines) {
+            assert_eq!((m.target[0], m.target[1]), (None, None), "{}", lines[m.line]);
+        }
     }
 
     #[test]

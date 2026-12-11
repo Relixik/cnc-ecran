@@ -61,7 +61,15 @@ tous les réglages. Envoie-moi le résultat la première fois, pour vérifier :
 
 - `$22=1` : la prise d'origine est activée (nécessaire pour le bouton PRISE D'ORIGINE) ;
 - `$130`, `$131`, `$132` : la course de la machine (environ 400 / 400 / 75 mm) ;
-- `$110`… `$112` : les vitesses maximales.
+- `$110`… `$112` : les vitesses maximales ;
+- `$20` : les limites logicielles. Livrée à `$20=0`, GRBL ne contrôle pas la course des
+  commandes saisies ni des macros (l'écran ne contrôle que les jogs et le programme) : la
+  page Console l'indique en orange.
+
+**Activer les limites logicielles** (une fois, ensemble) : après une prise d'origine, mesure
+la course réelle de chaque axe, règle `$130`, `$131`, `$132` légèrement en dessous
+(ex. `$132=74`), puis envoie `$20=1`. Une commande qui sortirait de la course est alors
+refusée par GRBL au lieu d'aller taper dans un fin de course.
 
 **Ne modifie pas les réglages `$` sans savoir ce qu'ils font.**
 
@@ -225,11 +233,13 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
    sur le PCB : l'écran tient compte de la carte (voir section 9).
 4. Retire la plaque, **rallume la défonceuse**, puis **Usinage** → **REPRENDRE** →
    **CONFIRMER** (second appui : il confirme que la fraise tourne ; sur le PC, une question
-   le demande). L'écran remet d'abord l'état du programme (G0/G1, avance, G90…) que le
-   palpage a modifié.
+   le demande). L'écran remonte d'abord Z en haut de la course (sans prise d'origine : au
+   plus haut du programme), puis remet l'état du programme (G0/G1, avance, G90…) que le
+   palpage a modifié : le premier déplacement ne frôle pas les brides.
 
-> Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y et les
-> commandes `$` : ils décaleraient la suite de l'usinage.
+> Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y, le
+> changement de repère (G54 à G59) et les commandes `$` : ils décaleraient la suite de
+> l'usinage.
 
 ### Étape 8 — Fin
 
@@ -247,8 +257,8 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | ZÉRO XYZ | `G10 L20 P0 X0 Y0 Z0` | Idem pour les 3 axes |
 | ALLER À X0 Y0 | `G90 G0 X0 Y0` | Revient au-dessus du zéro pièce (**remonte Z avant !**) |
 | ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
-| Z EN HAUT | `G53 G0 Z0` | Remonte Z tout en haut de la machine (après la prise d'origine seulement) |
-| PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul (si le firmware l'accepte) |
+| Z EN HAUT | `G53 G0 Z-1` | Remonte Z en haut de la machine, juste sous le contact d'origine (après la prise d'origine seulement). L'écart vaut le dégagement `$27` (1 mm au moins) : `G53 G0 Z0` presserait à nouveau le contact |
+| PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul. Le bouton n'apparaît que si le firmware la propose (option `H` de `$I`) : GRBL 1.1h d'origine ne l'a pas et resterait bloqué |
 | MARCHE / ARRÊT | `M3` / `M5` | Broche, avec un relais seulement (`broche_relais = 1`, voir 2.4) |
 
 ---
@@ -261,9 +271,11 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | **Erreur 15** : hors des limites | Le mouvement sortirait de la course. Le plus souvent : zéro fait trop près d'un bord (ex. Z0 tout en haut alors que le programme remonte à Z+5). Vérifie que le dessin est dans le cadre gris de la vue 3D. |
 | Avertissement orange « Prise d'origine pas faite » | **PRISE D'ORIGINE** (barre du haut). Tes zéros pièce sont conservés. |
 | Avertissement orange « Repère : le programme passe en G54… » | Le fichier choisit un autre repère que celui de l'écran. Choisis ce repère (titre « repère G5x › ») et fais-y tes zéros, ou retire la ligne G54…G59 du fichier en FAO. |
+| Avertissement orange « ligne … : G53 / G28 … hors de la course machine » | Le fichier va en cotes machine sur un contact d'origine (souvent `G28` ou `G53 G0 Z0` en fin de programme). Retire la ligne en FAO, ou remplace-la par `G53 G0 Z-1`. |
 | Avertissement orange « Course machine pas encore lue » | Attends quelques secondes après la connexion ; si ça reste : **Machine → ACTUALISER → CONNECTER**. |
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
+| « Ligne N du fichier : commande $ … interdite » | Le fichier contient une commande GRBL (`$H`, `$X`…), souvent ajoutée par le post-processeur. Retire-la (ou change de post-processeur) et fais la prise d'origine depuis l'écran. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
 | « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |
@@ -283,7 +295,9 @@ avec leur signification (lecture seule ; **RELIRE** les redemande à GRBL).
 **Macros** : **Tableau → MACROS…** (colonne « Aller à »). Elles se modifient depuis la
 page web (panneau Macros → **Modifier les macros…**) ou dans
 `~/.config/cnc-ecran/macros.txt` sur le CB1, une par ligne : `Nom | commande ; commande`.
-Exemple fourni : *Parking*, *Au-dessus du zéro*. Six macros au plus.
+Exemple fourni : *Au-dessus du zéro*. Six macros au plus. Les macros ne sont pas
+contrôlées par rapport à la course : n'y mets pas `G53 G0 X0 Y0` ni `G28`, qui vont sur
+les contacts d'origine avec une carte GRBL standard.
 
 ---
 

@@ -199,6 +199,8 @@ pub struct Gate {
     pub homing: bool,
     /// ALARM:1/2 since the last GRBL start: it ignores every line until a reset.
     pub limit_alarm: bool,
+    /// `$I` lists single-axis homing (`H`): `$HZ` exists.
+    pub home_z: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -239,15 +241,30 @@ impl JogGuard {
 }
 
 pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
-pub const DURING_TOOL_CHANGE: &str =
-    "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y)";
+pub const DURING_TOOL_CHANGE: &str = "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y, ni changement de repère)";
 pub const NOT_HOMED: &str =
     "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
 pub const RESET_FIRST: &str = "Fin de course : GRBL n'accepte plus rien avant un reset du contrôleur (ou STOP)";
+pub const NO_HOME_Z: &str =
+    "Prise d'origine de Z seul absente de ce firmware ($I sans l'option H) : utilise la prise d'origine complète";
 pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
+
+/// Jog step typed on the keypad or sent by the web: the jog line's resolution up to the machine's travel.
+pub const JOG_STEPS: std::ops::RangeInclusive<f64> = 0.001..=400.0;
+
+/// Why jog values are refused: the web sends them as plain numbers.
+fn jog_refusal(dir: [i8; 3], step: Option<f64>, feed: f64) -> Option<String> {
+    if dir.iter().any(|d| !(-1..=1).contains(d)) || dir == [0; 3] {
+        return Some("Direction de déplacement invalide".into());
+    }
+    if step.is_some_and(|s| !JOG_STEPS.contains(&s)) {
+        return Some("Pas de déplacement invalide (0.001 à 400 mm)".into());
+    }
+    (!(feed.is_finite() && feed > 0.0)).then(|| "Vitesse de déplacement invalide".into())
+}
 
 /// Stays this far inside the travel: GRBL rounds the jog target and refuses (error:15) one a hair outside.
 const TRAVEL_MARGIN: f64 = 0.01;
@@ -300,6 +317,12 @@ fn sets_xy_origin(w: &[(u8, f64)]) -> bool {
         && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y'))
 }
 
+/// Selects a work system (G54…G59): the rest of a suspended job would run against other zeros.
+fn sets_wcs(w: &[(u8, f64)]) -> bool {
+    w.iter()
+        .any(|&(c, v)| c == b'G' && (540..=590).contains(&code(v)) && code(v) % 10 == 0)
+}
+
 /// Moves an axis in machine coordinates (G53) before that axis was homed.
 fn g53_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
     w.iter().any(|&(c, v)| c == b'G' && code(v) == 530)
@@ -319,7 +342,7 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
         ));
     }
     let w = words(&clean);
-    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w)) {
+    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w) || sets_wcs(&w)) {
         return Some(DURING_TOOL_CHANGE.into());
     }
     if g53_unhomed(&w, g.homed) {
@@ -369,16 +392,20 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Connect { .. } => ok(!g.job_running),
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         Disconnect | Reset => ok(g.connected && !g.job_running),
+        Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),
+        JogStart { dx, dy, dz, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
         Jog { .. } | JogStart { .. } => ok(manual && matches!(g.state, Kind::Idle | Kind::Moving)),
         JogKeep | JogStop | Stop => ok(g.connected),
         Override { byte } if !(0x90..=0x9D).contains(byte) => Err("Commande temps réel refusée".into()),
         Override { .. } => ok(g.connected),
         // GRBL accepts homing in alarm; the screen offers $HZ in that state.
         Home | HomeZ if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
+        HomeZ if !g.home_z => Err(NO_HOME_Z.into()),
         Home | HomeZ => ok(manual && matches!(g.state, Kind::Idle | Kind::Alarm)),
         Unlock => ok(manual && g.state == Kind::Alarm),
         Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
+        Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
         Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),

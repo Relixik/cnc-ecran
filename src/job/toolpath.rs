@@ -2,7 +2,7 @@
 //! (projection orthographique, tracé anti-crénelé) dans une image RGB.
 //! Pas de GPU : tout est calculé au processeur, assez vite pour le CB1.
 
-use crate::job::gcode::words;
+use crate::job::gcode::{Tracker, words};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::f32::consts::PI;
 
@@ -156,82 +156,50 @@ pub fn parse(lines: &[String]) -> Toolpath {
 /// Comme `parse`, en partant de la position actuelle de la fraise (repère pièce).
 pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
     let mut segs = Vec::new();
-    let mut pos = start.map(|v| v as f64);
+    let mut t = Tracker::new(start.map(f64::from));
     // Étendue calculée seulement sur les axes déjà programmés : la position de départ
     // (fraise garée loin de la pièce) ne doit pas fausser le cadrage.
     let mut known = [false; 3];
     let mut min = [f32::MAX; 3];
     let mut max = [f32::MIN; 3];
-    let mut motion: Option<u8> = Some(0);
-    let mut abs = true;
-    let mut scale = 1.0f64;
-    // Plan d'arc (G17/G18/G19) : axes du plan puis axe linéaire, comme GRBL.
-    let mut plane = (0usize, 1usize, 2usize);
-    let mut feed = 0.0f64;
 
     for (n, l) in lines.iter().enumerate() {
-        let w = words(l);
-        let mut skip = false;
-        let mut line_motion = None;
-        for &(c, v) in &w {
-            if c != b'G' {
-                continue;
-            }
-            let g = (v * 10.0).round() as i32;
-            match g {
-                0 | 10 | 20 | 30 => line_motion = Some((g / 10) as u8),
-                800 => motion = None,
-                900 => abs = true,
-                910 => abs = false,
-                200 => scale = 25.4,
-                210 => scale = 1.0,
-                170 => plane = (0, 1, 2),
-                180 => plane = (2, 0, 1),
-                190 => plane = (1, 2, 0),
-                // Coordonnées machine, retours, réglages d'origine, palpage : pas un trajet pièce.
-                100 | 280 | 281 | 300 | 301 | 530 | 920 | 921 | 382 | 383 | 384 | 385 => skip = true,
-                _ => {}
-            }
-        }
-        if let Some(m) = line_motion {
-            motion = Some(m);
-        }
-        if skip {
+        let before = t.pos;
+        // G10/G28/G30/G53/G92 et G80 ne font pas de trajet pièce (voir `Tracker::step`).
+        let Some(m) = t.step(l) else { continue };
+        if (382..=385).contains(&m.motion) {
+            // Palpage : la fraise s'arrête au contact, inconnu ici.
+            t.pos = before;
             continue;
         }
-        let mut target = pos;
-        let mut has_axis = false;
+        let scale = if t.modal.inches { 25.4 } else { 1.0 };
         let mut off = [0.0f64; 3];
         let mut r = None;
-        for &(c, v) in &w {
-            let v = v * scale;
+        for (c, v) in words(l) {
             match c {
-                b'X' | b'Y' | b'Z' => {
-                    let k = (c - b'X') as usize;
-                    target[k] = if abs { v } else { pos[k] + v };
-                    has_axis = true;
-                    known[k] = true;
-                }
-                b'I' | b'J' | b'K' => off[(c - b'I') as usize] = v,
-                b'R' => r = Some(v),
-                b'F' => feed = v,
+                b'X' | b'Y' | b'Z' => known[(c - b'X') as usize] = true,
+                b'I' | b'J' | b'K' => off[(c - b'I') as usize] = v * scale,
+                b'R' => r = Some(v * scale),
                 _ => {}
             }
         }
-        let Some(m) = motion else { continue };
-        if !has_axis {
-            continue;
-        }
+        let feed = (t.modal.feed.unwrap_or(0.0) * scale) as f32;
+        // Plan d'arc (G17/G18/G19) : axes du plan puis axe linéaire, comme GRBL.
+        let plane = match t.modal.plane {
+            180 => (2, 0, 1),
+            190 => (1, 2, 0),
+            _ => (0, 1, 2),
+        };
         let line = n as u32;
         let first = segs.len();
-        match m {
-            2 | 3 => arc(&mut segs, pos, target, off, r, m == 2, plane, line, feed as f32),
-            _ => segs.push(Seg {
-                a: f3(pos),
-                b: f3(target),
-                rapid: m == 0,
+        match m.motion {
+            20 | 30 => arc(&mut segs, m.from, m.to, off, r, m.motion == 20, plane, line, feed),
+            mo => segs.push(Seg {
+                a: f3(m.from),
+                b: f3(m.to),
+                rapid: mo == 0,
                 line,
-                feed: if m == 0 { 0.0 } else { feed as f32 },
+                feed: if mo == 0 { 0.0 } else { feed },
             }),
         }
         for s in &segs[first..] {
@@ -240,7 +208,6 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
                 max[k] = max[k].max(s.b[k]);
             }
         }
-        pos = target;
     }
 
     let mut cum = Vec::with_capacity(segs.len() + 1);

@@ -1,5 +1,6 @@
 //! Le programme chargé : chargement, résumé, course et contrôle des limites, fichier de reprise.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -36,9 +37,52 @@ pub(super) fn job_summary(tp: &Toolpath, lines: usize) -> (String, String) {
     (short, bounds)
 }
 
+/// Course d'un axe en cotes machine. `t` : course ($13x) ; `positive` : espace machine positif (origine forcée à 0
+/// côté négatif) ; `home_neg` : origine côté négatif ($23) ; `guard` : ce qu'on laisse du côté du contact d'origine.
+/// GRBL standard place le contact à 0 (ou à -course) puis recule de `$27` : y revenir le presse à nouveau.
+pub(super) fn axis_range(t: f32, positive: bool, home_neg: bool, guard: f32) -> (f32, f32) {
+    match (positive, home_neg) {
+        (true, _) => (0.0, t),
+        (false, false) => (-t, -guard),
+        (false, true) => (-t + guard, 0.0),
+    }
+}
+
+/// Marge côté contact d'origine : le dégagement ($27, 1 mm au moins), sauf avec l'origine forcée à 0 (option Z de
+/// `$I`) où le contact est déjà hors de la course. Tant que `$I` n'est pas lu, on garde la marge.
+fn switch_guard(a: &App) -> f32 {
+    if a.build_opt('Z') {
+        return 0.0;
+    }
+    let pulloff = a.grbl_settings.get(&27).and_then(|v| v.trim().parse::<f32>().ok());
+    pulloff.unwrap_or(1.0).max(1.0)
+}
+
+/// Espace machine positif pour l'axe `k` : seulement avec l'origine forcée à 0 (option Z de `$I`) et l'origine côté
+/// négatif ($23). Tant que `$I` n'est pas lu, déduit du signe de la position machine, sinon de `$23`.
+fn positive_axis(a: &App, k: usize) -> bool {
+    if a.build_opts.is_some() {
+        return a.build_opt('Z') && a.homing_dir & (1 << k) != 0;
+    }
+    let m = a.mpos[k];
+    if m > 0.5 {
+        true
+    } else if m < -0.5 {
+        false
+    } else {
+        a.homing_dir & (1 << k) != 0
+    }
+}
+
+/// Haut de la course Z en cotes machine, sous le contact d'origine (« Z en haut »).
+pub(super) fn z_top(a: &App) -> f32 {
+    let (positive, home_neg) = (positive_axis(a, 2), a.homing_dir & 4 != 0);
+    axis_range(a.travel[2].unwrap_or(0.0), positive, home_neg, switch_guard(a)).1
+}
+
 /// Course machine en repère pièce. GRBL standard : cotes machine de -course à 0.
 /// Avec l'origine forcée à 0 (cas probable de la 4040-PRO MAX), les axes dont l'origine
-/// est côté négatif ($23) vont de 0 à +course. Déduit du signe de la position machine.
+/// est côté négatif ($23) vont de 0 à +course (voir `positive_axis`).
 pub(super) fn travel(a: &App) -> Travel {
     let homing = a.grbl_settings.get(&22).map(|v| v.trim() != "0");
     let [Some(tx), Some(ty), Some(tz)] = a.travel else {
@@ -51,25 +95,58 @@ pub(super) fn travel(a: &App) -> Travel {
         Some(true) if a.homed != [true; 3] => Travel::NotHomed,
         Some(true) => {
             let o = [a.wco.x as f32, a.wco.y as f32, a.wco.z as f32];
-            let t = [tx, ty, tz];
-            let mut lo = [0.0f32; 3];
-            let mut hi = [0.0f32; 3];
+            let (mut lo, mut hi) = machine_travel(a, [tx, ty, tz]);
             for k in 0..3 {
-                let m = a.mpos[k];
-                let positive = if m > 0.5 {
-                    true
-                } else if m < -0.5 {
-                    false
-                } else {
-                    a.homing_dir & (1 << k) != 0
-                };
-                let (l, h) = if positive { (0.0, t[k]) } else { (-t[k], 0.0) };
-                lo[k] = l - o[k];
-                hi[k] = h - o[k];
+                lo[k] -= o[k];
+                hi[k] -= o[k];
             }
             Travel::Known(lo, hi)
         }
     }
+}
+
+/// Course machine en cotes machine, `t` : course de chaque axe ($130 à $132).
+fn machine_travel(a: &App, t: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let guard = switch_guard(a);
+    let mut lo = [0.0f32; 3];
+    let mut hi = [0.0f32; 3];
+    for k in 0..3 {
+        (lo[k], hi[k]) = axis_range(t[k], positive_axis(a, k), a.homing_dir & (1 << k) != 0, guard);
+    }
+    (lo, hi)
+}
+
+/// Déplacements en cotes machine (G53, G28, G30) qui sortent de la course machine : avec l'origine GRBL standard,
+/// le 0 machine est sur un contact d'origine.
+pub(super) fn machine_text(moves: &[gcode::MachineMove], lo: [f32; 3], hi: [f32; 3]) -> String {
+    let tol = 0.01;
+    moves
+        .iter()
+        .filter_map(|m| {
+            let (k, v) = (0..3).find_map(|k| {
+                let v = m.target[k]? as f32;
+                (v < lo[k] - tol || v > hi[k] + tol).then_some((k, v))
+            })?;
+            let axis = ["X", "Y", "Z"][k];
+            let what = if m.code == 530 {
+                format!("G53 va en {axis}{} machine", settings::fmt_num(f64::from(v)))
+            } else {
+                format!(
+                    "{} va à la position mémorisée dans GRBL (0 machine sauf {}.1)",
+                    gcode::g_word(m.code),
+                    gcode::g_word(m.code)
+                )
+            };
+            Some(format!(
+                "ligne {} : {what}, hors de la course machine ({axis} de {:.1} à {:.1}), sur un contact. Retire ou corrige la ligne.",
+                m.line + 1,
+                lo[k],
+                hi[k]
+            ))
+        })
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Course machine en repère pièce, quand elle est connue (cadre gris de la vue).
@@ -87,11 +164,24 @@ pub(super) fn limits_problem(a: &App) -> String {
         return String::new();
     }
     let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
-    [wcs_text(&a.prog_wcs, &a.wcs), limits_text(&travel(a), bounds)]
-        .into_iter()
-        .filter(|t| !t.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    let machine = match (travel(a), a.travel) {
+        (Travel::Known(..), [Some(x), Some(y), Some(z)]) => {
+            let (lo, hi) = machine_travel(a, [x, y, z]);
+            machine_text(&a.prog_machine, lo, hi)
+        }
+        _ => String::new(),
+    };
+    [
+        inch_report_text(&a.grbl_settings),
+        wcs_text(&a.prog_wcs, &a.wcs),
+        wcs_reset_text(&a.wcs_lost, &a.wcs),
+        limits_text(&travel(a), bounds),
+        machine,
+    ]
+    .into_iter()
+    .filter(|t| !t.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
 }
 
 /// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
@@ -104,6 +194,17 @@ pub(super) fn wcs_text(used: &[String], active: &str) -> String {
     format!(
         "Repère : le programme passe en {} alors que le repère actif est {active}. Choisis ce repère en haut de l'écran et fais-y tes zéros, ou retire la ligne du programme.",
         other.join(", ")
+    )
+}
+
+/// Un redémarrage de GRBL (reconnexion, STOP) remet le repère G54 : les zéros faits dans un autre ne valent plus,
+/// même pour un programme qui ne nomme aucun repère.
+pub(super) fn wcs_reset_text(lost: &str, active: &str) -> String {
+    if lost.is_empty() || active.is_empty() || lost == active {
+        return String::new();
+    }
+    format!(
+        "Repère : GRBL a redémarré et est revenu en {active} (tu étais en {lost}). Choisis le repère en haut de l'écran avant de lancer."
     )
 }
 
@@ -147,9 +248,21 @@ pub(super) fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>)
     out.join("\n")
 }
 
-/// Lignes du programme d'origine déjà envoyées (tient compte d'une reprise et de l'autonivelage).
-pub(super) fn sent_lines(a: &App) -> usize {
-    a.sent_line
+/// Les lignes saisies et les macros ne sont pas contrôlées par rapport à la course (décision du 2026-12-11) : seules
+/// les limites logicielles de GRBL les arrêtent. Vide tant que `$20` n'est pas lu, ou s'il vaut 1.
+pub(super) fn soft_limits_text(settings: &BTreeMap<u32, String>) -> String {
+    match settings.get(&20).map(|v| v.trim()) {
+        Some("0") => "Limites logicielles de GRBL coupées ($20=0) : les commandes saisies et les macros ne sont pas contrôlées par rapport à la course. Voir le manuel pour les activer.".into(),
+        _ => String::new(),
+    }
+}
+
+/// Avec `$13=1`, GRBL donne les positions en pouces : course, coupe des jogs et palpages les liraient en mm.
+pub(super) fn inch_report_text(settings: &BTreeMap<u32, String>) -> String {
+    match settings.get(&13).map(|v| v.trim()) {
+        Some("1") => "Positions rapportées en pouces ($13=1) : l'écran travaille en mm. Remets $13=0 (console : $13=0) avant de lancer.".into(),
+        _ => String::new(),
+    }
 }
 
 pub(super) fn job_info(a: &App) -> String {
@@ -207,6 +320,11 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
                 "Ligne {n} du fichier : caractère que GRBL prendrait pour une commande temps réel (accent, ! ~ ?) hors commentaire. Fichier abîmé ? Régénère-le en FAO."
             ));
         }
+        if let Some(n) = grbl::system_command_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : commande $ (origine, déverrouillage…) interdite dans un programme. Retire-la et fais-la depuis l'écran."
+            ));
+        }
         if let Some(s) = shared.as_mut() {
             s.job_file = Some(path.clone());
         }
@@ -227,6 +345,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
     a.cut_zone = gcode::cut_bounds(&lines);
     a.prog_wcs = gcode::wcs_used(&lines);
+    a.prog_machine = gcode::machine_moves(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
     a.resume_hint = match &a.pending_resume {
