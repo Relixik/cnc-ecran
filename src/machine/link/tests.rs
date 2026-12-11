@@ -179,7 +179,10 @@ fn tool_change_suspends_and_resumes() {
             _ => None,
         })
         .collect();
-    assert!(sent.contains(&"M3S12000".to_string()), "broche non relancée : {sent:?}");
+    assert!(
+        sent.contains(&"M3 S12000".to_string()),
+        "broche non relancée : {sent:?}"
+    );
 }
 
 /// Many posts write `T2` on its own line before `M6`: the banner still names the tool.
@@ -375,7 +378,7 @@ fn resume_after_tool_change_keeps_the_work_system() {
         w.pump().unwrap();
     }
     let sent = port.lines();
-    assert!(sent.iter().any(|l| l == "G21 G90 G17 G1 F100"), "{sent:?}");
+    assert!(sent.iter().any(|l| l == "G21 G90 G17 G94 G1 F100"), "{sent:?}");
     assert!(!sent.iter().any(|l| l.contains("G54")), "{sent:?}");
 }
 
@@ -457,7 +460,7 @@ fn probe_grid(w: &mut Worker, rx: &Receiver<Ev>, points: &[[f64; 2]]) -> (Vec<[f
 /// leveled PCB program cuts 0.1 mm into the copper everywhere, though the board is 0.4 mm out of flat.
 #[test]
 fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
-    use crate::leveling::heightmap::{Grid, Map, ProbeParams};
+    use crate::leveling::heightmap::{Grid, Map};
     let (mut w, rx, log) = sim_worker(SimOptions {
         speed: 1000.0,
         surface: Box::new(warped),
@@ -481,7 +484,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
     let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
     let (contacts, evs) = probe_grid(&mut w, &rx, &points);
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
-    let map = Map::from_probes(grid, &contacts, &ProbeParams::default(), [100.0, 100.0], 0).unwrap();
+    let map = Map::from_probes(grid, &contacts, [100.0, 100.0], 0).unwrap();
     let reference = warped(100.0 + grid.origin[0], 100.0 + grid.origin[1]);
     for (x, y) in [(2.0, 2.0), (16.0, 11.0), (30.0, 20.0)] {
         let want = warped(100.0 + x, 100.0 + y) - reference;
@@ -513,7 +516,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
 /// No contact on a point (ALARM:5): the probing stops there, and the contacts do not make a map.
 #[test]
 fn a_missed_contact_stops_the_grid_and_gives_no_map() {
-    use crate::leveling::heightmap::{Grid, Map, ProbeParams};
+    use crate::leveling::heightmap::{Grid, Map};
     let (mut w, rx, _) = sim_worker(SimOptions {
         speed: 1000.0,
         surface: Box::new(|x, _| if x > 110.0 { STOCK_TOP - 5.0 } else { STOCK_TOP - 0.1 }),
@@ -524,7 +527,7 @@ fn a_missed_contact_stops_the_grid_and_gives_no_map() {
     let (contacts, evs) = probe_grid(&mut w, &rx, &points);
     assert!(evs.iter().any(|e| matches!(e, Ev::Alarm(5))), "{:?}", aborts(&evs));
     assert!(!aborts(&evs).is_empty());
-    let err = Map::from_probes(grid, &contacts, &ProbeParams::default(), [100.0, 100.0], 0).unwrap_err();
+    let err = Map::from_probes(grid, &contacts, [100.0, 100.0], 0).unwrap_err();
     assert!(err.contains("incomplète"), "{err}");
 }
 
@@ -828,6 +831,29 @@ fn lines_queued_behind_an_alarm_are_dropped() {
     w.pump().unwrap();
     assert_eq!(port.lines(), ["G38.2Z-10F20"]);
     assert!(!rx.try_iter().any(|e| matches!(e, Ev::Error(_))));
+}
+
+/// A missed contact: GRBL sends ALARM:5, then `[PRB:…:0]`, then `ok` (`mc_probe_cycle`). That report comes after
+/// the alarm and the aborted job: it must not reach the screen as a new probe result over their message.
+#[test]
+fn the_probe_report_after_alarm_5_is_not_a_probe_result() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G21G90", "G38.2Z-2F50", "G10L20P0Z0"]
+            .map(String::from)
+            .to_vec()
+            .into(),
+    ));
+    w.pump().unwrap();
+    port.answer("ok\r\nALARM:5\r\n[PRB:0.000,0.000,0.000:0]\r\nok\r\n");
+    w.pump().unwrap();
+    let evs: Vec<Ev> = rx.try_iter().collect();
+    let alarm = evs.iter().position(|e| matches!(e, Ev::Alarm(5)));
+    assert!(alarm.is_some(), "{:?}", aborts(&evs));
+    assert!(
+        !evs[alarm.unwrap()..].iter().any(|e| matches!(e, Ev::Probe(..))),
+        "[PRB] after the alarm taken for a probe"
+    );
 }
 
 /// Lines already in GRBL's buffer when the alarm comes all get error:9: the screen keeps the alarm (and the

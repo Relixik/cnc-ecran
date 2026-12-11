@@ -3,27 +3,8 @@
 use slint::{ModelRc, SharedString, VecModel};
 
 use crate::actions::SettingField;
-use crate::settings::{Settings, fmt_num};
+use crate::settings::{self, Settings, fmt_num};
 use crate::{AppWindow, FileEntry};
-
-/// Bornes acceptées pour un réglage (affichées sur le pavé, vérifiées à l'enregistrement).
-pub(super) fn setting_range(field: SettingField) -> (f64, f64) {
-    match field {
-        SettingField::Plate => (0.0, 100.0),
-        SettingField::Depth => (0.5, 100.0),
-        SettingField::Feed => (1.0, 1000.0),
-        SettingField::Retract => (0.0, 50.0),
-        SettingField::Spindle => (0.0, 30000.0),
-        SettingField::GridStep => (3.0, 10.0),
-        SettingField::GridMargin => (0.0, 5.0),
-        SettingField::SurfX | SettingField::SurfY => (1.0, 400.0),
-        SettingField::SurfTool => (1.0, 50.0),
-        SettingField::SurfOverlap => (10.0, 90.0),
-        SettingField::SurfDepth => (0.05, 20.0),
-        SettingField::SurfPass => (0.05, 5.0),
-        SettingField::SurfFeed => (50.0, 5000.0),
-    }
-}
 
 pub(super) fn setting_field(target: i32) -> Option<SettingField> {
     Some(match target {
@@ -47,7 +28,7 @@ pub(super) fn setting_field(target: i32) -> Option<SettingField> {
 
 pub(super) fn edit_title(target: i32) -> String {
     let base = edit_base_title(target);
-    match setting_field(target).map(setting_range) {
+    match setting_field(target).map(settings::range) {
         Some((lo, hi)) => format!("{base} — de {} à {}", fmt_num(lo), fmt_num(hi)),
         None => base.to_string(),
     }

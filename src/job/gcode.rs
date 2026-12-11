@@ -61,6 +61,8 @@ pub struct Modal {
     pub inches: bool,
     /// 170, 180 or 190.
     pub plane: i32,
+    /// G93: F is moves per minute, not mm/min.
+    pub inverse_time: bool,
     /// 540 to 590; `None` until the program selects one, GRBL then keeps the active system.
     pub wcs: Option<i32>,
     /// In program units, as written.
@@ -80,6 +82,7 @@ impl Default for Modal {
             absolute: true,
             inches: false,
             plane: 170,
+            inverse_time: false,
             wcs: None,
             feed: None,
             spindle: 50,
@@ -100,6 +103,8 @@ impl Modal {
                 (b'G', 200) => self.inches = true,
                 (b'G', 210) => self.inches = false,
                 (b'G', 170 | 180 | 190) => self.plane = n,
+                (b'G', 930) => self.inverse_time = true,
+                (b'G', 940) => self.inverse_time = false,
                 (b'G', 540..=590) if n % 10 == 0 => self.wcs = Some(n),
                 (b'M', 30 | 40 | 50) => self.spindle = n,
                 // M2/M30 end the program: GRBL stops the spindle.
@@ -121,13 +126,14 @@ impl Modal {
         m
     }
 
-    /// Units, distance mode, plane and work system (if the program chose one), as one line.
+    /// Units, distance mode, plane, feed mode and work system (if the program chose one), as one line.
     pub fn frame_line(&self) -> String {
         let mut s = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             if self.inches { "G20" } else { "G21" },
             if self.absolute { "G90" } else { "G91" },
-            g_word(self.plane)
+            g_word(self.plane),
+            if self.inverse_time { "G93" } else { "G94" }
         );
         if let Some(w) = self.wcs {
             s += &format!(" {}", g_word(w));
@@ -149,6 +155,18 @@ impl Modal {
         }
         s
     }
+
+    /// Spindle back on after a stop, with the time it needs to reach its speed (GRBL waits for nothing).
+    pub fn spindle_lines(&self) -> Vec<String> {
+        if self.spindle == 50 {
+            return Vec::new();
+        }
+        let speed = self
+            .speed
+            .map(|s| format!(" S{}", crate::settings::fmt_num(s)))
+            .unwrap_or_default();
+        vec![format!("M{}{speed}", self.spindle / 10), "G4 P3".into()]
+    }
 }
 
 /// Non-modal codes whose axis words are not a move in work coordinates: G10, G28, G30, G53, G92.
@@ -157,6 +175,21 @@ pub fn non_modal_axes(w: &[(u8, f64)]) -> Option<i32> {
         .filter(|&&(c, _)| c == b'G')
         .map(|&(_, v)| code(v))
         .find(|n| matches!(n, 100 | 280 | 281 | 300 | 301 | 530 | 920..=923))
+}
+
+/// First line of a file (1-based) that moves the work origin (G10, G43.1, G92, G92.1), and its G code × 10: the
+/// travel check would miss the shift. G49 is left out: posts write it in their safety line, and it only cancels a
+/// tool offset (G43.1).
+pub fn origin_change_line(text: &str) -> Option<(usize, i32)> {
+    text.lines().enumerate().find_map(|(i, l)| {
+        let clean = crate::machine::grbl::clean_gcode_line(l)?;
+        words(&clean)
+            .iter()
+            .filter(|&&(c, _)| c == b'G')
+            .map(|&(_, v)| code(v))
+            .find(|n| matches!(n, 100 | 431 | 920 | 921))
+            .map(|n| (i + 1, n))
+    })
 }
 
 /// A move whose target is in machine coordinates, in mm: G53, or G28/G30 to the position stored in GRBL.
@@ -224,14 +257,18 @@ impl Tracker {
         }
     }
 
-    /// Applies a cleaned line; returns the move it makes, if any. Lines with G10/G28/G30/G53/G92 move nothing
-    /// here (see `non_modal_axes`).
+    /// Applies a cleaned line; returns the move it makes, if any. Lines with G10/G53/G92 move nothing here (see
+    /// `non_modal_axes`); G28/G30 give their intermediate point, a rapid in work coordinates, and the stored machine
+    /// position that follows is left to `machine_moves`.
     pub fn step(&mut self, line: &str) -> Option<Move> {
         let w = words(line);
         self.modal.apply(line);
-        if non_modal_axes(&w).is_some() || self.modal.motion == 800 {
-            return None;
-        }
+        let home = match non_modal_axes(&w) {
+            Some(280 | 300) => true,
+            Some(_) => return None,
+            None if self.modal.motion == 800 => return None,
+            None => false,
+        };
         let scale = if self.modal.inches { 25.4 } else { 1.0 };
         let from = self.pos;
         let mut to = from;
@@ -250,14 +287,14 @@ impl Tracker {
             };
             moved = true;
         }
-        if !moved {
+        if !moved || (home && to == from) {
             return None;
         }
         self.pos = to;
         Some(Move {
             from,
             to,
-            motion: self.modal.motion,
+            motion: if home { 0 } else { self.modal.motion },
         })
     }
 }
@@ -331,6 +368,28 @@ mod tests {
         assert_eq!(t.pos, [12.0, 25.4, -1.0]);
     }
 
+    /// G28/G30 first go to their axis words in work coordinates, then to the stored machine position.
+    #[test]
+    fn tracker_sees_the_intermediate_point_of_g28_g30() {
+        let mut t = Tracker::new([10.0, 5.0, -1.0]);
+        let m = t.step("G28G90Z50").unwrap();
+        assert_eq!((m.from, m.to, m.motion), ([10.0, 5.0, -1.0], [10.0, 5.0, 50.0], 0));
+        assert_eq!(t.step("G91G28Z0"), None, "no intermediate move");
+        assert_eq!(t.step("G30"), None);
+        assert_eq!(t.step("G28.1"), None);
+    }
+
+    /// A program that moves the work origin (G10, G92, G43.1) runs elsewhere than the travel check saw.
+    #[test]
+    fn origin_changes_in_a_file() {
+        assert_eq!(origin_change_line("G21\n(G92 X0)\nG0 X1 ; G10\n"), None);
+        assert_eq!(origin_change_line("G21\n\ng92 x0 y0\nG0X1"), Some((3, 920)));
+        assert_eq!(origin_change_line("G10L20P1X0"), Some((1, 100)));
+        assert_eq!(origin_change_line("G0X0\nG43.1Z2"), Some((2, 431)));
+        assert_eq!(origin_change_line("G92.1"), Some((1, 921)));
+        assert_eq!(origin_change_line("G0 X1\nG49"), None, "safety line of many posts");
+    }
+
     #[test]
     fn cut_bounds_keep_only_moves_below_zero() {
         let l = lines(&[
@@ -394,26 +453,47 @@ mod tests {
         assert_eq!(m.motion, 382);
         assert_eq!((m.inches, m.absolute, m.plane, m.wcs), (true, false, 180, Some(550)));
         assert_eq!((m.spindle, m.speed, m.feed), (30, Some(12000.0), Some(5.0)));
-        assert_eq!(m.restore_line(), "G20 G91 G18 G55 G80 F5");
+        assert_eq!(m.restore_line(), "G20 G91 G18 G94 G55 G80 F5");
         let m = Modal::after(&lines(&["G54", "G1Z-1F150", "X5", "M30"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G54 G1 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G54 G1 F150");
         assert_eq!(m.spindle, 50);
     }
 
     /// A program that selects no work system runs in the one active at start: restoring must not force G54.
     #[test]
     fn restore_keeps_the_active_work_system_when_the_program_sets_none() {
-        assert_eq!(Modal::default().restore_line(), "G21 G90 G17 G0");
+        assert_eq!(Modal::default().restore_line(), "G21 G90 G17 G94 G0");
         let m = Modal::after(&lines(&["G1Z-1F150", "X5"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G1 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G1 F150");
+    }
+
+    /// Under G93, F is moves per minute: after a reset (G94), the program's F would be read as mm/min.
+    #[test]
+    fn restore_writes_the_feed_mode() {
+        let m = Modal::after(&lines(&["G93", "G1X5F2"]));
+        assert_eq!(m.restore_line(), "G21 G90 G17 G93 G1 F2");
+        let m = Modal::after(&lines(&["G93", "G94G1X5F200"]));
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G1 F200");
+    }
+
+    /// No S known: a bare M3 keeps the speed GRBL holds, as the program did.
+    #[test]
+    fn spindle_restarts_with_a_dwell() {
+        assert!(Modal::default().spindle_lines().is_empty());
+        assert!(Modal::after(&lines(&["M3S1000", "M5"])).spindle_lines().is_empty());
+        assert_eq!(
+            Modal::after(&lines(&["M4S9000"])).spindle_lines(),
+            ["M4 S9000", "G4 P3"]
+        );
+        assert_eq!(Modal::after(&lines(&["M3"])).spindle_lines(), ["M3", "G4 P3"]);
     }
 
     /// GRBL refuses G2/G3 without an axis word (error:26) and drops the whole line, units and feed included.
     #[test]
     fn restore_after_an_arc_cancels_the_motion_mode() {
         let m = Modal::after(&lines(&["G55", "G1Z-1F150", "G2X5Y5I2.5J2.5"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G55 G80 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G55 G80 F150");
         let m = Modal::after(&lines(&["G1Z-1F150", "G3X5Y5R5"]));
-        assert_eq!(m.restore_line(), "G21 G90 G17 G80 F150");
+        assert_eq!(m.restore_line(), "G21 G90 G17 G94 G80 F150");
     }
 }

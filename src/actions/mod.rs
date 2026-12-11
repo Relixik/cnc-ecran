@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::gcode::{code, words};
 use crate::machine::grbl::{Kind, LINE_MAX, clean_gcode_line, forbidden_char};
+use crate::machine::link::writes_eeprom;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Origin {
@@ -201,6 +202,10 @@ pub struct Gate {
     pub limit_alarm: bool,
     /// `$I` lists single-axis homing (`H`): `$HZ` exists.
     pub home_z: bool,
+    /// Homing disabled (`$22=0`): machine coordinates never mean anything.
+    pub homing_off: bool,
+    /// A height map holds for the current X/Y origin.
+    pub map_valid: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -242,8 +247,8 @@ impl JogGuard {
 
 pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
 pub const DURING_TOOL_CHANGE: &str = "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y, ni changement de repère)";
-pub const NOT_HOMED: &str =
-    "Prise d'origine pas faite : les coordonnées machine (G53) ne correspondent à rien. Fais l'origine d'abord";
+pub const NOT_HOMED: &str = "Prise d'origine pas faite : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Fais l'origine d'abord";
+pub const HOMING_OFF: &str = "Prise d'origine désactivée ($22=0) : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Active-la ($22=1) et fais l'origine";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
 pub const RESET_FIRST: &str = "Fin de course : GRBL n'accepte plus rien avant un reset du contrôleur (ou STOP)";
@@ -311,10 +316,24 @@ pub fn goto_refusal(to: Goto, lo: [f32; 3], hi: [f32; 3]) -> Option<String> {
         .then(|| "Le zéro pièce est hors de la course machine : refais le zéro avant d'y aller".into())
 }
 
-/// Sets the X or Y work origin (G10, G92), which would shift the rest of a suspended job.
+/// Sets the X or Y work origin (G10, G92, G92.1 without an axis word), which would shift the rest of a suspended
+/// job.
 fn sets_xy_origin(w: &[(u8, f64)]) -> bool {
-    w.iter().any(|&(c, v)| c == b'G' && matches!(code(v), 100 | 920..=929))
-        && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y'))
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    g(921) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y')))
+}
+
+/// Moves the work Z origin: G10 or G92 with Z, G92.1, or a tool offset (G43.1).
+fn sets_z_origin(w: &[(u8, f64)]) -> bool {
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    g(921) || g(431) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| c == b'Z'))
+}
+
+pub const MAP_Z_ORIGIN: &str = "Carte de hauteurs active : fais le zéro Z avec ZÉRO Z ou PALPER Z, qui tiennent compte de la carte, ou efface la carte (Palpage › Autonivelage)";
+
+/// Ends a program (M2, M30): GRBL goes back to G54 and G1, which the rest of a suspended job does not expect.
+fn ends_program(w: &[(u8, f64)]) -> bool {
+    w.iter().any(|&(c, v)| c == b'M' && matches!(code(v), 20 | 300))
 }
 
 /// Selects a work system (G54…G59): the rest of a suspended job would run against other zeros.
@@ -323,11 +342,49 @@ fn sets_wcs(w: &[(u8, f64)]) -> bool {
         .any(|&(c, v)| c == b'G' && (540..=590).contains(&code(v)) && code(v) % 10 == 0)
 }
 
-/// Moves an axis in machine coordinates (G53) before that axis was homed.
-fn g53_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
-    w.iter().any(|&(c, v)| c == b'G' && code(v) == 530)
-        && w.iter()
-            .any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z') && !homed[(c - b'X') as usize])
+/// Moves an axis in machine coordinates (G53, or G28/G30 to their stored position) before that axis was homed.
+/// G28/G30 without an axis word move all three.
+fn machine_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
+    let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
+    let axes: Vec<usize> = w
+        .iter()
+        .filter(|&&(c, _)| matches!(c, b'X' | b'Y' | b'Z'))
+        .map(|&(c, _)| (c - b'X') as usize)
+        .collect();
+    let moved = if g(530) {
+        axes
+    } else if g(280) || g(300) {
+        if axes.is_empty() { vec![0, 1, 2] } else { axes }
+    } else {
+        return false;
+    };
+    moved.iter().any(|&k| !homed[k])
+}
+
+/// A manual line that starts a homing cycle (`$H`, `$HZ`…).
+pub fn starts_homing(line: &str) -> bool {
+    clean_gcode_line(line).is_some_and(|c| c.starts_with("$H"))
+}
+
+/// Refusal of a machine-coordinate move before homing: with `$22=0`, homing cannot be done at all.
+fn not_homed(g: &Gate) -> &'static str {
+    if g.homing_off { HOMING_OFF } else { NOT_HOMED }
+}
+
+pub const CHECK_MODE_EEPROM: &str = "Mode test : GRBL enregistre quand même G10, G28.1 et G30.1, sans avoir bougé (zéro faux ensuite). Quitte le mode test pour cette commande";
+
+/// G-code that writes the EEPROM even in check mode ($C), where GRBL does not move (`gcode.c`). `$n=` is left to
+/// GRBL, which refuses it in that state (error:8).
+fn writes_eeprom_in_check(line: &str) -> bool {
+    !line.trim_start().starts_with('$') && writes_eeprom(line)
+}
+
+/// Why a program is refused in check mode: a line that writes the EEPROM.
+pub fn check_mode_job_refusal(lines: &[String]) -> Option<String> {
+    lines
+        .iter()
+        .any(|l| writes_eeprom_in_check(l))
+        .then(|| CHECK_MODE_EEPROM.into())
 }
 
 /// Why a manual G-code line (MDI or macro) is refused in this state.
@@ -342,11 +399,21 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
         ));
     }
     let w = words(&clean);
-    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w) || sets_wcs(&w)) {
+    if g.job_suspended && (clean.starts_with('$') || sets_xy_origin(&w) || sets_wcs(&w) || ends_program(&w)) {
         return Some(DURING_TOOL_CHANGE.into());
     }
-    if g53_unhomed(&w, g.homed) {
-        return Some(NOT_HOMED.into());
+    // Sans l'option H, GRBL reste bloqué en « Home » après `$HZ` (`system.c`).
+    if clean.len() > 2 && starts_homing(&clean) && !g.home_z {
+        return Some(NO_HOME_Z.into());
+    }
+    if machine_unhomed(&w, g.homed) {
+        return Some(not_homed(g).into());
+    }
+    if g.map_valid && sets_z_origin(&w) {
+        return Some(MAP_Z_ORIGIN.into());
+    }
+    if g.check_mode && writes_eeprom_in_check(&clean) {
+        return Some(CHECK_MODE_EEPROM.into());
     }
     None
 }
@@ -406,7 +473,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
         Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
-        Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(NOT_HOMED.into()),
+        Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(not_homed(g).into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
         Probe => ok(manual && idle),

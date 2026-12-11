@@ -199,7 +199,9 @@ Page **Tableau** :
 
 **Facultatif — mode test** : **Machine** → **MODE TEST ($C)**, puis **TESTER** dans
 Usinage. GRBL lit tout le fichier **sans bouger** et signale les erreurs ; le test se termine
-par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en sortir :
+par « Usinage terminé » et ne s'arrête pas aux changements d'outil. En mode test, l'écran
+refuse G10, G28.1 et G30.1 (console, macros, fichier) : GRBL les enregistrerait quand même,
+sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 **Machine** → **RESET DU CONTRÔLEUR**, puis **CONFIRMER LE RESET** dans les 4 secondes
 (le reset est grisé tant que la machine bouge : utilise alors **STOP**).
 
@@ -276,6 +278,8 @@ par « Usinage terminé » et ne s'arrête pas aux changements d'outil. Pour en 
 | « GRBL ne répond plus » | La carte ne répond plus alors que l'USB est branché : vérifie son alimentation. L'écran se reconnecte seul ; refais la prise d'origine. |
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
 | « Ligne N du fichier : commande $ … interdite » | Le fichier contient une commande GRBL (`$H`, `$X`…), souvent ajoutée par le post-processeur. Retire-la (ou change de post-processeur) et fais la prise d'origine depuis l'écran. |
+| « Ligne N du fichier : G92 (ou G10, G43.1) déplace l'origine pièce » | Le fichier refait ses zéros en cours de route : le contrôle de course ne peut pas le suivre. Retire la ligne en FAO et fais les zéros depuis l'écran. |
+| « Prise d'origine désactivée ($22=0) » | Z EN HAUT, `G53`, `G28` et `G30` demandent la prise d'origine. Active-la (console : `$22=1`), puis **PRISE D'ORIGINE**. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
 | « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |
@@ -377,8 +381,10 @@ directement, sans plaque. Pour le bois ou le plastique, on surface la pièce à 
 1. Règle le **pas de la grille** (5 mm par défaut, de 3 à 10) et la **marge** autour de la
    zone de coupe (0,5 mm). L'écran affiche la zone, le nombre de points et la durée.
 2. **PALPER LA GRILLE**, main près de l'arrêt d'urgence. La machine :
-   - va au premier point (coin avant gauche de la zone) et y refait le **zéro Z sur le
-     cuivre** ;
+   - monte à Z5 au moins (ou reste plus haut), va au-dessus du premier point (coin avant
+     gauche de la zone), y **descend en palpant** jusqu'au cuivre et refait le **zéro Z sur
+     le cuivre**. Le trajet se fait à Z5 de l'ancien zéro : vérifie qu'aucune bride ne
+     dépasse cette hauteur ;
    - palpe chaque point deux fois (rapide puis lent), en serpentin ;
    - remonte à Z5 à la fin.
 3. Message « Carte prête » : la carte affiche ses hauteurs et l'écart. Au-delà de
@@ -400,8 +406,10 @@ réactive à la main après un redémarrage.
 
 Ne refais **pas** la grille : **Palpage** → plaque posée **n'importe où sur le PCB** →
 **LANCER LE PALPAGE Z**. L'écran règle le zéro en tenant compte de la hauteur du cuivre
-sous la plaque. Même chose pour **ZÉRO Z** au Tableau. Hors du PCB, ces deux boutons sont
-refusés tant qu'une carte existe.
+sous la plaque. Même chose pour **ZÉRO Z** au Tableau, et pour **ZÉRO XYZ** fait en X0 Y0.
+Hors du PCB, ces boutons sont refusés tant qu'une carte existe. En console et dans les
+macros, un zéro Z tapé à la main (G10 ou G92 avec Z, G92.1, G43.1) est refusé tant que la
+carte est valable : il ne tiendrait pas compte de la carte.
 
 ### Contrôle de planéité
 

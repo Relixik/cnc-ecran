@@ -460,6 +460,10 @@ fn check_tool_change_keeps_the_xy_origin_and_refuses_dollar_commands() {
         "g10l2p1x0",
         "G55",
         "g59 G0 Z5",
+        // G92.1 clears the X/Y offset without an axis word; M2/M30 put GRBL back in G54.
+        "G92.1",
+        "M2",
+        "m30",
     ] {
         assert_eq!(mdi(bad).unwrap_err(), DURING_TOOL_CHANGE, "{bad}");
     }
@@ -507,6 +511,62 @@ fn check_machine_coordinates_need_homing() {
     assert!(mdi("G53 G0 Z0", &z_homed).is_ok());
     assert_eq!(mdi("G53 G0 X0 Y0", &z_homed).unwrap_err(), NOT_HOMED);
     assert!(mdi("G0 X0 Y0", &idle()).is_ok());
+}
+
+/// G28 and G30 go to a position stored in machine coordinates: the named axes, or all three without an axis word.
+#[test]
+fn check_g28_g30_need_homing_like_g53() {
+    let mdi = |l: &str, g: &Gate| check(&Action::Mdi { line: l.into() }, g);
+    let z_homed = Gate {
+        homed: [false, false, true],
+        ..idle()
+    };
+    assert_eq!(mdi("G28", &z_homed).unwrap_err(), NOT_HOMED);
+    assert_eq!(mdi("G30 X0", &z_homed).unwrap_err(), NOT_HOMED);
+    assert!(mdi("G28 G91 Z0", &z_homed).is_ok());
+    assert!(
+        mdi(
+            "G28",
+            &Gate {
+                homed: [true; 3],
+                ..idle()
+            }
+        )
+        .is_ok()
+    );
+    assert!(mdi("G28.1", &idle()).is_ok(), "stores the position, moves nothing");
+}
+
+/// With homing off ($22=0), « fais l'origine » cannot be followed: the refusal says why.
+#[test]
+fn check_machine_coordinates_with_homing_off_say_so() {
+    let off = Gate {
+        homing_off: true,
+        ..idle()
+    };
+    assert_eq!(check(&Action::Goto { to: Goto::ZTop }, &off).unwrap_err(), HOMING_OFF);
+    assert_eq!(
+        check(
+            &Action::Mdi {
+                line: "G53 G0 Z-1".into()
+            },
+            &off
+        )
+        .unwrap_err(),
+        HOMING_OFF
+    );
+}
+
+/// Typed in the console, `$HZ` on a firmware without single-axis homing leaves GRBL stuck in the homing state.
+#[test]
+fn check_single_axis_homing_typed_needs_the_firmware_option() {
+    let mdi = |l: &str, g: &Gate| check(&Action::Mdi { line: l.into() }, g);
+    for l in ["$HZ", "$hx", " $HY"] {
+        assert_eq!(mdi(l, &idle()).unwrap_err(), NO_HOME_Z, "{l}");
+    }
+    assert!(mdi("$H", &idle()).is_ok());
+    assert!(mdi("$HZ", &Gate { home_z: true, ..idle() }).is_ok());
+    assert!(starts_homing(" $hz") && starts_homing("$H") && !starts_homing("G0 X0"));
 }
 
 #[test]
@@ -569,4 +629,42 @@ fn check_grid_probing_needs_the_program_an_idle_machine_and_an_open_probe() {
     );
     assert!(check(&Action::SetLeveling { on: true }, &running()).is_err());
     assert!(check(&Action::ClearMap, &idle()).is_ok());
+}
+
+/// In check mode ($C) GRBL does not move and takes each probe target as reached, but G10, G28.1 and G30.1 still
+/// write the EEPROM (`gcode.c`): a dry run of a probe sequence would leave Z0 where the probe never went.
+#[test]
+fn check_mode_refuses_lines_that_write_the_eeprom() {
+    let test = Gate {
+        check_mode: true,
+        state: Kind::Other,
+        ..idle()
+    };
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G10 L20 P0 Z15.35", "g10l2p1x0", "G28.1", "G30.1"] {
+        assert!(check(&mdi(l), &test).is_err(), "{l}");
+        assert!(check(&mdi(l), &idle()).is_ok(), "{l} hors mode test");
+    }
+    assert!(check(&mdi("G38.2 Z-10 F20"), &test).is_ok());
+    let job = ["G21", "G0 X10", "G28.1"].map(String::from);
+    assert!(check_mode_job_refusal(&job).is_some());
+    assert!(check_mode_job_refusal(&job[..2]).is_none());
+}
+
+/// A height map is relative to the Z0 the grid set on its reference point. ZÉRO Z and PALPER Z add the map height
+/// under the bit; a Z zero typed in the console or a macro would not, and shift every leveled depth by h(x, y).
+#[test]
+fn a_valid_map_refuses_z_origin_lines_typed_by_hand() {
+    let mapped = Gate {
+        map_valid: true,
+        ..idle()
+    };
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G10 L20 P0 Z0", "G10L2P1Z-40", "G92 Z0", "G92.1", "G43.1 Z0.1"] {
+        assert!(check(&mdi(l), &mapped).is_err(), "{l}");
+        assert!(check(&mdi(l), &idle()).is_ok(), "{l} sans carte");
+    }
+    for l in ["G10 L20 P0 X0 Y0", "G0 Z5", "G38.2 Z-2 F20"] {
+        assert!(check(&mdi(l), &mapped).is_ok(), "{l}");
+    }
 }

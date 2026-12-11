@@ -168,8 +168,6 @@ mod tests {
             h,
             wco: [0.0; 2],
             time: 0,
-            feed: 20.0,
-            double: true,
         }
     }
 

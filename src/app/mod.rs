@@ -65,6 +65,8 @@ pub(super) struct App {
     keypad_value: String,
     /// Premier appui après ouverture : remplace la valeur affichée au lieu de la compléter.
     keypad_fresh: bool,
+    /// Reprise à une ligne : premier OK fait, la question « la défonceuse tourne ? » est affichée.
+    keypad_armed: bool,
     /// Vue 3D du parcours.
     tp: Toolpath,
     view: View,
@@ -199,6 +201,7 @@ impl App {
             keypad_target: 0,
             keypad_value: String::new(),
             keypad_fresh: false,
+            keypad_armed: false,
             tp: Toolpath::default(),
             view: View::default(),
             renderer: Renderer::default(),

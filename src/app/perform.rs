@@ -7,7 +7,7 @@ use slint::Model;
 
 use super::autolevel;
 use crate::AppWindow;
-use crate::actions::{self, Action, Gate, Goto, Origin, SettingField};
+use crate::actions::{self, Action, Gate, Goto, Origin};
 use crate::job::toolpath;
 use crate::job::{files, gcode, resume};
 use crate::machine::grbl::{self, Kind};
@@ -15,9 +15,9 @@ use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
 
 use super::file_list::refresh_files;
-use super::job::{inch_report_text, limits_problem, load_file, travel, z_top};
+use super::job::{inch_report_text, limits_problem, load_file, toolpath_from_here, travel, z_top};
 use super::publish::set_msg;
-use super::settings_view::{apply_settings, setting_range, show_macros};
+use super::settings_view::{apply_settings, show_macros};
 use super::{App, Travel};
 
 pub(super) const NO_HOMING_NOTICE: &str =
@@ -55,6 +55,8 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         homing: a.homing,
         limit_alarm: a.limit_alarm,
         home_z: a.build_opt('H'),
+        homing_off: a.grbl_settings.get(&22).is_some_and(|v| v.trim() == "0"),
+        map_valid: autolevel::valid_map(a).is_some(),
     }
 }
 
@@ -142,6 +144,23 @@ fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
     }
 }
 
+/// Fixe l'origine pièce sur `axes` (« X0 Z1.5 »), en mm : un programme en pouces laisse GRBL en G20.
+pub(super) fn set_origin_line(axes: &str) -> String {
+    format!("G21 G10 L20 P0 {axes}")
+}
+
+/// Ligne du bouton ZÉRO sur les axes demandés.
+pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<String, String> {
+    let surface = if z { autolevel::zero_surface(a, x, y)? } else { 0.0 };
+    let z0 = format!("Z{}", fmt_num(surface));
+    let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, w)| *w)
+        .collect();
+    Ok(set_origin_line(&axes.join(" ")))
+}
+
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
 pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
     if a.jog_cancel.is_some() {
@@ -149,9 +168,7 @@ pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Resul
     }
     // La coupe à la course lirait les pouces comme des mm.
     if !inch_report_text(&a.grbl_settings).is_empty() {
-        return Err(
-            "Positions rapportées en pouces ($13=1) : déplacement refusé. Remets $13=0 (console : $13=0).".into(),
-        );
+        return Err(INCH_MOVE.into());
     }
     let now = Instant::now();
     let from = a
@@ -169,6 +186,26 @@ pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Resul
         }
     }
     Ok(s + &format!(" F{feed:.0}"))
+}
+
+const INCH_MOVE: &str = "Positions rapportées en pouces ($13=1) : déplacement refusé. Remets $13=0 (console : $13=0).";
+
+/// Ligne d'un « ALLER À… », refusée quand le zéro pièce est hors de la course. « Z en haut » vise une cote machine
+/// en mm tirée des réglages : les pouces de `$13` ne la touchent pas.
+pub(super) fn goto_line(a: &App, to: Goto) -> Result<String, String> {
+    if to != Goto::ZTop && !inch_report_text(&a.grbl_settings).is_empty() {
+        return Err(INCH_MOVE.into());
+    }
+    if let Travel::Known(lo, hi) = travel(a)
+        && let Some(e) = actions::goto_refusal(to, lo, hi)
+    {
+        return Err(e);
+    }
+    Ok(match to {
+        Goto::Xy0 => "G90 G0 X0 Y0".to_string(),
+        Goto::Z0 => "G90 G0 Z0".to_string(),
+        Goto::ZTop => resume::Raise::Machine(z_top(a)).line(),
+    })
 }
 
 /// Pas et vitesse de jog de l'écran pour XY ou Z ; un index de pas négatif désigne le pas saisi au pavé.
@@ -233,6 +270,9 @@ pub(super) fn screen_act(ui: &AppWindow, app: &RefCell<App>, action: Action) -> 
 
 /// Chemin unique d'une action (écran ou web) vers la liaison série : garde-fou, puis exécution.
 pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Result<(), String> {
+    if matches!(action, Action::StartJob { .. } | Action::ResumeAt { .. }) && !a.job_running {
+        toolpath_from_here(a);
+    }
     actions::check(&action, &gate(ui, a))?;
     let label = actions::label(&action);
     let tx = a.tx.clone();
@@ -275,21 +315,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send(if matches!(action, Action::Home) { "$H" } else { "$HZ" });
         }
         Action::Unlock => send("$X"),
-        Action::Zero { x, y, z } => {
-            // Un zéro X/Y rend la carte inutilisable : la surface ne compte plus.
-            let surface = if z && !x && !y {
-                autolevel::surface_offset(a)?
-            } else {
-                0.0
-            };
-            let z0 = format!("Z{}", fmt_num(surface));
-            let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
-                .iter()
-                .filter(|(on, _)| *on)
-                .map(|(_, w)| *w)
-                .collect();
-            send(&format!("G10 L20 P0 {}", axes.join(" ")));
-        }
+        Action::Zero { x, y, z } => send(&zero_line(a, x, y, z)?),
         Action::SetWork { axis, value } => {
             let axis = axis.to_ascii_uppercase();
             if !matches!(axis, 'X' | 'Y' | 'Z') || !(-10000.0..=10000.0).contains(&value) {
@@ -300,20 +326,9 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             } else {
                 0.0
             };
-            send(&format!("G10 L20 P0 {axis}{}", fmt_num(value + surface)));
+            send(&set_origin_line(&format!("{axis}{}", fmt_num(value + surface))));
         }
-        Action::Goto { to } => {
-            if let Travel::Known(lo, hi) = travel(a)
-                && let Some(e) = actions::goto_refusal(to, lo, hi)
-            {
-                return Err(e);
-            }
-            send(&match to {
-                Goto::Xy0 => "G90 G0 X0 Y0".to_string(),
-                Goto::Z0 => "G90 G0 Z0".to_string(),
-                Goto::ZTop => format!("G53 G0 Z{}", fmt_num(f64::from(z_top(a)))),
-            })
-        }
+        Action::Goto { to } => send(&goto_line(a, to)?),
         Action::Wcs { name } => {
             if !gcode::WCS.contains(&name.as_str()) {
                 return Err(format!("Repère inconnu : {name}"));
@@ -350,6 +365,8 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             if line.is_empty() {
                 return Ok(());
             }
+            // Comme le bouton : sans attendre `Ev::Homing`.
+            a.homing |= actions::starts_homing(&line);
             send(&line);
             // Repère changé ou broche : relire l'état modal ($G) pour l'affichage.
             if ["G5", "M3", "M4", "M5"].iter().any(|p| line.starts_with(p)) {
@@ -367,9 +384,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             if let Some(e) = cmds.iter().find_map(|c| actions::line_refusal(c, &g)) {
                 return Err(format!("Macro {known} : {e}"));
             }
+            let homes = cmds.iter().any(|c| actions::starts_homing(c));
             for c in cmds {
                 send(c);
             }
+            a.homing |= homes;
         }
         Action::Override { byte } => {
             let _ = tx.send(Cmd::Realtime(byte));
@@ -397,6 +416,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             load_file(ui, a, path)?;
         }
         Action::StartJob { .. } => {
+            if ui.get_check_mode()
+                && let Some(e) = a.job.as_ref().and_then(|(_, l)| actions::check_mode_job_refusal(l))
+            {
+                return Err(e);
+            }
             let mut note = None;
             let job = match &a.job {
                 Some((_, lines)) if a.level_on => {
@@ -454,9 +478,10 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 None => Some(line),
             };
             let raise = raise_z(a, tp.max[2]);
-            let Some((at, r)) = at.and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r))) else {
-                return Err(format!("Reprise impossible à la ligne {n} (aucun déplacement avant)"));
-            };
+            let (at, r) = at
+                .ok_or_else(|| "aucun déplacement avant".to_string())
+                .and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r)))
+                .map_err(|e| format!("Reprise impossible à la ligne {n} : {e}"))?;
             let after: Vec<u32> = match &lv {
                 Some(l) => l.source[at..].to_vec(),
                 None => (at as u32..prog.len() as u32).collect(),
@@ -531,27 +556,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             let _ = std::fs::remove_file(autolevel::map_path());
         }
         Action::SetSetting { field, value } => {
-            let (lo, hi) = setting_range(field);
+            let (lo, hi) = settings::range(field);
             if !(lo..=hi).contains(&value) {
                 return Err(format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)));
             }
-            let s = &mut a.settings;
-            *match field {
-                SettingField::Plate => &mut s.plate,
-                SettingField::Depth => &mut s.depth,
-                SettingField::Feed => &mut s.feed,
-                SettingField::Retract => &mut s.retract,
-                SettingField::Spindle => &mut s.spindle,
-                SettingField::GridStep => &mut s.grid_step,
-                SettingField::GridMargin => &mut s.grid_margin,
-                SettingField::SurfX => &mut s.surf_x,
-                SettingField::SurfY => &mut s.surf_y,
-                SettingField::SurfTool => &mut s.surf_tool,
-                SettingField::SurfOverlap => &mut s.surf_overlap,
-                SettingField::SurfDepth => &mut s.surf_depth,
-                SettingField::SurfPass => &mut s.surf_pass,
-                SettingField::SurfFeed => &mut s.surf_feed,
-            } = value;
+            *a.settings.field_mut(field) = value;
             apply_settings(ui, &a.settings);
             match a.settings.save() {
                 Ok(()) => set_msg(ui, "Réglage enregistré", false),

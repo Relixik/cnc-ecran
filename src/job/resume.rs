@@ -4,7 +4,7 @@
 //! on remonte Z, on se place au-dessus du point de départ de la ligne choisie, on redescend
 //! doucement, puis on enchaîne la suite du programme.
 
-use crate::job::gcode::Modal;
+use crate::job::gcode::{Modal, Tracker, code, g_word, words};
 use crate::job::toolpath::Toolpath;
 
 pub struct Resume {
@@ -27,18 +27,52 @@ pub enum Raise {
 }
 
 impl Raise {
+    /// En mm : GRBL lit la cote dans les unités où il est, et un programme en pouces le laisse en G20.
     pub fn line(self) -> String {
         match self {
-            Raise::Machine(z) => format!("G53 G0 Z{}", fmt(z)),
-            Raise::Work(z) => format!("G90 G0 Z{}", fmt(z)),
+            Raise::Machine(z) => format!("G21 G53 G0 Z{}", fmt(z)),
+            Raise::Work(z) => format!("G21 G90 G0 Z{}", fmt(z)),
         }
     }
 }
 
+/// Pourquoi le point de départ de la ligne `n` n'est pas sûr : G92 et les trajets en G91 dépendent de la position
+/// de la fraise au moment où GRBL les a lus, que ni le reset ni un rechargement ne redonnent.
+fn unsafe_start(lines: &[String], n: usize) -> Option<String> {
+    let mut t = Tracker::new([0.0; 3]);
+    for l in &lines[..n] {
+        if words(l).iter().any(|&(c, v)| c == b'G' && code(v) == 920) {
+            return Some("le programme décale son origine (G92) avant cette ligne".into());
+        }
+        if t.step(l).is_some() && !t.modal.absolute {
+            return Some("le programme se déplace en relatif (G91) avant cette ligne".into());
+        }
+    }
+    None
+}
+
+/// Mouvement en mode arc continué sans son G2/G3 : la ligne de remise en état laisse G80, qui refuserait ses axes
+/// (error:31). On lui rend son code ; sans mot d'axe, G2/G3 serait refusé (error:26).
+fn with_motion(line: &str, before: &Modal) -> String {
+    let w = words(line);
+    let has_motion = w
+        .iter()
+        .any(|&(c, v)| c == b'G' && matches!(code(v), 0 | 10 | 20 | 30 | 382..=385 | 800));
+    let has_axis = w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z'));
+    if matches!(before.motion, 20 | 30) && !has_motion && has_axis {
+        format!("{}{line}", g_word(before.motion))
+    } else {
+        line.to_string()
+    }
+}
+
 /// `n` : index (à partir de 0) de la première ligne à exécuter.
-pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Option<Resume> {
+pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Result<Resume, String> {
     if n == 0 || n >= lines.len() {
-        return None;
+        return Err("aucun déplacement avant".into());
+    }
+    if let Some(e) = unsafe_start(lines, n) {
+        return Err(e);
     }
     let modal = Modal::after(&lines[..n]);
     // Point de départ de la ligne n : fin du dernier trajet avant elle (en mm, repère pièce).
@@ -47,31 +81,31 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Option<
         .iter()
         .take_while(|s| (s.line as usize) < n)
         .last()
-        .map(|s| s.b)?;
+        .map(|s| s.b)
+        .ok_or("aucun déplacement avant")?;
     let scale = if modal.inches { 25.4 } else { 1.0 };
     let plunge = modal.feed.map(|f| (f * scale).min(300.0)).unwrap_or(100.0);
 
     let mm = Modal {
         inches: false,
         absolute: true,
+        inverse_time: false,
         ..modal.clone()
     };
     let mut out = vec![mm.frame_line(), raise.line()];
-    if modal.spindle != 50 {
-        out.push(format!(
-            "M{} S{}",
-            modal.spindle / 10,
-            modal.speed.map(|s| fmt(s as f32)).unwrap_or_else(|| "10000".into())
-        ));
-        out.push("G4 P3".into());
-    }
+    out.extend(modal.spindle_lines());
     out.push(format!("G0 X{} Y{}", fmt(start[0]), fmt(start[1])));
-    out.push(format!("G0 Z{}", fmt(start[2] + 2.0)));
-    out.push(format!("G1 Z{} F{}", fmt(start[2]), fmt(plunge as f32)));
+    // Une ligne en rapide descend elle-même. Le Z suivi ignore G53/G28/G30 : redescendre avant un rapide le ferait
+    // passer à la hauteur de coupe.
+    if Modal::after(&lines[..=n]).motion != 0 {
+        out.push(format!("G0 Z{}", fmt((start[2] + 2.0).min(tp.max[2]).max(start[2]))));
+        out.push(format!("G1 Z{} F{}", fmt(start[2]), fmt(plunge as f32)));
+    }
     out.push(modal.restore_line());
     let preamble = out.len();
-    out.extend(lines[n..].iter().cloned());
-    Some(Resume { lines: out, preamble })
+    out.push(with_motion(&lines[n], &modal));
+    out.extend(lines[n + 1..].iter().cloned());
+    Ok(Resume { lines: out, preamble })
 }
 
 #[cfg(test)]
@@ -100,21 +134,97 @@ mod tests {
         assert_eq!(
             &r.lines[..r.preamble],
             [
-                "G21 G90 G17 G55",
-                "G53 G0 Z-2",
+                "G21 G90 G17 G94 G55",
+                "G21 G53 G0 Z-2",
                 "M3 S12000",
                 "G4 P3",
                 "G0 X30 Y10",
                 "G0 Z0",
                 "G1 Z-2 F300",
-                "G21 G90 G17 G55 G1 F600"
+                "G21 G90 G17 G94 G55 G1 F600"
             ]
         );
         assert_eq!(&r.lines[r.preamble..], ["G1Y30", "G1X10"]);
-        assert!(build(&lines, &tp, 0, Raise::Machine(-1.0)).is_none());
-        assert!(build(&lines, &tp, 99, Raise::Machine(-1.0)).is_none());
+        assert!(build(&lines, &tp, 0, Raise::Machine(-1.0)).is_err());
+        assert!(build(&lines, &tp, 99, Raise::Machine(-1.0)).is_err());
         let r = build(&lines, &tp, 7, Raise::Work(5.0)).unwrap();
-        assert_eq!(r.lines[1], "G90 G0 Z5", "sans origine, pas de G53");
+        assert_eq!(r.lines[1], "G21 G90 G0 Z5", "sans origine, pas de G53");
+    }
+
+    fn prog(l: &[&str]) -> (Vec<String>, Toolpath) {
+        let lines: Vec<String> = l.iter().map(|s| s.to_string()).collect();
+        let tp = parse_from(&lines, [0.0; 3]);
+        (lines, tp)
+    }
+
+    /// The tracker does not follow a G53 retract: plunging before a rapid would run it at the cutting depth.
+    #[test]
+    fn a_rapid_resumes_at_the_raise_height() {
+        let (lines, tp) = prog(&[
+            "G21G90",
+            "G0Z5",
+            "G0X10Y0",
+            "G1Z-2F100",
+            "G1X20",
+            "G53G0Z-1",
+            "G0X50Y50",
+            "G0Z1",
+            "G1Z-2",
+        ]);
+        let r = build(&lines, &tp, 6, Raise::Machine(-1.0)).unwrap();
+        let pre = &r.lines[..r.preamble];
+        assert!(pre.contains(&"G0 X20 Y0".to_string()), "{pre:?}");
+        assert!(
+            !pre.iter().any(|l| l.starts_with("G0 Z") || l.starts_with("G1 Z")),
+            "{pre:?}"
+        );
+    }
+
+    /// GRBL reads the raise in the units it is in: a program in inches turns Z-1 into Z-25.4.
+    #[test]
+    fn the_raise_is_in_millimetres() {
+        assert_eq!(Raise::Machine(-1.0).line(), "G21 G53 G0 Z-1");
+        assert_eq!(Raise::Work(5.0).line(), "G21 G90 G0 Z5");
+    }
+
+    /// G92 depends on where the tool was when it was read: it cannot be replayed after a reset.
+    #[test]
+    fn refuses_after_a_g92() {
+        let (lines, tp) = prog(&["G0X10Y10Z5", "G92X0Y0", "G0Z1", "G1Z-1F100", "G1X5"]);
+        let e = build(&lines, &tp, 4, Raise::Machine(-1.0)).err().unwrap();
+        assert!(e.contains("G92"), "{e}");
+    }
+
+    /// Relative moves start from the tool position at load time, which a reload after a power cut changes.
+    #[test]
+    fn refuses_after_relative_moves() {
+        let (lines, tp) = prog(&["G21G90", "G0X0Y0Z5", "G91", "G1Z-7F100", "G1X10", "G90", "G1X20"]);
+        let e = build(&lines, &tp, 6, Raise::Machine(-1.0)).err().unwrap();
+        assert!(e.contains("G91"), "{e}");
+        // G91 G28 Z0 moves nothing in work coordinates.
+        let (lines, tp) = prog(&["G91G28Z0", "G90", "G0X0Y0Z5", "G1Z-1F100", "G1X10"]);
+        assert!(build(&lines, &tp, 4, Raise::Machine(-1.0)).is_ok());
+    }
+
+    /// The restore line ends in G80: an arc continued without its G2/G3 would get error:31, tool in the stock.
+    #[test]
+    fn an_arc_without_its_g_word_gets_it_back() {
+        let (lines, tp) = prog(&["G21G90", "G0X0Y0Z1", "G1Z-1F100", "G2X10Y0I5J0", "X0Y0I-5J0", "F200"]);
+        let r = build(&lines, &tp, 4, Raise::Machine(-1.0)).unwrap();
+        assert!(r.lines[r.preamble - 1].contains("G80"), "{:?}", r.lines);
+        assert_eq!(r.lines[r.preamble], "G2X0Y0I-5J0");
+        // Without an axis word, G2 would be error:26.
+        let r = build(&lines, &tp, 5, Raise::Machine(-1.0)).unwrap();
+        assert_eq!(r.lines[r.preamble], "F200");
+    }
+
+    /// The approach must not climb above the program's top, which the travel check accepted.
+    #[test]
+    fn the_approach_stays_under_the_program_top() {
+        let (lines, tp) = prog(&["G21G90", "G0X0Y0Z0", "G1X10F100", "G1X20"]);
+        let r = build(&lines, &tp, 3, Raise::Machine(-1.0)).unwrap();
+        let pre = &r.lines[..r.preamble];
+        assert!(pre.contains(&"G0 Z0".to_string()), "{pre:?}");
     }
 
     /// A program without G54…G59 resumes in the work system active now, not in G54.
@@ -125,7 +235,7 @@ mod tests {
             .to_vec();
         let tp = parse_from(&lines, [0.0; 3]);
         let r = build(&lines, &tp, 4, Raise::Machine(-1.0)).unwrap();
-        assert_eq!(r.lines[0], "G21 G90 G17");
+        assert_eq!(r.lines[0], "G21 G90 G17 G94");
         assert!(
             !r.lines[..r.preamble].iter().any(|l| l.contains("G54")),
             "{:?}",

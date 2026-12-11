@@ -203,6 +203,7 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
             a.keypad_load = a.load_id;
             a.keypad_value = current.clone();
             a.keypad_fresh = true;
+            a.keypad_armed = false;
             ui.set_keypad_title(edit_title(target).into());
             ui.set_keypad_value(current.into());
             ui.set_keypad_alpha(target == 20);
@@ -231,6 +232,9 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
                 }
             }
             if let Some(ui) = weak.upgrade() {
+                if std::mem::replace(&mut a.keypad_armed, false) {
+                    ui.set_keypad_title(edit_title(a.keypad_target).into());
+                }
                 ui.set_keypad_value(a.keypad_value.clone().into());
             }
         }
@@ -264,6 +268,15 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
                     Err(e) => return set_msg(&ui, &e, true),
                 }
                 return ui.set_keypad_open(false);
+            }
+            // La défonceuse a son propre interrupteur : sans ce second appui, la fraise plongerait à l'arrêt.
+            if target == 30 && !std::mem::replace(&mut app.borrow_mut().keypad_armed, true) {
+                return ui.set_keypad_title(
+                    format!(
+                        "Ligne {text} : la défonceuse tourne ? Rallume-la à son interrupteur, puis appuie encore sur OK."
+                    )
+                    .into(),
+                );
             }
             let action = match target {
                 20 => Action::Mdi { line: text },

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use crate::job::gcode::{Modal, code, raw_words, words};
 use crate::machine::grbl::{self, Line, Status};
 use crate::machine::sim::Sim;
-use crate::settings::fmt_num;
 
 /// Taille du buffer de réception de GRBL (128) moins une marge.
 const RX_BUFFER: usize = 127;
@@ -177,7 +176,7 @@ pub fn strip_m6(line: &str) -> Option<String> {
 
 /// Ligne qui écrit l'EEPROM : l'AVR coupe la réception série pendant l'écriture, elle doit donc partir seule
 /// (doc GRBL 1.1 Interface, « EEPROM Issues »).
-fn writes_eeprom(line: &str) -> bool {
+pub(crate) fn writes_eeprom(line: &str) -> bool {
     let up = line.trim().to_ascii_uppercase();
     if up.starts_with('$') {
         return up.contains('=') && !up.starts_with("$J=");
@@ -428,11 +427,7 @@ impl Worker {
                     // celui du programme, puis la broche coupée pour le changement.
                     let modal = Modal::after(&j.lines[..j.next]);
                     self.user_q.push_back(modal.restore_line());
-                    if modal.spindle != 50 {
-                        let speed = modal.speed.map(|s| format!("S{}", fmt_num(s))).unwrap_or_default();
-                        self.user_q.push_back(format!("M{}{speed}", modal.spindle / 10));
-                        self.user_q.push_back("G4P3".into());
-                    }
+                    self.user_q.extend(modal.spindle_lines());
                     self.emit(Ev::JobResumed);
                 }
             }
@@ -893,6 +888,10 @@ impl Worker {
                     self.await_reboot();
                 }
                 self.stale = self.pending.len();
+                // Après ALARM:5, GRBL envoie encore `[PRB:…:0]` : ce n'est plus un résultat de palpage.
+                for e in &mut self.pending {
+                    e.3 = false;
+                }
                 // La suite d'une séquence manuelle (palpage…) supposait l'alarme absente ; les commandes `$`
                 // restent permises en alarme.
                 self.user_q.retain(|l| {
