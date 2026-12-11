@@ -9,10 +9,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::gcode::{Modal, code, words};
-use crate::grbl::{self, Line, Status};
+use crate::job::gcode::{Modal, code, words};
+use crate::machine::grbl::{self, Line, Status};
+use crate::machine::sim::Sim;
 use crate::settings::fmt_num;
-use crate::sim::Sim;
 
 /// Taille du buffer de réception de GRBL (128) moins une marge.
 const RX_BUFFER: usize = 127;
@@ -785,8 +785,8 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixtures;
-    use crate::sim::{SimLogRef, SimMove, SimOptions};
+    use crate::machine::sim::{SimLogRef, SimMove, SimOptions};
+    use crate::testutil::fixtures;
 
     fn worker() -> (Worker, Receiver<Ev>) {
         let (tx, rx) = mpsc::channel();
@@ -1138,8 +1138,8 @@ mod tests {
 
     /// Probes the grid through the link and returns the `[PRB]` contacts, and the events.
     fn probe_grid(w: &mut Worker, rx: &Receiver<Ev>, points: &[[f64; 2]]) -> (Vec<[f64; 3]>, Vec<Ev>) {
-        let p = crate::heightmap::ProbeParams::default();
-        let prog = crate::heightmap::probe_program(points, &p, 0.0, true);
+        let p = crate::leveling::heightmap::ProbeParams::default();
+        let prog = crate::leveling::heightmap::probe_program(points, &p, 0.0, true);
         w.handle_cmd(Cmd::StartJob(prog.into()));
         let evs = run_job(w, rx, Duration::from_secs(20));
         let contacts = evs
@@ -1156,7 +1156,7 @@ mod tests {
     /// leveled PCB program cuts 0.1 mm into the copper everywhere, though the board is 0.4 mm out of flat.
     #[test]
     fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
-        use crate::heightmap::{Grid, Map, ProbeParams};
+        use crate::leveling::heightmap::{Grid, Map, ProbeParams};
         let (mut w, rx, log) = sim_worker(SimOptions {
             speed: 1000.0,
             surface: Box::new(warped),
@@ -1175,7 +1175,7 @@ mod tests {
             prog.push(format!("G1X30Y{}", 2 + i));
         }
         prog.extend(["G0Z5".to_string(), "G0X0Y0".into()]);
-        let (lo, hi) = crate::gcode::cut_bounds(&prog).unwrap();
+        let (lo, hi) = crate::job::gcode::cut_bounds(&prog).unwrap();
         let grid = Grid::over(lo, hi, 0.5, 5.0);
         let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
         let (contacts, evs) = probe_grid(&mut w, &rx, &points);
@@ -1192,7 +1192,7 @@ mod tests {
         }
         assert!(map.spread() > 0.1, "the test board must be warped");
 
-        let lv = crate::level::apply(&prog, &map, [0.0, 0.0, 5.0]).unwrap();
+        let lv = crate::leveling::level::apply(&prog, &map, [0.0, 0.0, 5.0]).unwrap();
         log.lock().unwrap().moves.clear();
         w.handle_cmd(Cmd::StartJob(JobLines {
             lines: lv.lines,
@@ -1212,7 +1212,7 @@ mod tests {
     /// No contact on a point (ALARM:5): the probing stops there, and the contacts do not make a map.
     #[test]
     fn a_missed_contact_stops_the_grid_and_gives_no_map() {
-        use crate::heightmap::{Grid, Map, ProbeParams};
+        use crate::leveling::heightmap::{Grid, Map, ProbeParams};
         let (mut w, rx, _) = sim_worker(SimOptions {
             speed: 1000.0,
             surface: Box::new(|x, _| if x > 110.0 { STOCK_TOP - 5.0 } else { STOCK_TOP - 0.1 }),

@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 use crate::actions::Action;
-use crate::files::{self, Root, Roots};
+use crate::job::files::{self, Root, Roots};
+use crate::job::history;
+use crate::settings;
 use crate::shared::SharedRef;
-use crate::{history, settings};
 
 const HTTP_THREADS: usize = 4;
 const SSE_MAX: usize = 4;
@@ -26,22 +27,25 @@ const SSE_PING: Duration = Duration::from_secs(5);
 const UI_TIMEOUT: Duration = Duration::from_secs(2);
 const BODY_MAX: u64 = 64 * 1024;
 
-const INDEX_HTML: &str = include_str!("../web/index.html");
-const APP_CSS: &str = include_str!("../web/app.css");
-const APP_JS: &str = include_str!("../web/app.js");
-const VIEW3D_JS: &str = include_str!("../web/view3d.js");
-const GCODE_JS: &str = include_str!("../web/gcode.js");
-const ICONS_SLINT: &str = include_str!("../ui/icons.slint");
+const INDEX_HTML: &str = include_str!("../../web/index.html");
+const APP_CSS: &str = include_str!("../../web/app.css");
+const APP_JS: &str = include_str!("../../web/app.js");
+const VIEW3D_JS: &str = include_str!("../../web/view3d.js");
+const GCODE_JS: &str = include_str!("../../web/gcode.js");
+const ICONS_SLINT: &str = include_str!("../../ui/icons.slint");
 const FONTS: [(&str, &[u8]); 3] = [
     (
         "/fonts/Roboto-Regular.ttf",
-        include_bytes!("../ui/fonts/Roboto-Regular.ttf"),
+        include_bytes!("../../ui/fonts/Roboto-Regular.ttf"),
     ),
     (
         "/fonts/Roboto-Medium.ttf",
-        include_bytes!("../ui/fonts/Roboto-Medium.ttf"),
+        include_bytes!("../../ui/fonts/Roboto-Medium.ttf"),
     ),
-    ("/fonts/Roboto-Bold.ttf", include_bytes!("../ui/fonts/Roboto-Bold.ttf")),
+    (
+        "/fonts/Roboto-Bold.ttf",
+        include_bytes!("../../ui/fonts/Roboto-Bold.ttf"),
+    ),
 ];
 
 /// An action from a browser, executed on the UI thread; the result goes back on `reply`, with the
@@ -508,7 +512,7 @@ mod tests {
     fn history_lists_and_reloads_inside_roots_only() {
         let (port, dir, seen, _) = server_with(Ok(()), "history");
         std::fs::write(dir.join("h.nc"), "G0 X1").unwrap();
-        let rec = |start: u64, path: PathBuf| crate::history::Record {
+        let rec = |start: u64, path: PathBuf| crate::job::history::Record {
             start,
             file: "h.nc".into(),
             path: path.display().to_string(),
@@ -517,8 +521,8 @@ mod tests {
             reason: "liaison fermée".into(),
             line: Some(3),
         };
-        crate::history::append(&dir.join("config"), &rec(1, std::env::temp_dir().join("ailleurs.nc"))).unwrap();
-        crate::history::append(&dir.join("config"), &rec(2, dir.join("h.nc"))).unwrap();
+        crate::job::history::append(&dir.join("config"), &rec(1, std::env::temp_dir().join("ailleurs.nc"))).unwrap();
+        crate::job::history::append(&dir.join("config"), &rec(2, dir.join("h.nc"))).unwrap();
         let r = request(port, "GET", "/api/history", "");
         assert!(r.contains("\"result\":\"interrompu\""), "{r}");
         let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
@@ -532,7 +536,7 @@ mod tests {
         let r = request(port, "POST", "/api/history/reload", r#"{"start":1}"#);
         assert!(r.starts_with("HTTP/1.1 409"), "{r}");
         // A job finished since the table was drawn: a position would now point at another record.
-        crate::history::append(&dir.join("config"), &rec(3, std::env::temp_dir().join("autre.nc"))).unwrap();
+        crate::job::history::append(&dir.join("config"), &rec(3, std::env::temp_dir().join("autre.nc"))).unwrap();
         let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
         assert!(r.starts_with("HTTP/1.1 200"), "{r}");
     }

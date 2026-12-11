@@ -1,22 +1,13 @@
 mod actions;
 mod autolevel;
-mod files;
-#[cfg(test)]
-mod fixtures;
-mod gcode;
-mod grbl;
-mod heightmap;
-mod history;
-mod level;
-mod link;
-mod resume;
+mod job;
+mod leveling;
+mod machine;
 mod settings;
 mod shared;
-mod sim;
-#[cfg(test)]
-mod snapshots;
 mod surfacing;
-mod toolpath;
+#[cfg(test)]
+mod testutil;
 mod web;
 
 slint::include_modules!();
@@ -28,6 +19,10 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use slint::{Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
+
+use job::{files, gcode, history, resume, toolpath};
+use leveling::heightmap;
+use machine::{grbl, link};
 
 use actions::{Action, Gate, Goto, JogGuard, Origin, SettingField};
 use grbl::{Kind, Pos};

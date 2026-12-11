@@ -399,9 +399,9 @@ mod tests {
         assert_eq!(forbidden_char_line("G1 Xé1"), Some(1));
         assert_eq!(forbidden_char_line("G0 X1\tY2"), None, "tab is whitespace, removed");
         for example in [
-            include_str!("../gcodes/exemple_carre.nc"),
-            include_str!("../gcodes/exemple_changement_outil.nc"),
-            include_str!("../gcodes/exemple_poche.nc"),
+            include_str!("../../gcodes/exemple_carre.nc"),
+            include_str!("../../gcodes/exemple_changement_outil.nc"),
+            include_str!("../../gcodes/exemple_poche.nc"),
         ] {
             assert_eq!(forbidden_char_line(example), None);
         }

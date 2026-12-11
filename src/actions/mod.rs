@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::gcode::{code, words};
-use crate::grbl::{Kind, LINE_MAX, clean_gcode_line, forbidden_char};
+use crate::job::gcode::{code, words};
+use crate::machine::grbl::{Kind, LINE_MAX, clean_gcode_line, forbidden_char};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Origin {
@@ -481,7 +481,7 @@ pub fn label(action: &Action) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::grbl::Kind;
+    use crate::machine::grbl::Kind;
 
     fn idle() -> Gate {
         Gate {

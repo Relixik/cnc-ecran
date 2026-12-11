@@ -4,9 +4,9 @@
 //! The output keeps, for each line sent, the index of the program line it comes from: errors, progress and
 //! resumes keep talking about the user's file.
 
-use crate::gcode::{Tracker, code, words};
-use crate::grbl::LINE_MAX;
-use crate::heightmap::{LEVEL_LIMIT, Map};
+use crate::job::gcode::{Tracker, code, words};
+use crate::leveling::heightmap::{LEVEL_LIMIT, Map};
+use crate::machine::grbl::LINE_MAX;
 
 /// Longest leveled segment (mm). The map is linear between its points: a line is only cut where that is not
 /// enough, see `TOL`.
@@ -168,7 +168,7 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::heightmap::{Grid, Map};
+    use crate::leveling::heightmap::{Grid, Map};
 
     fn map(f: impl Fn(f64, f64) -> f64) -> Map {
         let grid = Grid::over([0.0, 0.0], [40.0, 40.0], 0.0, 5.0);
@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn flat_map_leaves_the_file_identical() {
-        let prog = crate::fixtures::cleaned(&crate::fixtures::pcb_isolation());
+        let prog = crate::testutil::fixtures::cleaned(&crate::testutil::fixtures::pcb_isolation());
         let grid_prog: Vec<String> = prog.iter().filter(|l| !l.starts_with("G4")).cloned().collect();
         let r = apply(&grid_prog, &map(|_, _| 0.0), [0.0; 3]).unwrap();
         assert_eq!(r.lines, grid_prog);
