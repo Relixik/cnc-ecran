@@ -5,6 +5,7 @@
 //! resumes keep talking about the user's file.
 
 use crate::job::gcode::{Tracker, code, raw_words, words};
+use crate::job::toolpath::{self, Toolpath};
 use crate::leveling::heightmap::{LEVEL_LIMIT, Map};
 use crate::machine::grbl::LINE_MAX;
 
@@ -20,6 +21,18 @@ pub struct Leveled {
     pub source: Vec<u32>,
     /// Lines cut outside the probed zone (the nearest edge height is used).
     pub outside: usize,
+}
+
+impl Leveled {
+    /// Path the bit really follows, numbered by program line. The job is tracked on it: on the unleveled path, the
+    /// bit runs `h(x, y)` away from every cut and no segment matches its position.
+    pub fn toolpath(&self, start: [f32; 3]) -> Toolpath {
+        let mut tp = toolpath::parse_from(&self.lines, start);
+        for s in &mut tp.segs {
+            s.line = self.source.get(s.line as usize).copied().unwrap_or(s.line);
+        }
+        tp
+    }
 }
 
 fn refusal(n: i32) -> Option<&'static str> {
@@ -179,6 +192,23 @@ mod tests {
     fn run(lines: &[String], start: [f64; 3]) -> Vec<[f64; 3]> {
         let mut t = Tracker::new(start);
         lines.iter().filter_map(|l| t.step(l)).map(|m| m.to).collect()
+    }
+
+    /// The job is tracked on the path the bit really follows: on the unleveled one, a cut 0.1 mm higher matches no
+    /// segment, and progress freezes for the whole pass.
+    #[test]
+    fn the_leveled_path_finds_the_bit_and_names_program_lines() {
+        let prog = lines(&["G21G90", "G0Z2", "G0X0Y5", "G1Z-0.1F100", "X40F300", "G0Z2"]);
+        let r = apply(&prog, &map(|_, _| 0.1), [0.0, 0.0, 5.0]).unwrap();
+        let bit = [20.0, 5.0, 0.0];
+        let plain = toolpath::parse_from(&prog, [0.0, 0.0, 5.0]);
+        assert_eq!(plain.locate(bit, 0, prog.len()), None);
+        let tp = r.toolpath([0.0, 0.0, 5.0]);
+        let i = tp
+            .locate(bit, 0, prog.len())
+            .expect("bit not found on the leveled path");
+        assert_eq!(tp.segs[i].line, 4);
+        assert!(tp.segs.iter().all(|s| (s.line as usize) < prog.len()));
     }
 
     #[test]

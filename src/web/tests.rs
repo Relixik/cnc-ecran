@@ -2,6 +2,7 @@ use super::*;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -46,6 +47,7 @@ fn history_lists_and_reloads_inside_roots_only() {
         result: "interrompu".into(),
         reason: "liaison fermée".into(),
         line: Some(3),
+        hash: Some(crate::job::files::text_hash("G0 X1")),
     };
     crate::job::history::append(&dir.join("config"), &rec(1, std::env::temp_dir().join("ailleurs.nc"))).unwrap();
     crate::job::history::append(&dir.join("config"), &rec(2, dir.join("h.nc"))).unwrap();
@@ -55,6 +57,7 @@ fn history_lists_and_reloads_inside_roots_only() {
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
     // The page resumes against this program, not whatever is loaded when the line is typed.
     assert!(r.contains("\"load\":7"), "{r}");
+    assert!(r.contains("\"resume_line\":3"), "{r}");
     let Ok(Action::LoadFile { path }) = seen.recv_timeout(Duration::from_secs(1)) else {
         panic!("no load")
     };
@@ -65,6 +68,10 @@ fn history_lists_and_reloads_inside_roots_only() {
     crate::job::history::append(&dir.join("config"), &rec(3, std::env::temp_dir().join("autre.nc"))).unwrap();
     let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    // Regenerated under the same name: the recorded line points into another program.
+    std::fs::write(dir.join("h.nc"), "G0 X2").unwrap();
+    let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
+    assert!(r.contains("\"resume_line\":null"), "{r}");
 }
 
 #[test]
@@ -88,6 +95,18 @@ fn attachment_name_cannot_inject_headers() {
     assert_eq!(n, "a__X-Y: z__.nc");
 }
 
+/// French names keep their accents in the downloaded file, through `filename*`.
+#[test]
+fn download_name_keeps_accents() {
+    let d = content_disposition(std::path::Path::new("pièce 2.nc"));
+    assert_eq!(
+        d,
+        "attachment; filename=\"pi_ce 2.nc\"; filename*=UTF-8''pi%C3%A8ce%202.nc"
+    );
+    let evil = content_disposition(std::path::Path::new("a\r\nX: \"y\".nc"));
+    assert!(evil.is_ascii() && !evil.contains(['\r', '\n']), "{evil}");
+}
+
 #[test]
 fn query_decodes_percent() {
     let q = query("/x?path=bo%C3%AEte%2Fa+b.nc&replace=1");
@@ -104,6 +123,9 @@ fn upload_list_load_and_traversal() {
     assert!(r.starts_with("HTTP/1.1 409"), "{r}");
     let r = request(port, "GET", "/api/files?root=gcodes&path=", "");
     assert!(r.contains("\"name\":\"a.nc\""), "{r}");
+    // The page badges a file by its whole real path: folder + name, as the loaded program's path is published.
+    let real = serde_json::to_string(&dir.canonicalize().unwrap()).unwrap();
+    assert!(r.contains(&format!("\"dir\":{real}")), "{r}");
     let r = request(port, "GET", "/api/files/download?root=gcodes&path=..%2F..%2Fx.nc", "");
     assert!(r.starts_with("HTTP/1.1 400"), "{r}");
     let r = request(port, "POST", "/api/files/load", r#"{"root":"gcodes","path":"a.nc"}"#);
@@ -322,9 +344,30 @@ fn sse_sends_state_first() {
 }
 
 #[test]
-fn sse_limit_is_4() {
+fn a_fifth_browser_gets_the_stream_and_the_oldest_is_closed() {
     let port = server(Ok(()));
-    let _open: Vec<_> = (0..4).map(|_| open_sse(port)).collect();
-    let r = request(port, "GET", "/api/events", "");
-    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    let mut open: Vec<_> = (0..SSE_MAX).map(|_| open_sse(port)).collect();
+    let (_fifth, head) = open_sse(port);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (oldest, _) = &mut open[0];
+    let rest = read_until(oldest, "event: evicted");
+    assert!(rest.contains("event: evicted"), "{rest}");
+}
+
+/// Four phones gone out of Wi-Fi range keep their sockets for about 15 minutes: a fifth browser takes the oldest
+/// place instead of being refused, and the evicted stream sees it is no longer live.
+#[test]
+fn a_new_browser_evicts_the_oldest_stream() {
+    let mut s = SseSlots::default();
+    let ids: Vec<u64> = (0..SSE_MAX).map(|_| s.open().unwrap()).collect();
+    let fifth = s.open().unwrap();
+    assert!(!s.live.contains(&ids[0]));
+    assert!(s.live.contains(&fifth));
+    assert_eq!(s.live.len(), SSE_MAX);
+    s.close(ids[0]);
+    assert_eq!((s.live.len(), s.threads), (SSE_MAX, SSE_MAX));
+    while s.threads < SSE_THREADS_MAX {
+        s.open().unwrap();
+    }
+    assert_eq!(s.open(), None, "blocked threads are capped");
 }

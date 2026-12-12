@@ -196,6 +196,7 @@ fn screen_buttons_map_to_guarded_actions() {
         include_str!("../../ui/pages/probe.slint"),
         include_str!("../../ui/pages/surfacing.slint"),
     ];
+    let widgets = include_str!("../../ui/widgets.slint");
     let quoted = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
     let mut commands = Vec::new();
     for slint in sources {
@@ -217,12 +218,15 @@ fn screen_buttons_map_to_guarded_actions() {
             } else if arg.contains('"') {
                 commands.extend(quoted(arg));
             } else {
-                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus.
+                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus, ou dans le widget dont
+                // le rappel la transmet (`WcsRow`).
+                let looped = |f: &&str| f.contains(&format!("for {arg} in ["));
                 let list = slint
                     .lines()
                     .take(i)
-                    .filter(|f| f.contains(&format!("for {arg} in [")))
-                    .last();
+                    .filter(looped)
+                    .last()
+                    .or_else(|| widgets.lines().find(looped));
                 commands.extend(quoted(list.expect("valeurs de la boucle")));
             }
         }
@@ -470,6 +474,29 @@ fn the_resume_line_is_offered_only_for_the_same_content() {
         resume_offer(Some(&(old.0, old.1)), None, std::path::Path::new("/g/plaque.nc"), 1),
         ResumeOffer::Line(7)
     );
+}
+
+/// The screen's list gives relative paths, the web and the history canonical ones: the same file must get its
+/// resume line, and its fingerprint check, whichever way it was opened.
+#[test]
+fn the_resume_line_follows_the_file_not_the_spelling_of_its_path() {
+    let dir = std::path::PathBuf::from(format!("target/cnc-resume-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rel = dir.join("plaque.nc");
+    std::fs::write(&rel, "G0X1\n").unwrap();
+    let canon = rel.canonicalize().unwrap();
+    assert_ne!(rel, canon);
+    let hash = Some(text_hash("G0X1\n"));
+    let pending = Some((rel.clone(), 121));
+    assert_eq!(
+        resume_offer(pending.as_ref(), hash, &canon, text_hash("G0X1\n")),
+        ResumeOffer::Line(121)
+    );
+    assert_eq!(
+        resume_offer(pending.as_ref(), hash, &canon, text_hash("G0X2\n")),
+        ResumeOffer::Changed
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Without homing (`$22=0`) the resume raises to the program's top in work Z. A program that clears its clamps with
@@ -1133,10 +1160,10 @@ fn grid_is_refused_for_a_program_the_leveling_refuses() {
 #[test]
 fn a_z_zero_keeps_the_map_frame_while_the_map_holds() {
     let a = mapped_app([6.0, 0.0, 0.0]);
-    assert_eq!(zero_line(&a, false, false, true).unwrap(), "G21 G10 L20 P0 Z0.07");
+    assert_eq!(zero_line(&a, false, false, true).unwrap().0, "G21 G10 L20 P0 Z0.07");
     // Zeroing X here moves the origin: the map no longer holds.
-    assert_eq!(zero_line(&a, true, true, true).unwrap(), "G21 G10 L20 P0 X0 Y0 Z0");
+    assert_eq!(zero_line(&a, true, true, true).unwrap().0, "G21 G10 L20 P0 X0 Y0 Z0");
     // ZÉRO XYZ right after « aller à X0 Y0 »: the origin stays, the map holds.
     let a = mapped_app([0.0, 0.0, 0.0]);
-    assert_eq!(zero_line(&a, true, true, true).unwrap(), "G21 G10 L20 P0 X0 Y0 Z0.01");
+    assert_eq!(zero_line(&a, true, true, true).unwrap().0, "G21 G10 L20 P0 X0 Y0 Z0.01");
 }

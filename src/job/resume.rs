@@ -167,7 +167,7 @@ mod tests {
         (lines, tp)
     }
 
-    /// The tracker does not follow a G53 retract: plunging before a rapid would run it at the cutting depth.
+    /// Le suivi ne voit pas une remontée G53 : redescendre avant un rapide le ferait passer à la hauteur de coupe.
     #[test]
     fn a_rapid_resumes_at_the_raise_height() {
         let (lines, tp) = prog(&[
@@ -190,8 +190,8 @@ mod tests {
         );
     }
 
-    /// Same after a G53 retract, but the next line is a cut: it ran at the retract height, the approach must not
-    /// bring it back to the depth before the retract.
+    /// Même cas après une remontée G53, mais la ligne suivante est une coupe : elle a tourné à la hauteur de la
+    /// remontée, l'approche ne doit pas la ramener à la profondeur d'avant.
     #[test]
     fn a_cut_after_a_machine_retract_stays_up() {
         for retract in ["G53G0Z-1", "G28G91Z0"] {
@@ -214,38 +214,40 @@ mod tests {
         }
     }
 
-    /// GRBL reads the raise in the units it is in: a program in inches turns Z-1 into Z-25.4.
+    /// GRBL lit la remontée dans les unités où il est : un programme en pouces change Z-1 en Z-25,4.
     #[test]
     fn the_raise_is_in_millimetres() {
         assert_eq!(Raise::Machine(-1.0).line(), "G21 G53 G0 Z-1");
         assert_eq!(Raise::Work(5.0).line(), "G21 G90 G0 Z5");
     }
 
-    /// Relative moves start from the tool position at load time, which a reload after a power cut changes.
+    /// Les trajets relatifs partent de la position de la fraise au chargement, qu'un rechargement après une coupure
+    /// change.
     #[test]
     fn refuses_after_relative_moves() {
         let (lines, tp) = prog(&["G21G90", "G0X0Y0Z5", "G91", "G1Z-7F100", "G1X10", "G90", "G1X20"]);
         let e = build(&lines, &tp, 6, Raise::Machine(-1.0)).err().unwrap();
         assert!(e.contains("G91"), "{e}");
-        // G91 G28 Z0 moves nothing in work coordinates.
+        // G91 G28 Z0 ne déplace rien en repère pièce.
         let (lines, tp) = prog(&["G91G28Z0", "G90", "G0X0Y0Z5", "G1Z-1F100", "G1X10"]);
         assert!(build(&lines, &tp, 4, Raise::Machine(-1.0)).is_ok());
     }
 
-    /// The restore line ends in G80: an arc continued without its G2/G3 would get error:31, tool in the stock.
+    /// La ligne de remise en état finit par G80 : un arc continué sans son G2/G3 prendrait error:31, fraise dans
+    /// la matière.
     #[test]
     fn an_arc_without_its_g_word_gets_it_back() {
         let (lines, tp) = prog(&["G21G90", "G0X0Y0Z1", "G1Z-1F100", "G2X10Y0I5J0", "X0Y0I-5J0", "F200"]);
         let r = build(&lines, &tp, 4, Raise::Machine(-1.0)).unwrap();
         assert!(r.lines[r.preamble - 1].contains("G80"), "{:?}", r.lines);
         assert_eq!(r.lines[r.preamble], "G2X0Y0I-5J0");
-        // Without an axis word, G2 would be error:26.
+        // Sans mot d'axe, G2 serait error:26.
         let r = build(&lines, &tp, 5, Raise::Machine(-1.0)).unwrap();
         assert_eq!(r.lines[r.preamble], "F200");
     }
 
-    /// An X/Y move after the retract does not bring the bit back down: the tracked Z is still the one before the
-    /// retract, and plunging there would rapid into uncut stock.
+    /// Un trajet X/Y après la remontée ne redescend pas la fraise : le Z suivi est encore celui d'avant la remontée,
+    /// et redescendre là ferait entrer un rapide dans la matière non usinée.
     #[test]
     fn an_x_y_move_after_a_machine_retract_stays_up() {
         for retract in ["G53G0Z-1", "G28"] {
@@ -268,8 +270,8 @@ mod tests {
         }
     }
 
-    /// A G28/G30 line right after an arc has an axis word but is not an arc move: G2 in front of it is error:24
-    /// (gcode.c), with the bit already plunged. The retract it makes is on the chosen line itself.
+    /// Une ligne G28/G30 juste après un arc a un mot d'axe mais n'est pas un arc : G2 devant elle donne error:24
+    /// (gcode.c), fraise déjà descendue. Sa remontée est sur la ligne choisie elle-même.
     #[test]
     fn a_retract_after_an_arc_is_sent_as_written() {
         let (lines, tp) = prog(&[
@@ -287,7 +289,7 @@ mod tests {
         assert!(!pre.iter().any(|l| l.starts_with("G1 Z")), "{pre:?}");
     }
 
-    /// The approach must not climb above the program's top, which the travel check accepted.
+    /// L'approche ne doit pas monter au-dessus du haut du programme, celui que le contrôle de course a accepté.
     #[test]
     fn the_approach_stays_under_the_program_top() {
         let (lines, tp) = prog(&["G21G90", "G0X0Y0Z0", "G1X10F100", "G1X20"]);
@@ -296,7 +298,7 @@ mod tests {
         assert!(pre.contains(&"G0 Z0".to_string()), "{pre:?}");
     }
 
-    /// A program without G54…G59 resumes in the work system active now, not in G54.
+    /// Un programme sans G54…G59 reprend dans le repère actif maintenant, pas en G54.
     #[test]
     fn resume_keeps_the_active_work_system() {
         let lines: Vec<String> = ["G21G90", "G0Z5", "G0X10Y10", "G1Z-1F100", "G1X30"]

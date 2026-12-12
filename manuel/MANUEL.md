@@ -220,7 +220,7 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 |---|---|
 | Ralentir / accélérer la coupe | **Corrections → Avance** : −10, −1, 100, +1, +10 (%) |
 | Ralentir les déplacements rapides | **Vitesse rapide** : 25 %, 50 %, 100 % |
-| Pause (vérifier, souffler les copeaux) | **PAUSE**, puis **REPRISE** (en haut, ou le gros bouton de la page Usinage) |
+| Pause (vérifier, souffler les copeaux) | **PAUSE**, puis **REPRISE** (bouton de la barre du haut) |
 | Problème | **STOP** — la machine freine puis s'arrête, la position est conservée |
 
 > En cas de danger immédiat (choc, pièce qui bouge) : **bouton d'arrêt d'urgence de la

@@ -969,7 +969,6 @@ impl Worker {
             Line::Status(st) => {
                 self.watched = true;
                 self.heard = true;
-                self.stop_progress(&st.state);
                 self.reset_if_stale(&st.state);
                 // Une carte occupée juste après son accueil (lignes de démarrage `$N`) a refusé `$$` et `$I`
                 // (error:8) : on les redemande au repos.
@@ -1006,7 +1005,10 @@ impl Worker {
                     self.request_config();
                 }
                 self.last_status = Some(st.clone());
-                self.emit(Ev::Status(st));
+                self.emit(Ev::Status(st.clone()));
+                // En dernier : la fin d'un arrêt exécute la (dé)connexion mise de côté, que ce rapport de l'ancienne
+                // carte ne doit pas suivre.
+                self.stop_progress(&st.state);
             }
             Line::Welcome(w) => {
                 // GRBL vient de redémarrer : tout ce qui était en vol est perdu.

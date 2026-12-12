@@ -433,8 +433,12 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                 set_msg(&ui, "Fichier introuvable dans les dossiers G-code", true);
                 return;
             };
-            if act(Action::LoadFile { path }) && record.result != "terminé" {
-                app.borrow_mut().resume_hint = record.line.map(|l| l.saturating_sub(1));
+            // Ligne de l'historique seulement dans le même contenu ; sinon, celle que `load_file` a contrôlée.
+            if act(Action::LoadFile { path }) {
+                let mut a = app.borrow_mut();
+                if let Some(l) = record.resume_line(a.job_hash) {
+                    a.resume_hint = Some(l.saturating_sub(1));
+                }
             }
         }
     });

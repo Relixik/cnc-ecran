@@ -100,6 +100,16 @@ pub fn resolve(roots: &Roots, root: Root, rel: &str) -> Result<PathBuf, String> 
     }
 }
 
+/// Real path of a listed folder, the root itself for an empty `rel`: the browser compares it with the loaded
+/// program's path to badge the right file, not any file of the same name in another folder.
+pub fn folder(roots: &Roots, root: Root, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        roots.base(root)
+    } else {
+        resolve(roots, root, rel)
+    }
+}
+
 /// An existing file path from history, kept only if it lies inside one of the roots.
 pub fn inside_roots(roots: &Roots, p: &Path) -> Option<PathBuf> {
     let real = p.canonicalize().ok()?;
@@ -142,6 +152,14 @@ pub fn read_for_load(p: &Path) -> Result<String, String> {
     Ok(match text.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_string(),
         None => text,
+    })
+}
+
+/// Fingerprint of a program's content (64-bit FNV-1a): stable across versions of the software, unlike the standard
+/// library's hasher. Saved with an interrupted job so a file regenerated under the same name gets no resume line.
+pub fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 

@@ -12,7 +12,7 @@ const GCODE = (() => {
       if (c === "(") paren = true;
       else if (c === ")") paren = false;
       else if (c === ";" && !paren) break;
-      else if (paren || /\s/.test(c)) continue;
+      else if (paren || /\s/.test(c) || c === "/") continue;
       else out += c >= "a" && c <= "z" ? c.toUpperCase() : c;
     }
     return out === "" || out === "%" ? null : out;

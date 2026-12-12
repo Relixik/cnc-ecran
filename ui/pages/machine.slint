@@ -2,7 +2,7 @@
 
 import { Icons } from "../icons.slint";
 import { Pal } from "../theme.slint";
-import { Icon, Btn, Panel, Caption } from "../widgets.slint";
+import { Icon, Btn, Panel, Caption, WcsRow } from "../widgets.slint";
 
 export component MachinePage inherits HorizontalLayout {
     in property <bool> connected;
@@ -144,15 +144,12 @@ export component MachinePage inherits HorizontalLayout {
                 padding: 12px;
                 spacing: 8px;
                 Caption { text: "Le zéro et le palpage s'appliquent au repère actif."; wrap: word-wrap; height: 20px; }
-                HorizontalLayout {
+                WcsRow {
                     height: 44px;
                     spacing: 4px;
-                    for w in ["G54", "G55", "G56", "G57", "G58", "G59"]: Btn {
-                        text: w;
-                        bg: w == root.wcs ? Pal.primary : Pal.btn;
-                        enabled: root.can-cmd;
-                        clicked => { root.command(w); }
-                    }
+                    wcs: root.wcs;
+                    enabled: root.can-cmd;
+                    picked(w) => { root.command(w); }
                 }
             }
         }

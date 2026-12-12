@@ -4,12 +4,11 @@
 //! channel and executed by the 30 ms UI timer through `perform`, like screen actions. Live state
 //! comes from `SharedRef` and is pushed to browsers with Server-Sent Events.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tiny_http::{Header, Method, Request, Response, Server};
@@ -22,6 +21,8 @@ use crate::shared::SharedRef;
 
 const HTTP_THREADS: usize = 4;
 const SSE_MAX: usize = 4;
+/// Stream threads, live or evicted but still blocked on a dead socket.
+const SSE_THREADS_MAX: usize = 16;
 const SSE_TICK: Duration = Duration::from_millis(100);
 const SSE_PING: Duration = Duration::from_secs(5);
 const UI_TIMEOUT: Duration = Duration::from_secs(2);
@@ -58,7 +59,7 @@ pub struct WebReq {
 struct Ctx {
     shared: SharedRef,
     ui: Sender<WebReq>,
-    sse_clients: AtomicUsize,
+    sse: Mutex<SseSlots>,
     icons_js: String,
     roots: Roots,
     config: PathBuf,
@@ -92,7 +93,7 @@ fn start(addr: &str, shared: SharedRef, ui: Sender<WebReq>, roots: Roots, config
     let ctx = Arc::new(Ctx {
         shared,
         ui,
-        sse_clients: AtomicUsize::new(0),
+        sse: Mutex::default(),
         icons_js: icons_js(ICONS_SLINT),
         roots,
         config,
@@ -144,6 +145,40 @@ fn attachment_name(p: &std::path::Path) -> String {
             }
         })
         .collect()
+}
+
+/// `Content-Disposition` keeping accents: `filename*` (RFC 6266) carries the UTF-8 name percent-encoded, still
+/// plain ASCII in the header; `filename` stays as the fallback for old clients.
+fn content_disposition(p: &std::path::Path) -> String {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let encoded: String = name
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'!'
+            | b'#'
+            | b'$'
+            | b'&'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    format!(
+        "attachment; filename=\"{}\"; filename*=UTF-8''{encoded}",
+        attachment_name(p)
+    )
 }
 
 fn header(name: &str, value: &str) -> Header {
@@ -224,7 +259,10 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
             }
         }
         (_, p) if p.starts_with("/api/files") => files_route(req, ctx, p, &url),
-        (Method::Get, "/api/history") => send_json(req, 200, serde_json::json!(history::read(&ctx.config))),
+        (Method::Get, "/api/history") => match history::read(&ctx.config) {
+            Ok(list) => send_json(req, 200, serde_json::json!(list)),
+            Err(e) => send_error(req, 500, &format!("Historique illisible : {e}")),
+        },
         (Method::Post, "/api/history/reload") => {
             let mut body = String::new();
             let _ = req.as_reader().take(BODY_MAX).read_to_string(&mut body);
@@ -232,12 +270,18 @@ fn handle(mut req: Request, ctx: &Arc<Ctx>) {
             let start = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v["start"].as_u64());
-            let record = start.and_then(|t| history::read(&ctx.config).into_iter().find(|r| r.start == t));
+            let record = start.and_then(|t| history::read(&ctx.config).ok()?.into_iter().find(|r| r.start == t));
             // The path comes from a text file: it must stay inside the G-code folders.
-            match record.and_then(|r| files::inside_roots(&ctx.roots, Path::new(&r.path))) {
-                Some(path) => run_action(req, ctx, Action::LoadFile { path }),
-                None => send_error(req, 409, "Fichier introuvable dans les dossiers G-code"),
-            }
+            let Some((record, path)) =
+                record.and_then(|r| files::inside_roots(&ctx.roots, Path::new(&r.path)).map(|p| (r, p)))
+            else {
+                return send_error(req, 409, "Fichier introuvable dans les dossiers G-code");
+            };
+            // The recorded line only in the same content: a file regenerated under the same name gets none.
+            let line = files::read_for_load(&path)
+                .ok()
+                .and_then(|text| record.resume_line(files::text_hash(&text)));
+            run_action_with(req, ctx, Action::LoadFile { path }, line)
         }
         (Method::Post, "/api/action") => {
             let mut body = String::new();
@@ -320,20 +364,21 @@ fn files_route(mut req: Request, ctx: &Arc<Ctx>, path: &str, url: &str) {
         (Method::Get, "/api/files") => match files::list(&ctx.roots, root, &rel) {
             Ok(entries) => {
                 let usb = ctx.roots.usb.as_ref().is_some_and(|u| u.is_dir());
-                send_json(req, 200, serde_json::json!({ "entries": entries, "usb": usb }));
+                let dir = files::folder(&ctx.roots, root, &rel).ok();
+                send_json(
+                    req,
+                    200,
+                    serde_json::json!({ "entries": entries, "usb": usb, "dir": dir }),
+                );
             }
             Err(e) => send_error(req, 400, &e),
         },
         (Method::Get, "/api/files/download") => match files::resolve(&ctx.roots, root, &rel) {
             Ok(p) => match std::fs::File::open(&p) {
                 Ok(f) => {
-                    let name = attachment_name(&p);
                     let resp = Response::from_file(f)
                         .with_header(header("Content-Type", "application/octet-stream"))
-                        .with_header(header(
-                            "Content-Disposition",
-                            &format!("attachment; filename=\"{name}\""),
-                        ));
+                        .with_header(header("Content-Disposition", &content_disposition(&p)));
                     let _ = req.respond(resp);
                 }
                 Err(e) => send_error(req, 404, &format!("Lecture impossible : {e}")),
@@ -400,46 +445,88 @@ impl Read for Exact<'_> {
 
 /// Hands the action to the UI thread and waits for its verdict.
 fn run_action(req: Request, ctx: &Ctx, action: Action) {
+    run_action_with(req, ctx, action, None)
+}
+
+/// `resume_line`: line to offer after a reload from the history, 1-based.
+fn run_action_with(req: Request, ctx: &Ctx, action: Action, resume_line: Option<usize>) {
     let (tx, rx) = channel();
     if ctx.ui.send(WebReq { action, reply: tx }).is_err() {
         return send_error(req, 503, "L'écran ne répond pas");
     }
     match rx.recv_timeout(UI_TIMEOUT) {
-        Ok(Ok(load)) => send_json(req, 200, serde_json::json!({ "ok": true, "load": load })),
+        Ok(Ok(load)) => send_json(
+            req,
+            200,
+            serde_json::json!({ "ok": true, "load": load, "resume_line": resume_line }),
+        ),
         Ok(Err(e)) => send_error(req, 409, &e),
         Err(_) => send_error(req, 504, "L'écran ne répond pas"),
     }
 }
 
+/// Live SSE streams, oldest first. A browser gone without closing (a phone out of Wi-Fi range) keeps its socket
+/// until TCP gives up, about 15 minutes: a new browser takes the oldest stream's place instead of being refused.
+#[derive(Default)]
+struct SseSlots {
+    live: VecDeque<u64>,
+    next: u64,
+    threads: usize,
+}
+
+impl SseSlots {
+    /// A new stream's id, evicting the oldest one when all places are taken; `None` past `SSE_THREADS_MAX`.
+    fn open(&mut self) -> Option<u64> {
+        if self.threads >= SSE_THREADS_MAX {
+            return None;
+        }
+        if self.live.len() >= SSE_MAX {
+            self.live.pop_front();
+        }
+        self.next += 1;
+        self.live.push_back(self.next);
+        self.threads += 1;
+        Some(self.next)
+    }
+
+    fn close(&mut self, id: u64) {
+        self.live.retain(|&l| l != id);
+        self.threads -= 1;
+    }
+}
+
 /// Releases an SSE slot when the client thread ends, however it ends.
-struct SseSlot<'a>(&'a AtomicUsize);
+struct SseSlot<'a>(&'a Mutex<SseSlots>, u64);
 impl Drop for SseSlot<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut s) = self.0.lock() {
+            s.close(self.1);
+        }
     }
 }
 
 fn sse(req: Request, ctx: &Arc<Ctx>) {
-    if ctx.sse_clients.fetch_add(1, Ordering::SeqCst) >= SSE_MAX {
-        ctx.sse_clients.fetch_sub(1, Ordering::SeqCst);
-        return send_error(req, 503, "Trop de navigateurs connectés (4 au plus)");
-    }
+    let Some(id) = ctx.sse.lock().ok().and_then(|mut s| s.open()) else {
+        return send_error(req, 503, "Trop de navigateurs connectés");
+    };
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let _slot = SseSlot(&ctx.sse_clients);
+        let _slot = SseSlot(&ctx.sse, id);
         // Raw stream: tiny_http's own response writer may buffer events.
         let mut w = req.into_writer();
-        let _ = stream_events(&mut w, &ctx.shared);
+        let alive = || ctx.sse.lock().is_ok_and(|s| s.live.contains(&id));
+        let _ = stream_events(&mut w, &ctx.shared, &alive);
     });
 }
 
-fn stream_events(w: &mut dyn Write, shared: &SharedRef) -> std::io::Result<()> {
+/// Streams until a write fails or `alive` says this stream was evicted, which the browser is then told.
+fn stream_events(w: &mut dyn Write, shared: &SharedRef, alive: &dyn Fn() -> bool) -> std::io::Result<()> {
     w.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
     )?;
     let (mut version, mut seq) = (None, 0);
     let mut last_write = Instant::now();
-    loop {
+    while alive() {
         let mut out = String::new();
         if let Ok(s) = shared.lock() {
             if version != Some(s.version) {
@@ -468,6 +555,9 @@ fn stream_events(w: &mut dyn Write, shared: &SharedRef) -> std::io::Result<()> {
         }
         std::thread::sleep(SSE_TICK);
     }
+    // tiny_http keeps the socket's read half: the browser sees no end of stream, so it is told.
+    w.write_all(b"event: evicted\ndata: {}\n\n")?;
+    w.flush()
 }
 
 #[cfg(test)]

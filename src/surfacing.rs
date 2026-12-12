@@ -3,7 +3,8 @@
 //! Origin X0 Y0 at the front left corner of the zone, Z0 on the highest point of the part. The tool centre
 //! sweeps the whole zone and goes past each X end by its radius plus 1 mm, so it plunges outside the part.
 
-use crate::settings::fmt_num;
+use crate::actions::SettingField as F;
+use crate::settings::{fmt_num, range};
 
 /// Above this, a pass is plunged at this feed (mm/min).
 const PLUNGE_MAX: f64 = 300.0;
@@ -28,22 +29,34 @@ pub struct Surfacing {
 }
 
 impl Surfacing {
+    /// Same bounds as the keypad, the web and the settings file (`settings::range`), in one place.
     fn check(&self) -> Result<(), String> {
-        let ok = |v: f64, lo: f64, hi: f64| v.is_finite() && (lo..=hi).contains(&v);
-        if !ok(self.x, 1.0, 400.0) || !ok(self.y, 1.0, 400.0) {
-            return Err("Zone de 1 à 400 mm de côté".into());
+        let ok = |v: f64, f: F| {
+            let (lo, hi) = range(f);
+            v.is_finite() && (lo..=hi).contains(&v)
+        };
+        let span = |f: F| {
+            let (lo, hi) = range(f);
+            format!("{} à {}", fmt_num(lo), fmt_num(hi)).replace('.', ",")
+        };
+        if !ok(self.x, F::SurfX) || !ok(self.y, F::SurfY) {
+            return Err(format!("Zone de {} mm de côté", span(F::SurfX)));
         }
-        if !ok(self.tool, 1.0, 50.0) {
-            return Err("Diamètre de fraise de 1 à 50 mm".into());
+        if !ok(self.tool, F::SurfTool) {
+            return Err(format!("Diamètre de fraise de {} mm", span(F::SurfTool)));
         }
-        if !ok(self.overlap, 10.0, 90.0) {
-            return Err("Recouvrement de 10 à 90 %".into());
+        if !ok(self.overlap, F::SurfOverlap) {
+            return Err(format!("Recouvrement de {} %", span(F::SurfOverlap)));
         }
-        if !ok(self.depth, 0.05, 20.0) || !ok(self.pass, 0.05, 5.0) {
-            return Err("Profondeur de 0,05 à 20 mm, passes de 0,05 à 5 mm".into());
+        if !ok(self.depth, F::SurfDepth) || !ok(self.pass, F::SurfPass) {
+            return Err(format!(
+                "Profondeur de {} mm, passes de {} mm",
+                span(F::SurfDepth),
+                span(F::SurfPass)
+            ));
         }
-        if !ok(self.feed, 50.0, 5000.0) {
-            return Err("Avance de 50 à 5000 mm/min".into());
+        if !ok(self.feed, F::SurfFeed) {
+            return Err(format!("Avance de {} mm/min", span(F::SurfFeed)));
         }
         Ok(())
     }
@@ -197,7 +210,27 @@ mod tests {
                 .contains("fraise")
         );
         assert!(Surfacing { overlap: 95.0, ..job() }.program().is_err());
-        assert!(Surfacing { x: 500.0, ..job() }.summary().contains("400"));
+        assert_eq!(Surfacing { x: 500.0, ..job() }.summary(), "Zone de 1 à 400 mm de côté");
+        assert_eq!(
+            Surfacing { pass: 0.01, ..job() }.summary(),
+            "Profondeur de 0,05 à 20 mm, passes de 0,05 à 5 mm"
+        );
+        // Every value the keypad accepts makes a program: the two checks cannot disagree.
+        for f in [
+            F::SurfX,
+            F::SurfY,
+            F::SurfTool,
+            F::SurfOverlap,
+            F::SurfDepth,
+            F::SurfPass,
+            F::SurfFeed,
+        ] {
+            let mut s = crate::settings::Settings::default();
+            for v in [range(f).0, range(f).1] {
+                *s.field_mut(f) = v;
+                assert!(s.surfacing().program().is_ok(), "{f:?} = {v}");
+            }
+        }
         assert_eq!(job().file_name(), "surfacage-100x50.nc");
         assert_eq!(Surfacing { x: 80.5, ..job() }.file_name(), "surfacage-80_5x50.nc");
         assert!(

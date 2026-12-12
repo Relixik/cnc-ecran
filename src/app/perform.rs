@@ -237,8 +237,8 @@ pub(super) fn set_origin_line(axes: &str) -> String {
     format!("G21 G10 L20 P0 {axes}")
 }
 
-/// Ligne du bouton ZÉRO sur les axes demandés.
-pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<String, String> {
+/// Ligne du bouton ZÉRO sur les axes demandés, et la hauteur de carte prise pour Z (0 sans carte).
+pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<(String, f64), String> {
     let surface = if z { autolevel::zero_surface(a, x, y)? } else { 0.0 };
     let z0 = format!("Z{}", fmt_num(surface));
     let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
@@ -246,7 +246,7 @@ pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<String, St
         .filter(|(on, _)| *on)
         .map(|(_, w)| *w)
         .collect();
-    Ok(set_origin_line(&axes.join(" ")))
+    Ok((set_origin_line(&axes.join(" ")), surface))
 }
 
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
@@ -419,6 +419,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         Action::Zero { .. } | Action::SetWork { .. } | Action::Wcs { .. } | Action::Mdi { .. } | Action::Macro { .. }
     );
     let rereads = action_rereads_modal(&action);
+    let msg_before = ui.get_message();
     let tx = a.tx.clone();
     let send = |s: &str| {
         let _ = tx.send(Cmd::Send(s.to_string()));
@@ -460,9 +461,10 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         }
         Action::Unlock => send("$X"),
         Action::Zero { x, y, z } => {
-            send(&zero_line(a, x, y, z)?);
+            let (line, surface) = zero_line(a, x, y, z)?;
+            send(&line);
             if z {
-                zero_note(ui, a, autolevel::zero_surface(a, x, y)?);
+                zero_note(ui, a, surface);
             }
         }
         Action::SetWork { axis, value } => {
@@ -590,9 +592,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err(e);
             }
             let mut note = None;
+            let mut level_tp = None;
             let job = match &a.job {
                 Some((_, lines)) if a.level_on => {
                     let lv = autolevel::leveled(a, lines)?;
+                    level_tp = Some(lv.toolpath(a.wpos.unwrap_or_default()));
                     if lv.outside > 0 {
                         note = Some(format!(
                             "Autonivelage : {} lignes hors de la carte, hauteur du bord utilisée",
@@ -611,13 +615,14 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 let _ = tx.send(Cmd::StartJob(job));
                 a.job_starting = true;
             }
+            a.level_tp = level_tp;
             a.job_first = 0;
             a.sent_line = 0;
-            if travel(a) == Travel::NoHoming {
-                set_msg(ui, NO_HOMING_NOTICE, true);
-            } else if let Some(n) = note {
-                set_msg(ui, &n, true);
-            }
+            a.start_notice = if travel(a) == Travel::NoHoming {
+                Some((NO_HOMING_NOTICE.into(), true))
+            } else {
+                note.map(|n| (n, true))
+            };
         }
         Action::ResumeAt { line, .. } => {
             let n = line + 1;
@@ -657,14 +662,15 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 None => (at as u32..prog.len() as u32).collect(),
             };
             let source = std::iter::repeat_n(link::ADDED, r.preamble).chain(after).collect();
+            a.level_tp = lv.as_ref().map(|l| l.toolpath(a.wpos.unwrap_or_default()));
             a.job_first = line;
             a.sent_line = line;
             let _ = tx.send(Cmd::StartJob(JobLines { lines: r.lines, source }));
             a.job_starting = true;
-            match travel(a) {
-                Travel::NoHoming => set_msg(ui, NO_HOMING_NOTICE, true),
-                _ => set_msg(ui, &format!("Reprise à la ligne {n}"), false),
-            }
+            a.start_notice = Some(match travel(a) {
+                Travel::NoHoming => (NO_HOMING_NOTICE.into(), true),
+                _ => (format!("Reprise à la ligne {n}"), false),
+            });
         }
         Action::ResumeToolChange => {
             let raise = tool_change_raise(a).line();
@@ -760,7 +766,8 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
     if rereads {
         let _ = a.tx.send(Cmd::Send("$G".into()));
     }
-    if origin == Origin::Web {
+    // Un message posé par l'action (avertissement de chargement, palpage…) passe avant l'origine de la demande.
+    if origin == Origin::Web && ui.get_message() == msg_before {
         set_msg(ui, &format!("Depuis le PC : {label}"), false);
     }
     Ok(())

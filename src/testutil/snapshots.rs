@@ -108,6 +108,16 @@ fn screen_snapshots() {
             ui.set_selected_file(2);
             ui.set_delete_armed(true);
         }),
+        ("pave-usinage", 2, |ui| {
+            running(ui);
+            ui.set_keypad_title("Reprendre à la ligne".into());
+            ui.set_keypad_open(true);
+        }),
+        ("pave-gcode", 3, |ui| {
+            ui.set_keypad_title("Commande G-code".into());
+            ui.set_keypad_alpha(true);
+            ui.set_keypad_open(true);
+        }),
         ("macros", 0, |ui| {
             let m: Vec<SharedString> = vec!["Parking".into(), "Au-dessus du zéro".into()];
             ui.set_macros(ModelRc::new(VecModel::from(m)));

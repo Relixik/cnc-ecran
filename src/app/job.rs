@@ -352,13 +352,7 @@ pub(super) fn resume_file() -> PathBuf {
     settings::config_dir().join("reprise.txt")
 }
 
-/// Empreinte du contenu d'un programme (FNV-1a 64 bits) : stable d'une version du logiciel à l'autre, contrairement
-/// au hasher de la bibliothèque standard.
-pub(super) fn text_hash(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
+pub(super) use crate::job::files::text_hash;
 
 /// `hash` : empreinte du fichier, pour ne pas proposer la ligne dans un fichier régénéré sous le même nom.
 pub(super) fn save_resume(path: &Path, line: usize, hash: u64) {
@@ -409,9 +403,12 @@ pub(super) fn resume_offer(
     path: &Path,
     hash: u64,
 ) -> ResumeOffer {
+    // Chemin relatif depuis la liste de l'écran, canonique depuis le web ou l'historique : même fichier.
     match pending {
-        Some((p, _)) if p == path && saved_hash.is_some_and(|h| h != hash) => ResumeOffer::Changed,
-        Some((p, l)) if p == path => ResumeOffer::Line(*l),
+        Some((p, l)) if super::file_list::same_file(p, path) => match saved_hash {
+            Some(h) if h != hash => ResumeOffer::Changed,
+            _ => ResumeOffer::Line(*l),
+        },
         _ => ResumeOffer::None,
     }
 }
@@ -485,7 +482,8 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
         }
         ResumeOffer::None => None,
     };
-    a.job_path = Some(path);
+    // Canonique : le web compare ce chemin à celui du dossier qu'il affiche.
+    a.job_path = Some(path.canonicalize().unwrap_or(path));
     a.renderer.invalidate();
     a.path_fit = true;
     a.path_dirty = true;

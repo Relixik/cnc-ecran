@@ -279,6 +279,8 @@ pub const NO_HOME_Z: &str =
     "Prise d'origine de Z seul absente de ce firmware ($I sans l'option H) : utilise la prise d'origine complète";
 pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
+pub const DISCONNECT_WHILE_MOVING: &str =
+    "Machine en mouvement : utilise STOP d'abord. Une fois déconnecté, plus rien n'arrêterait le déplacement";
 
 /// Jog step typed on the keypad or sent by the web: the jog line's resolution up to the machine's travel.
 pub const JOG_STEPS: std::ops::RangeInclusive<f64> = 0.001..=400.0;
@@ -353,9 +355,10 @@ fn sets_z_origin(w: &[(u8, f64)]) -> bool {
     g(921) || g(431) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| c == b'Z'))
 }
 
-/// Sets an offset a GRBL reset clears (G92, G43.1); `$` lines are left to their own checks.
+/// Sets an offset a GRBL reset clears (G92, G43.1); `$` lines are left to their own checks, except startup lines
+/// (`$N0=G92…`), which GRBL runs again after every reset.
 fn sets_volatile_offset(clean: &str) -> bool {
-    !clean.starts_with('$')
+    (!clean.starts_with('$') || clean.starts_with("$N"))
         && words(clean)
             .iter()
             .any(|&(c, v)| c == b'G' && matches!(code(v), 920 | 431))
@@ -493,8 +496,12 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         {
             Err(if g.limit_alarm { RESET_FIRST } else { HOMING }.into())
         }
-        Connect { .. } => ok(!g.job_running),
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
+        // Port fermé, plus de STOP : GRBL finirait le déplacement seul.
+        Disconnect | Connect { .. } if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => {
+            Err(DISCONNECT_WHILE_MOVING.into())
+        }
+        Connect { .. } => ok(!g.job_running),
         Disconnect | Reset => ok(g.connected && !g.job_running),
         Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),
         JogStart { dx, dy, dz, feed, .. } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
@@ -512,6 +519,10 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
         Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
+        // Cibles et contrôle de course calculés avec la position et le WCO du dernier rapport.
+        Goto { .. } | Probe | ProbeGrid { .. } | CheckFlatness { .. } if g.origin_settling => {
+            Err(ORIGIN_SETTLING.into())
+        }
         Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(not_homed(g).into()),
         Goto { to: self::Goto::Xy0 } if !g.homing_off && !(g.homed[0] && g.homed[1]) => Err(GOTO_NOT_HOMED.into()),
         Goto { to: self::Goto::Z0 } if !g.homing_off && !g.homed[2] => Err(GOTO_NOT_HOMED.into()),

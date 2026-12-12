@@ -13,6 +13,7 @@ use crate::{AppWindow, FileEntry};
 
 use super::App;
 use super::format::{fmt_ago, fmt_duration, human_size, unix_now};
+use super::publish::set_msg;
 
 pub(super) fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -33,10 +34,17 @@ pub(super) fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 pub(super) fn refresh_files(ui: &AppWindow, a: &mut App) {
     let dirs = files::gcode_dirs();
     ui.set_usb_available(dirs.len() > 1);
+    // Clé retirée : l'onglet revient sur le dossier gcodes qu'affiche la liste (SUPPRIMER n'y est qu'en 0).
+    if ui.get_files_root() == 1 && dirs.len() <= 1 {
+        ui.set_files_root(0);
+    }
     let root = ui.get_files_root();
     let now = unix_now();
     let entries: Vec<FileEntry> = if root == 2 {
-        a.history = history::read(&settings::config_dir());
+        a.history = history::read(&settings::config_dir()).unwrap_or_else(|e| {
+            set_msg(ui, &format!("Historique illisible : {e}"), true);
+            Vec::new()
+        });
         a.history.reverse();
         a.files.clear();
         ui.set_files_dir("Usinages passés, le plus récent en haut".into());
@@ -166,6 +174,7 @@ pub(super) fn record_history(a: &mut App, result: &str, reason: &str, line: Opti
         result: result.into(),
         reason: reason.into(),
         line,
+        hash: Some(a.job_hash),
     };
     if let Err(e) = history::append(&settings::config_dir(), &r) {
         eprintln!("historique : {e}");

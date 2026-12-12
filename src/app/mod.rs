@@ -166,6 +166,10 @@ pub(super) struct App {
     stop_requested: bool,
     /// Lignes envoyées à la liaison, `JobStarted` pas encore reçu : compte comme un usinage pour les garde-fous.
     job_starting: bool,
+    /// Message à afficher à `JobStarted` (avertissement de lancement), qui sinon remplacerait celui de `perform`.
+    start_notice: Option<(String, bool)>,
+    /// Parcours du programme nivelé lancé, numéroté par ligne du fichier : pris par `JobStarted` pour le suivi.
+    level_tp: Option<Toolpath>,
     /// Broches actives du dernier rapport (`Pn:` : X Y Z fins de course, P sonde, D porte…).
     pins: String,
     /// Historique affiché sur l'écran, le plus récent d'abord.
@@ -262,7 +266,9 @@ impl App {
             wcs: String::new(),
             wcs_lost: String::new(),
             resume_hint: None,
-            pending_resume: saved.as_ref().map(|(p, l, _)| (p.clone(), *l)),
+            pending_resume: saved
+                .as_ref()
+                .map(|(p, l, _)| (p.canonicalize().unwrap_or_else(|_| p.clone()), *l)),
             resume_hash: saved.and_then(|(_, _, h)| h),
             job_hash: 0,
             last_resume_save: (Instant::now(), usize::MAX),
@@ -287,6 +293,8 @@ impl App {
             job_started_at: 0,
             stop_requested: false,
             job_starting: false,
+            start_notice: None,
+            level_tp: None,
             pins: String::new(),
             history: Vec::new(),
             probe: None,

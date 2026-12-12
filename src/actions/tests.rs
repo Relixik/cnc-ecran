@@ -544,6 +544,59 @@ fn check_reset_refused_while_moving() {
     }
 }
 
+/// Closing the port during a G0 or a macro leaves the move running with no STOP on the screen.
+#[test]
+fn check_disconnect_refused_while_moving() {
+    let connect = Action::Connect { port: "COM3".into() };
+    for state in [Kind::Run, Kind::Moving] {
+        let g = Gate { state, ..idle() };
+        assert_eq!(check(&Action::Disconnect, &g).unwrap_err(), DISCONNECT_WHILE_MOVING);
+        assert_eq!(check(&connect, &g).unwrap_err(), DISCONNECT_WHILE_MOVING);
+    }
+    for state in [Kind::Idle, Kind::Alarm, Kind::Hold] {
+        assert!(
+            check(&Action::Disconnect, &Gate { state, ..idle() }).is_ok(),
+            "{state:?}"
+        );
+        assert!(check(&connect, &Gate { state, ..idle() }).is_ok(), "{state:?}");
+    }
+    let offline = Gate {
+        connected: false,
+        ..Default::default()
+    };
+    assert!(check(&connect, &offline).is_ok());
+}
+
+/// Right after a zero, the last report still holds the old position and WCO: a probe target or a travel check
+/// computed from it is wrong.
+#[test]
+fn check_probes_and_gotos_wait_for_the_new_origin() {
+    let g = Gate {
+        origin_settling: true,
+        ..idle()
+    };
+    for a in [
+        Action::Probe,
+        Action::ProbeGrid { load: 0 },
+        Action::CheckFlatness { load: 0 },
+        Action::Goto { to: Goto::Xy0 },
+        Action::Goto { to: Goto::Z0 },
+    ] {
+        assert_eq!(check(&a, &g).unwrap_err(), ORIGIN_SETTLING, "{a:?}");
+        assert!(
+            check(
+                &a,
+                &Gate {
+                    homing_off: true,
+                    ..idle()
+                }
+            )
+            .is_ok(),
+            "{a:?}"
+        );
+    }
+}
+
 #[test]
 fn check_tool_change_keeps_the_xy_origin_and_refuses_dollar_commands() {
     let g = Gate {
@@ -782,7 +835,7 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
 #[test]
 fn offsets_a_reset_clears_are_refused_by_hand() {
     let mdi = |l: &str| check(&Action::Mdi { line: l.into() }, &idle());
-    for bad in ["G92 X0 Y0 Z0", "g92z0", "G43.1 Z0.1"] {
+    for bad in ["G92 X0 Y0 Z0", "g92z0", "G43.1 Z0.1", "$N0=G92Z0", "$N1=G43.1Z1"] {
         assert_eq!(mdi(bad).unwrap_err(), VOLATILE_OFFSET, "{bad}");
     }
     for good in ["G10 L20 P0 X0 Y0 Z0", "G92.1", "G49"] {

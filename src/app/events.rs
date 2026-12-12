@@ -204,7 +204,6 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_spindle_text(format!("{:.0}", st.spindle.unwrap_or(0.0)).into());
             ui.set_probe_contact(st.pins.as_deref().is_some_and(|p| p.contains('P')));
             a.pins = st.pins.unwrap_or_default();
-            ui.set_pins(a.pins.clone().into());
             ui.set_check_mode(st.state == "Check");
             if let Some((f, r, s)) = st.ov {
                 ui.set_ov_rapid(format!("{r}%").into());
@@ -309,6 +308,8 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
         }
         Ev::JobStarted(_) if a.probe_run.is_some() => {
+            a.start_notice = None;
+            a.level_tp = None;
             a.job_running = true;
             a.job_starting = false;
             ui.set_job_running(true);
@@ -325,8 +326,10 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.job_end = None;
             a.progress = (0, total);
             // Le premier trajet part de la position réelle de la fraise.
+            // Autonivelage : le parcours corrigé, celui que suit vraiment la fraise.
+            let level_tp = a.level_tp.take();
             if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
-                a.tp = toolpath::parse_from(lines, w);
+                a.tp = level_tp.unwrap_or_else(|| toolpath::parse_from(lines, w));
                 a.est = a.tp.remaining_times(a.rates, a.accel);
             }
             // Reprise : tout ce qui précède la ligne de départ est déjà usiné.
@@ -336,7 +339,11 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_locked(true);
             ui.set_job_running(true);
             ui.set_page(2);
-            set_msg(ui, "Usinage en cours", false);
+            let (msg, error) = a
+                .start_notice
+                .take()
+                .unwrap_or_else(|| ("Usinage en cours".into(), false));
+            set_msg(ui, &msg, error);
         }
         Ev::JobProgress { .. } if a.probe_run.is_some() => {}
         Ev::JobProgress { acked, total, line } => {

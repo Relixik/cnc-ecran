@@ -128,7 +128,10 @@ impl Settings {
         };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
-            let Ok(v) = v.trim().parse::<f64>() else { continue };
+            // Virgule décimale française acceptée, comme au pavé.
+            let Ok(v) = v.trim().replace(',', ".").parse::<f64>() else {
+                continue;
+            };
             let k = k.trim();
             if k == "broche_relais" {
                 s.spindle_relay = v != 0.0;
@@ -375,7 +378,7 @@ mod tests {
         std::fs::write(
             Settings::path(&dir),
             "palpage_vitesse = 1500\npalpage_descente_max = 0\nnivelage_pas = 0\npalpage_degagement = NaN\n\
-             palpage_epaisseur_plaque = 15.35\n",
+             palpage_epaisseur_plaque = 15,35\n",
         )
         .unwrap();
         let s = Settings::load_from(&dir);

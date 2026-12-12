@@ -262,9 +262,15 @@ function connectEvents() {
     $("lost").hidden = true;
     $("console").replaceChildren();
   };
+  // A fifth browser took this page's place: no automatic retry, or the pages would evict each other in turn.
+  es.addEventListener("evicted", () => {
+    es.close();
+    $("lost").textContent = "Page remplacée par un autre navigateur (4 au plus) : recharge-la pour reprendre la main.";
+    $("lost").hidden = false;
+  });
   es.onerror = () => {
     $("lost").hidden = false;
-    // EventSource gives up for good on an HTTP error (503 when 4 browsers are connected).
+    // EventSource gives up for good on an HTTP error (503 past the stream thread cap).
     if (es.readyState === EventSource.CLOSED) setTimeout(connectEvents, 3000);
   };
 }
@@ -316,7 +322,13 @@ const fmtSize = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} Mo` : n >=
 const fmtDate = (s) => new Date(s * 1000).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
 // undefined: not computed yet; null: no move.
 const fmtDims = (d) => (d === undefined ? "…" : d ? d.map((v) => v.toFixed(0)).join(" × ") + " mm" : "sans déplacement");
-const fmtDur = (s) => (s === undefined ? "…" : s === null ? "" : s >= 3600 ? `${Math.floor(s / 3600)} h ${String(Math.round((s % 3600) / 60)).padStart(2, "0")}` : `${Math.max(1, Math.round(s / 60))} min`);
+// Rounded to the minute first: 7170 s reads « 2 h 00 », not « 1 h 60 ».
+const fmtDur = (s) => {
+  if (s === undefined) return "…";
+  if (s === null) return "";
+  const m = Math.max(1, Math.round(s / 60));
+  return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}` : `${m} min`;
+};
 const SORTS = {
   date: (a, b) => b.modified - a.modified,
   name: (a, b) => a.name.localeCompare(b.name, "fr", { numeric: true }),
@@ -339,9 +351,11 @@ function fileBrowser(root) {
   const st = { path: "", sort: "date", desc: false, search: "", entries: [], rev: -1, live: "" };
   const join = (name) => (st.path ? `${st.path}/${name}` : name);
   const q = (p) => `root=${root}&path=${encodeURIComponent(p)}`;
-  const endsWith = (path, rel) => !!path && path.replaceAll("\\", "/").endsWith("/" + rel);
-  const isBusy = (rel) => !!snap && endsWith(snap.busy_path, rel);
-  const isResume = (rel) => !!snap && endsWith(snap.resume_path, rel);
+  // Whole real paths: `a.nc` here is not `old/a.nc`, nor `a.nc` on the USB key.
+  const norm = (p) => p.replaceAll("\\", "/");
+  const inDir = (path, name) => !!path && !!st.dir && norm(path) === `${norm(st.dir)}/${name}`;
+  const isBusy = (name) => !!snap && inDir(snap.busy_path, name);
+  const isResume = (name) => !!snap && inDir(snap.resume_path, name);
   let body = null;
 
   async function post(url, data) {
@@ -360,6 +374,7 @@ function fileBrowser(root) {
       return;
     }
     st.entries = j.entries;
+    st.dir = j.dir;
     if (root === "gcodes") tabs.find((t) => t.id === "usb").b.hidden = !j.usb;
     for (const e of st.entries) if (!e.dir) Object.assign(e, metaCached(root, join(e.name), e));
     draw();
@@ -409,7 +424,7 @@ function fileBrowser(root) {
   }
   function menuFor(anchor, e) {
     const rel = join(e.name);
-    const busy = isBusy(rel);
+    const busy = isBusy(e.name);
     const items = e.dir
       ? []
       : [
@@ -484,8 +499,8 @@ function fileBrowser(root) {
         const main = e.dir ? `<button data-do="open">Ouvrir</button>` : `<button data-do="load" class="primary">Charger</button>`;
         const menu = e.dir && root !== "gcodes" ? "" : `<button data-do="menu" title="Plus d'actions">⋯</button>`;
         return `<div class="file" data-i="${i}" title="${e.dir ? "Ouvrir le dossier" : "Clic : aperçu du parcours"}">
-          <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")} ${esc(e.name)}${isBusy(rel) ? `<span class="badge">chargé</span>` : ""}${
-            isResume(rel) ? `<span class="badge warn">interrompu L${snap.resume_line + 1}</span>` : ""
+          <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")} ${esc(e.name)}${isBusy(e.name) ? `<span class="badge">chargé</span>` : ""}${
+            isResume(e.name) ? `<span class="badge warn">interrompu L${snap.resume_line + 1}</span>` : ""
           }</span>
           <span class="fmeta">${meta}</span></div>${main}${menu}</div>`;
       })
@@ -694,12 +709,12 @@ function jogButton(label, dx, dy, dz, cls, col, row) {
 // Arrows and Page Up/Down also scroll the page and the console: they move the machine only while the
 // pointer is over the jog pad, so a scroll never becomes a plunge.
 const KEYS = { ArrowLeft: [-1, 0, 0], ArrowRight: [1, 0, 0], ArrowUp: [0, 1, 0], ArrowDown: [0, -1, 0], PageUp: [0, 0, 1], PageDown: [0, 0, -1] };
-// Space pauses or resumes a job or a move; Escape stops them (with a menu open, it only closes the menu).
+// Space pauses or resumes a job or a move; Escape stops them, and closes an open menu too.
 const moving = (s) => s.connected && (s.job_running || [KIND.run, KIND.moving, KIND.hold].includes(s.state_kind));
 let spaceTaken = false;
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (openMenu) return closeMenu();
+    if (openMenu) closeMenu();
     if (snap && moving(snap)) {
       e.preventDefault();
       jogStop();
@@ -1098,12 +1113,16 @@ setupControls();
 
 // --- 3D view: the job's toolpath, or the preview of a listed file ---
 const view = new View3D(document.querySelector("#view canvas"));
-const viewState = { jobId: -1, preview: null };
-/** The raw G-code file, parsed here: `start` is the tool position the first move leaves from. */
+const viewState = { jobId: -1, preview: null, seq: 0 };
+/** The raw G-code file, parsed here: `start` is the tool position the first move leaves from. Only the latest
+ * request is drawn: a big file answering late must not replace the program asked for after it. */
 async function loadInto(url, start) {
+  const n = ++viewState.seq;
   const r = await fetch(url);
+  if (n !== viewState.seq) return;
   if (!r.ok) return toast("Parcours illisible");
-  view.load(GCODE.parse(await r.text(), start));
+  const tp = GCODE.parse(await r.text(), start);
+  if (n === viewState.seq) view.load(tp);
 }
 async function showPreview(url, name) {
   viewState.preview = name;
@@ -1170,12 +1189,16 @@ const historyTab = (() => {
   async function reload() {
     if (!body || currentTab !== "history") return;
     const list = await fetch("/api/history").then((r) => r.json()).catch(() => []);
+    if (!Array.isArray(list)) {
+      body.innerHTML = `<p class="err">${esc(list.error || "Historique illisible")}</p>`;
+      return;
+    }
     body.innerHTML = list.length
       ? `<table class="files"><thead><tr><th>Fichier</th><th>Début</th><th>Durée</th><th>Fin</th><th></th></tr></thead><tbody>${list
           .map(
             (r) => `<tr><td>${esc(r.file)}</td><td>${fmtDate(r.start)}</td><td>${fmtSecs(r.seconds)}</td>
             <td class="${r.result === "terminé" ? "" : "err"}">${esc(r.result)}${r.reason ? ` : ${esc(r.reason)}` : ""}${r.line ? ` (ligne ${r.line})` : ""}</td>
-            <td class="act">${r.result !== "terminé" ? `<button data-start="${r.start}" data-line="${r.line ?? ""}">Recharger et reprendre</button>` : ""}</td></tr>`,
+            <td class="act">${r.result !== "terminé" ? `<button data-start="${r.start}">Recharger et reprendre</button>` : ""}</td></tr>`,
           )
           .join("")}</tbody></table>`
       : `<p class="dim">Aucun usinage enregistré.</p>`;
@@ -1184,7 +1207,8 @@ const historyTab = (() => {
         const r = await fetch("/api/history/reload", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ start: +b.dataset.start }) });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) return toast(j.error || `Erreur ${r.status}`);
-        const n = prompt("Fichier rechargé. Reprendre à la ligne n° :", b.dataset.line || "");
+        // Line checked by the server against the file's content: none if it was regenerated.
+        const n = prompt("Fichier rechargé. Reprendre à la ligne n° :", j.resume_line ?? "");
         if (n && +n >= 1 && confirm(ROUTER_ON)) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
       };
     }

@@ -1667,7 +1667,34 @@ fn disconnect_during_a_stop_waits_for_the_reset() {
     w.pump().unwrap();
     assert!(port.sent.lock().unwrap().contains(&rt::RESET));
     assert!(w.port.is_none());
-    assert!(rx.try_iter().any(|e| matches!(e, Ev::Disconnected(None))));
+    let evs: Vec<Ev> = rx.try_iter().collect();
+    let closed = evs.iter().position(|e| matches!(e, Ev::Disconnected(None)));
+    let closed = closed.expect("no Disconnected event");
+    assert!(
+        !evs[closed..].iter().any(|e| matches!(e, Ev::Status(_))),
+        "the old board's report followed the disconnection"
+    );
+}
+
+/// CONNECTER right after STOP: the report that ends the stop belongs to the old board. It must not be published
+/// after the connection, nor make the link reset a new board it has not heard yet.
+#[test]
+fn connect_during_a_stop_ignores_the_old_report() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.handle_cmd(Cmd::Connect(SIM_PORT.into()));
+    settle_stop(&mut w);
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET), "old board not reset");
+    assert!(w.reset_at.is_none(), "new board reset before it was heard");
+    let evs: Vec<Ev> = rx.try_iter().collect();
+    let opened = evs.iter().position(|e| matches!(e, Ev::Connected(_)));
+    let opened = opened.expect("no Connected event");
+    assert!(
+        !evs[opened..].iter().any(|e| matches!(e, Ev::Status(_))),
+        "old report published"
+    );
 }
 
 /// Wrong port or wrong speed: bytes come, but never a status report nor a welcome. The link gives up with a
