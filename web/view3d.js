@@ -2,13 +2,26 @@
 // Wireframe 3D view of the toolpath (same orthographic projection as the screen, toolpath.rs).
 
 const VIEW_PRESETS = [[0, 0], [-30, 55], [0, 90]]; // top, 3D, front (yaw, pitch in degrees)
-const CUT_LOW = [0x1e, 0x6f, 0xd0];
-const CUT_HIGH = [0x9c, 0xe0, 0xff];
 const Z_BINS = 8;
-// Done moves in orange: red is the accent colour of the page.
-const DONE = "#ffa726";
-const AXES = ["#ef5350", "#66bb6a", "#42a5f5"];
 const GRID_MM = 10;
+/** The `path` and axis colours of DESIGN.md, read from the page's tokens (app.css `:root`). */
+const PALETTE = (() => {
+  const css = getComputedStyle(document.documentElement);
+  const v = (name) => css.getPropertyValue(name).trim();
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return {
+    bg: v("--path-bg"),
+    grid: v("--path-grid"),
+    rapid: v("--path-rapid"),
+    // Done moves in orange: red is the accent colour of the page.
+    done: v("--path-done"),
+    cutLow: rgb(v("--path-cut-low")),
+    cutHigh: rgb(v("--path-cut-high")),
+    tool: v("--path-tool"),
+    tip: v("--primary"),
+    axes: [v("--ax-x"), v("--ax-y"), v("--ax-z")],
+  };
+})();
 
 class View3D {
   constructor(canvas) {
@@ -28,6 +41,8 @@ class View3D {
     this.done = null;
     this.tool = null;
     this.envelope = null;
+    // One finger pans instead of rotating (the page's « Déplacer »).
+    this.panMode = false;
     this.setupInput();
     new ResizeObserver(() => this.fit()).observe(canvas);
   }
@@ -180,7 +195,7 @@ class View3D {
       }
       const dc = this.doneLayer.getContext("2d");
       dc.lineWidth = 1.5 * dpr;
-      dc.strokeStyle = DONE;
+      dc.strokeStyle = PALETTE.done;
       dc.stroke(path);
       this.doneTo = done;
     }
@@ -190,13 +205,13 @@ class View3D {
       const [x, y, z] = this.tool;
       const tip = P(x, y, z);
       const top = P(x, y, z + 20 / this.scale);
-      ctx.strokeStyle = "#ffffff";
+      ctx.strokeStyle = PALETTE.tool;
       ctx.lineWidth = 3 * dpr;
       ctx.beginPath();
       ctx.moveTo(tip[0], tip[1]);
       ctx.lineTo(top[0], top[1]);
       ctx.stroke();
-      ctx.fillStyle = "#d41216";
+      ctx.fillStyle = PALETTE.tip;
       ctx.beginPath();
       ctx.arc(tip[0], tip[1], 4 * dpr, 0, 2 * Math.PI);
       ctx.fill();
@@ -217,7 +232,7 @@ class View3D {
 
   /** Background, grid, travel box, the whole toolpath (one path per colour: rapids and 8 height bands) and axes. */
   paintBase(ctx, P, dpr) {
-    ctx.fillStyle = "#161616";
+    ctx.fillStyle = PALETTE.bg;
     ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
     if (!this.segs) return;
     const zlo = this.min[2];
@@ -239,12 +254,12 @@ class View3D {
     }
     ctx.lineWidth = dpr;
     ctx.setLineDash([4 * dpr, 4 * dpr]);
-    ctx.strokeStyle = "rgba(128,128,128,0.6)";
+    ctx.strokeStyle = PALETTE.rapid;
     ctx.stroke(rapid);
     ctx.setLineDash([]);
     bins.forEach((p, k) => {
       const t = (k + 0.5) / Z_BINS;
-      ctx.strokeStyle = `rgb(${CUT_LOW.map((v, j) => Math.round(v + (CUT_HIGH[j] - v) * t)).join(",")})`;
+      ctx.strokeStyle = `rgb(${PALETTE.cutLow.map((v, j) => Math.round(v + (PALETTE.cutHigh[j] - v) * t)).join(",")})`;
       ctx.stroke(p);
     });
     this.drawAxes(ctx, P, dpr);
@@ -264,8 +279,10 @@ class View3D {
       grid.lineTo(...P(hi[0], y, 0));
     }
     ctx.lineWidth = dpr;
-    ctx.strokeStyle = "rgba(255,255,255,0.06)";
+    ctx.strokeStyle = PALETTE.grid;
+    ctx.globalAlpha = 0.5;
     ctx.stroke(grid);
+    ctx.globalAlpha = 1;
     if (!this.envelope) return;
     const [a, b] = this.envelope;
     const box = new Path2D();
@@ -279,7 +296,7 @@ class View3D {
       box.lineTo(...P(x, y, b[2]));
     }
     ctx.setLineDash([6 * dpr, 6 * dpr]);
-    ctx.strokeStyle = "rgba(160,160,160,0.45)";
+    ctx.strokeStyle = PALETTE.rapid;
     ctx.stroke(box);
     ctx.setLineDash([]);
   }
@@ -288,7 +305,7 @@ class View3D {
   drawAxes(ctx, P, dpr) {
     const o = P(0, 0, 0);
     ctx.lineWidth = 2 * dpr;
-    AXES.forEach((color, k) => {
+    PALETTE.axes.forEach((color, k) => {
       const t = P(k === 0 ? 1 : 0, k === 1 ? 1 : 0, k === 2 ? 1 : 0);
       const len = Math.hypot(t[0] - o[0], t[1] - o[1]);
       if (len < 1e-6) return;
@@ -301,15 +318,48 @@ class View3D {
     });
   }
 
+  /** Zooms by `f` around the view's centre. */
+  zoom(f) {
+    this.scale *= f;
+    this.pan = [this.pan[0] * f, this.pan[1] * f];
+    this.draw();
+  }
+
   setupInput() {
     const c = this.canvas;
     let drag = null;
+    // Two fingers on a touch screen: pinch to zoom.
+    const touches = new Map();
+    let pinch = 0;
+    const spread = () => {
+      const [a, b] = [...touches.values()];
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    };
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener("pointerdown", (e) => {
       c.setPointerCapture(e.pointerId);
-      drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+      touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (touches.size === 2) {
+        pinch = spread();
+        drag = null;
+        return;
+      }
+      drag = { x: e.clientX, y: e.clientY, pan: this.panMode || e.button === 2 || e.shiftKey };
     });
+    const lift = (e) => {
+      touches.delete(e.pointerId);
+      if (touches.size < 2) pinch = 0;
+    };
+    c.addEventListener("pointerup", lift);
+    c.addEventListener("pointercancel", lift);
     c.addEventListener("pointermove", (e) => {
+      if (touches.has(e.pointerId)) touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pinch && touches.size === 2) {
+        const d = spread();
+        if (d > 0) this.zoom(d / pinch);
+        pinch = d;
+        return;
+      }
       if (!drag) return;
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
@@ -329,10 +379,7 @@ class View3D {
       "wheel",
       (e) => {
         e.preventDefault();
-        const f = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-        this.scale *= f;
-        this.pan = [this.pan[0] * f, this.pan[1] * f];
-        this.draw();
+        this.zoom(e.deltaY < 0 ? 1.15 : 1 / 1.15);
       },
       { passive: false },
     );

@@ -8,8 +8,8 @@ const store = {
   set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
 };
 const KIND = { idle: 1, run: 2, hold: 3, alarm: 4, moving: 5 };
-// Pill colour per GRBL state, so the pill shows the controller's own state.
-const STATE_COLORS = { Idle: "var(--success)", Run: "var(--info)", Hold: "var(--warning)", Door: "var(--warning)", Jog: "var(--purple)", Home: "var(--purple)", Alarm: "var(--error)", Check: "var(--info)" };
+// Pill colour per GRBL state, so the pill shows the controller's own state (DESIGN.md: check mode in purple).
+const STATE_CLASS = { Idle: "k-idle", Run: "k-run", Hold: "k-hold", Door: "k-hold", Jog: "k-jog", Home: "k-jog", Alarm: "k-alarm", Check: "k-jog" };
 let snap = null;
 
 function icon(name) {
@@ -19,13 +19,14 @@ function icon(name) {
 function esc(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
+/** A refusal or an error of this page, in the message line under the header (announced, closable). */
 function toast(text) {
-  const t = $("toast");
-  t.textContent = text;
-  t.hidden = false;
+  $("toast-text").textContent = text;
+  $("toast").hidden = false;
   clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.hidden = true), 4000);
+  toast.timer = setTimeout(() => ($("toast").hidden = true), 10000);
 }
+$("toast-close").onclick = () => ($("toast").hidden = true);
 const num = (text) => parseFloat(String(text).trim().replace(",", "."));
 
 /** Fetches and parses a G-code file in a worker (`gcode.js`), off the page's thread: STOP and Escape stay live.
@@ -63,8 +64,13 @@ async function act(action) {
   }
 }
 
+/** Fires on the press, as on the screen: a finger that slides into a scroll still sends it. Keyboard clicks too. */
+function onPress(el, fn) {
+  el.addEventListener("pointerdown", (e) => e.button === 0 && !el.disabled && fn(e));
+  el.addEventListener("click", (e) => e.detail === 0 && !el.disabled && fn(e));
+}
 // Wired before anything else can throw; `setupHeader` adds its greying later.
-$("stop").onclick = () => act({ action: "stop" });
+onPress($("stop"), () => act({ action: "stop" }));
 // A file dropped outside the drop zone would make the browser open it in place of the page, STOP included.
 for (const type of ["dragover", "drop"]) document.addEventListener(type, (e) => e.preventDefault());
 
@@ -116,9 +122,68 @@ function button(label, action, rule, cls = "", iconName = "") {
     };
   return rule ? guard(b, rule) : b;
 }
-const confirmed = (question, action) => () => (confirm(question) ? action : null);
 // The 4040-PRO MAX router has its own power switch: the screen cannot turn it back on after a tool change.
-const ROUTER_ON = "La défonceuse tourne ?\nElle a son propre interrupteur : rallume-la avant de reprendre l'usinage.";
+const ROUTER_ON = "La défonceuse a son propre interrupteur : rallume-la avant de reprendre l'usinage.";
+
+/** Dialog in place of prompt() / confirm(), under the header so STOP stays reachable. Resolves the typed text
+ * (`value` given), true (a confirmation), or null when cancelled. */
+function ask({ title, text = "", value = null, numeric = true, ok = "Valider", danger = false }) {
+  const d = $("dialog");
+  if (d.open) d.close();
+  $("dialog-title").textContent = title;
+  $("dialog-text").textContent = text;
+  $("dialog-text").hidden = !text;
+  const input = $("dialog-input");
+  input.hidden = value === null;
+  input.value = value ?? "";
+  input.inputMode = numeric ? "decimal" : "text";
+  input.setAttribute("aria-label", title);
+  const okB = $("dialog-ok");
+  okB.textContent = ok;
+  okB.className = danger ? "armed" : "primary";
+  d.returnValue = "";
+  $("scrim").hidden = false;
+  d.show();
+  (value === null ? okB : input).focus();
+  if (value !== null) input.select();
+  return new Promise((resolve) => {
+    d.onclose = () => {
+      $("scrim").hidden = true;
+      resolve(d.returnValue === "ok" ? (value === null ? true : input.value) : null);
+    };
+  });
+}
+$("scrim").onclick = () => $("dialog").close();
+
+/** Two-tap confirmation, as on the screen: the first tap arms the button for 4 s, the second sends `action()`.
+ * `soft`: orange when armed (not destructive). */
+function armed(b, armedLabel, action, soft = false) {
+  let rest = null;
+  const disarm = () => {
+    if (!rest) return;
+    clearTimeout(rest.timer);
+    b.innerHTML = rest.html;
+    b.className = rest.cls;
+    b.title = rest.title;
+    delete b.dataset.armed;
+    rest = null;
+  };
+  b.onclick = () => {
+    if (rest) {
+      disarm();
+      const a = action();
+      if (a) act(a);
+      return;
+    }
+    rest = { html: b.innerHTML, cls: b.className, title: b.title, timer: setTimeout(disarm, 4000) };
+    b.dataset.armed = "1";
+    b.className = (soft ? "armed-soft " : "armed ") + b.className.replace(/\b(destructive|primary|ok)\b/g, "");
+    setLabel(b, armedLabel);
+    b.title = "Appuie à nouveau pour confirmer (4 s)";
+  };
+  b.addEventListener("blur", disarm);
+  return b;
+}
 
 // --- Pop-up menus ---
 let openMenu = null;
@@ -149,6 +214,7 @@ function popupMenu(anchor, items) {
   m.style.left = `${Math.max(8, Math.min(r.left, innerWidth - m.offsetWidth - 8))}px`;
   m.style.top = `${Math.max(8, top)}px`;
   openMenu = m;
+  m.querySelector("button:not(:disabled)")?.focus();
 }
 document.addEventListener("pointerdown", (e) => openMenu && !openMenu.contains(e.target) && closeMenu());
 document.addEventListener("scroll", closeMenu, true);
@@ -158,7 +224,7 @@ function render(s) {
   snap = s;
   const st = $("state");
   st.textContent = s.connected ? s.state_label : "Déconnecté";
-  st.style.background = (s.connected && STATE_COLORS[s.state.split(":")[0]]) || "var(--faint)";
+  st.className = `pill ${(s.connected && STATE_CLASS[s.state.split(":")[0]]) || ""}`;
   st.title = s.connected ? `État GRBL : ${s.state}` : "";
   $("unlock").hidden = !(s.connected && s.state_kind === KIND.alarm);
   $("pins").hidden = !s.connected;
@@ -192,7 +258,7 @@ function render(s) {
   // Without a relay GRBL's spindle output drives nothing: the router has only its own switch.
   $("spindle").parentElement.hidden = !s.spindle_relay;
 
-  $("job-name").textContent = s.job_name || "aucun programme";
+  $("job-name").textContent = s.job_name || "aucun fichier chargé";
   $("job-info").textContent = s.job_info;
   $("job-info").title = s.job_bounds;
   $("level-badge").hidden = !s.level.badge;
@@ -203,6 +269,7 @@ function render(s) {
   $("tool-change-text").textContent = s.tool_change_text;
   $("bar").style.width = `${(s.progress * 100).toFixed(1)}%`;
   $("pct").textContent = `${(s.progress * 100).toFixed(0)} %`;
+  $("bar").parentElement.setAttribute("aria-valuenow", (s.progress * 100).toFixed(0));
   $("lines").textContent = s.lines_total ? `ligne ${s.lines_done} / ${s.lines_total}` : "";
   const known = (v) => v && v !== "-";
   $("elapsed-box").hidden = !known(s.elapsed);
@@ -220,9 +287,10 @@ const renderHooks = [];
 const notice = { key: null, dismissed: null, actions: [] };
 function resumeAtHint() {
   const { load_id: load, resume_hint: line, job_name: name } = snap;
-  return confirm(`Reprendre ${name} à la ligne ${line + 1} ?\nLa fraise remonte, va au départ de cette ligne, redescend puis continue.`) && confirm(ROUTER_ON)
-    ? { action: "resume_at", line, load }
-    : null;
+  ask({ title: `Reprendre ${name} à la ligne ${line + 1}`, text: `La fraise remonte, va au départ de cette ligne, redescend puis continue.\n${ROUTER_ON}`, ok: "Reprendre" }).then(
+    (yes) => yes && act({ action: "resume_at", line, load }),
+  );
+  return null;
 }
 /** Rebuilt only when the message or the interrupted job changes; [button, rule] pairs. */
 function noticeActions(s) {
@@ -265,6 +333,7 @@ function setupConsoleTools() {
     b.title = tip;
     const draw = () => {
       b.classList.toggle("on", consoleOpts[key]);
+      b.setAttribute("aria-pressed", String(consoleOpts[key]));
       c.classList.toggle("hide-ok", consoleOpts.hideOk);
       if (consoleOpts.follow) c.scrollTop = c.scrollHeight;
     };
@@ -348,9 +417,9 @@ function setupHeader() {
   guard($("link"), (s) => !s.job_running && (s.connected || s.ports.length > 0)).onclick = () =>
     act(snap.connected ? { action: "disconnect" } : { action: "connect", port: $("ports").value });
   guard($("unlock"), (s) => can.manual(s) && s.state_kind === KIND.alarm).onclick = () => act({ action: "unlock" });
-  guard($("reset"), (s) => s.connected && !s.job_running && ![KIND.run, KIND.moving].includes(s.state_kind)).onclick = () =>
-    confirm("Réinitialiser le contrôleur GRBL ?\nUn mouvement en cours s'arrête net.") && act({ action: "reset" });
-  guard($("stop"), (s) => s.connected).onclick = () => act({ action: "stop" });
+  armed(guard($("reset"), (s) => s.connected && !s.job_running && ![KIND.run, KIND.moving].includes(s.state_kind)), "Confirmer", () => ({ action: "reset" }));
+  $("reset").dataset.tip = "Le contrôleur redémarre : un mouvement en cours s'arrête net.";
+  guard($("stop"), (s) => s.connected);
   $("stop").title = "Arrêt immédiat (touche Échap pendant un usinage ou un déplacement)";
   for (const b of document.querySelectorAll("button[data-icon]")) setLabel(b, b.textContent);
   $("notice-close").onclick = () => {
@@ -359,12 +428,11 @@ function setupHeader() {
   };
 
   const cam = $("camera");
-  const camBox = remember($("camera-box"), "Caméra", true);
+  remember($("camera-box"), "Caméra", false);
   cam.onerror = () => {
     cam.hidden = true;
     $("camera-off").hidden = false;
-    camBox.dataset.quiet = "1";
-    camBox.open = false;
+    $("camera-msg").hidden = false;
   };
   cam.src = `http://${location.hostname}:8080/stream`;
 }
@@ -375,6 +443,7 @@ let currentTab = null;
 function addTab(id, label, show) {
   const b = document.createElement("button");
   b.textContent = label;
+  b.setAttribute("role", "tab");
   b.onclick = () => openTab(id);
   $("tabs").appendChild(b);
   tabs.push({ id, b, show });
@@ -382,7 +451,10 @@ function addTab(id, label, show) {
 }
 function openTab(id) {
   currentTab = id;
-  for (const t of tabs) t.b.classList.toggle("on", t.id === id);
+  for (const t of tabs) {
+    t.b.classList.toggle("sel", t.id === id);
+    t.b.setAttribute("aria-selected", String(t.id === id));
+  }
   tabs.find((t) => t.id === id).show($("tab-body"));
 }
 
@@ -417,7 +489,8 @@ function metaCached(root, rel, e) {
 }
 
 function fileBrowser(root) {
-  const st = { path: "", sort: "date", desc: false, search: "", entries: [], rev: -1, live: "" };
+  // `loaded`: false until the first listing answers (« Chargement… », not « Dossier vide »).
+  const st = { path: "", sort: "date", desc: false, search: "", entries: [], rev: -1, live: "", loaded: false };
   const join = (name) => (st.path ? `${st.path}/${name}` : name);
   const q = (p) => `root=${root}&path=${encodeURIComponent(p)}`;
   // Whole real paths: `a.nc` here is not `old/a.nc`, nor `a.nc` on the USB key.
@@ -440,6 +513,7 @@ function fileBrowser(root) {
     const r = await fetch(`/api/files?${q(st.path)}`);
     const j = await r.json().catch(() => ({}));
     if (n !== st.seq) return;
+    st.loaded = true;
     if (!r.ok) {
       toast(j.error || "Dossier illisible");
       // The rows shown belong to the lost folder: menus would resolve their names against the new path.
@@ -489,19 +563,20 @@ function fileBrowser(root) {
         if (bar) bar.textContent = "";
         const j = JSON.parse(x.responseText || "{}");
         if (x.status === 409 && !replace && j.error === "Le fichier existe déjà") {
-          if (confirm(`${file.name} existe déjà. Le remplacer ?`)) return resolve(await upload(file, true));
+          if (await ask({ title: `${file.name} existe déjà`, text: "Le remplacer par le fichier envoyé ?", ok: "Remplacer", danger: true })) return resolve(await upload(file, true));
         } else if (x.status !== 200) toast(j.error || `Erreur ${x.status}`);
         resolve();
       };
       x.send(file);
     });
   }
-  function rename(rel, name) {
-    const to = prompt("Nouveau nom :", name);
+  async function rename(rel, name) {
+    const to = await ask({ title: `Renommer ${name}`, value: name, numeric: false, ok: "Renommer" });
     if (to && to !== name) post("/api/files/rename", { from: rel, to: join(to.trim()) });
   }
-  function remove(rel, name, dir) {
-    if (confirm(dir ? `Supprimer le dossier ${name} et tout son contenu ?\nC'est définitif.` : `Supprimer ${name} ?\nC'est définitif.`)) post("/api/files/delete", { path: rel });
+  async function remove(rel, name, dir) {
+    const text = dir ? "Le dossier et tout son contenu seront effacés. C'est définitif." : "C'est définitif.";
+    if (await ask({ title: `Supprimer ${name}`, text, ok: "Supprimer", danger: true })) post("/api/files/delete", { path: rel });
   }
   function menuFor(anchor, e) {
     const rel = join(e.name);
@@ -514,19 +589,19 @@ function fileBrowser(root) {
         ];
     if (root === "usb" && !e.dir) items.push({ label: "Copier dans gcodes", run: () => post("/api/files/copy", { from: rel, to: "" }) });
     if (root === "gcodes") {
-      items.push({ label: busy ? "Renommer (fichier chargé)" : "Renommer", disabled: busy, run: () => rename(rel, e.name) });
+      items.push({ label: busy ? "Renommer (fichier chargé)" : "Renommer…", disabled: busy, run: () => rename(rel, e.name) });
       items.push({ label: busy ? "Supprimer (fichier chargé)" : "Supprimer…", disabled: busy, cls: "destructive", run: () => remove(rel, e.name, e.dir) });
     }
     popupMenu(anchor, items);
   }
   function bar() {
-    body.innerHTML = `<div class="row files-bar"><span class="crumbs"></span>
-        <input class="search" type="search" placeholder="Rechercher…" title="Filtrer par nom">
-        <select class="sort" title="Trier par">${Object.entries({ date: "date", name: "nom", size: "taille", dims: "dimensions", duration: "durée" })
+    body.innerHTML = `<div class="row files-bar"><nav class="crumbs" aria-label="Dossier"></nav>
+        <input class="search" type="search" placeholder="Rechercher…" aria-label="Filtrer par nom">
+        <select class="sort" aria-label="Trier par">${Object.entries({ date: "date", name: "nom", size: "taille", dims: "dimensions", duration: "durée" })
           .map(([k, v]) => `<option value="${k}" ${k === st.sort ? "selected" : ""}>${v}</option>`)
           .join("")}</select><button class="dir"></button>
-        ${root === "gcodes" ? `<button class="mkdir">Nouveau dossier</button><label class="pick"><input type="file" multiple hidden>Envoyer…</label>` : ""}</div>
-      <div class="upload dim"></div>
+        ${root === "gcodes" ? `<button class="mkdir">Nouveau dossier…</button><button class="pick primary">Envoyer…</button><input type="file" multiple hidden>` : ""}</div>
+      <div class="upload dim" role="status"></div>
       <div class="list"></div>`;
     const search = body.querySelector(".search");
     search.value = st.search;
@@ -544,6 +619,8 @@ function fileBrowser(root) {
       draw();
     };
     const input = body.querySelector("input[type=file]");
+    const pick = body.querySelector(".pick");
+    if (pick) pick.onclick = () => input.click();
     if (input)
       input.onchange = async () => {
         for (const f of input.files) await upload(f);
@@ -551,22 +628,23 @@ function fileBrowser(root) {
       };
     const mk = body.querySelector(".mkdir");
     if (mk)
-      mk.onclick = () => {
-        const name = prompt("Nom du nouveau dossier :");
+      mk.onclick = async () => {
+        const name = await ask({ title: "Nouveau dossier", value: "", numeric: false, ok: "Créer" });
         if (name) post("/api/files/mkdir", { path: join(name.trim()) });
       };
   }
   function draw() {
     if (!body || currentTab !== root) return;
     if (!body.querySelector(".list")) bar();
-    body.querySelector(".crumbs").innerHTML = [`<a data-path="">${root === "usb" ? "Clé USB" : "gcodes"}</a>`]
-      .concat(st.path.split("/").filter(Boolean).map((p, i, a) => `<a data-path="${esc(a.slice(0, i + 1).join("/"))}">${esc(p)}</a>`))
+    body.querySelector(".crumbs").innerHTML = [`<button class="link" data-path="">${root === "usb" ? "Clé USB" : "gcodes"}</button>`]
+      .concat(st.path.split("/").filter(Boolean).map((p, i, a) => `<button class="link" data-path="${esc(a.slice(0, i + 1).join("/"))}">${esc(p)}</button>`))
       .join(" / ");
-    for (const a of body.querySelectorAll(".crumbs a")) a.onclick = () => go(a.dataset.path);
+    for (const a of body.querySelectorAll(".crumbs button")) a.onclick = () => go(a.dataset.path);
     // Each sort starts in its natural order (newest, A→Z, biggest, longest); the arrow reverses it.
     const dir = body.querySelector(".dir");
     dir.textContent = st.desc ? "↑" : "↓";
     dir.title = st.desc ? "Ordre inversé : cliquer pour l'ordre normal" : "Cliquer pour inverser l'ordre";
+    dir.setAttribute("aria-label", st.desc ? "Ordre inversé" : "Inverser l'ordre");
     const needle = st.search.trim().toLocaleLowerCase("fr");
     const sorted = st.entries
       .filter((e) => !needle || e.name.toLocaleLowerCase("fr").includes(needle))
@@ -578,21 +656,26 @@ function fileBrowser(root) {
           ? "dossier"
           : [fmtDims(e.dims), fmtDur(e.duration), fmtSize(e.size), fmtDate(e.modified)].filter(Boolean).map(esc).join(" · ");
         const main = e.dir ? `<button data-do="open">Ouvrir</button>` : `<button data-do="load" class="primary">Charger</button>`;
-        const menu = e.dir && root !== "gcodes" ? "" : `<button data-do="menu" title="Plus d'actions">⋯</button>`;
-        return `<div class="file" data-i="${i}" title="${e.dir ? "Ouvrir le dossier" : "Clic : aperçu du parcours"}">
+        const menu = e.dir && root !== "gcodes" ? "" : `<button data-do="menu" class="more" title="Plus d'actions" aria-label="Actions pour ${esc(e.name)}" aria-haspopup="menu">⋯</button>`;
+        const sel = !e.dir && viewState.preview === e.name ? " sel" : "";
+        return `<div class="file${sel}" data-i="${i}" title="${e.dir ? "Ouvrir le dossier" : "Clic : aperçu du parcours"}">
           <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")} ${esc(e.name)}${isBusy(e.name) ? `<span class="badge">chargé</span>` : ""}${
             isResume(e.name) ? `<span class="badge warn">interrompu L${snap.resume_line + 1}</span>` : ""
           }</span>
           <span class="fmeta">${meta}</span></div>${main}${menu}</div>`;
       })
       .join("");
-    const empty = needle ? `Aucun fichier ne contient « ${esc(st.search.trim())} ».` : root === "gcodes" ? "Dossier vide : glisse des fichiers G-code ici." : "Aucun fichier G-code.";
+    const empty = !st.loaded ? "Chargement…" : needle ? `Aucun fichier ne contient « ${esc(st.search.trim())} ».` : root === "gcodes" ? "Dossier vide : glisse des fichiers G-code ici ou appuie sur Envoyer…" : "Aucun fichier G-code.";
     const list = body.querySelector(".list");
     list.innerHTML = rows || `<p class="dim">${empty}</p>`;
     for (const row of list.querySelectorAll(".file")) {
       const e = sorted[+row.dataset.i];
       const rel = join(e.name);
-      row.onclick = () => (e.dir ? go(rel) : showPreview(`/api/files/download?${q(rel)}`, e.name));
+      row.onclick = () => {
+        if (e.dir) return go(rel);
+        showPreview(`/api/files/download?${q(rel)}`, e.name);
+        draw();
+      };
       for (const b of row.querySelectorAll("button")) {
         if (b.dataset.do === "load") b.disabled = !!(snap && snap.job_running);
         b.onclick = (ev) => {
@@ -609,6 +692,7 @@ function fileBrowser(root) {
     reload();
   }
   return {
+    redraw: () => draw(),
     show(el) {
       body = el;
       el.ondragover = (e) => {
@@ -664,7 +748,7 @@ const jogFeed = (dz) => Math.min(jogState[jogAxis(dz)].feed, feedCap(jogAxis(dz)
 function panel(title, ...children) {
   const p = document.createElement("section");
   p.className = "panel";
-  p.innerHTML = `<h2>${title}</h2>`;
+  p.innerHTML = `<div class="panel-head"><h2>${title}</h2></div>`;
   for (const c of children) p.appendChild(c);
   return p;
 }
@@ -700,12 +784,15 @@ function textOf(cls, text = "") {
   return d;
 }
 /** Presets plus a free value (comma or dot), capped by `cap()`. */
-function stepper(values, get, set, cap = () => Infinity) {
+function stepper(label, values, get, set, cap = () => Infinity) {
   const r = rowOf();
   r.classList.add("choice");
+  r.setAttribute("role", "group");
+  r.setAttribute("aria-label", label);
   const input = document.createElement("input");
   input.inputMode = "decimal";
   input.title = "Valeur libre";
+  input.setAttribute("aria-label", `${label} : valeur libre`);
   const btns = values.map((v) => {
     const b = document.createElement("button");
     b.textContent = String(v);
@@ -720,7 +807,8 @@ function stepper(values, get, set, cap = () => Infinity) {
   function draw() {
     const c = cap();
     btns.forEach((b, i) => {
-      b.classList.toggle("on", values[i] === get());
+      b.classList.toggle("sel", values[i] === get());
+      b.setAttribute("aria-pressed", String(values[i] === get()));
       b.disabled = values[i] > c;
     });
     if (document.activeElement !== input) input.value = String(Math.min(get(), c));
@@ -784,6 +872,9 @@ function jogButton(label, dx, dy, dz, cls, col, row) {
     } else jogStep(dx, dy, dz);
   };
   for (const ev of ["pointerup", "pointercancel", "lostpointercapture"]) b.addEventListener(ev, () => jogState.continuous && jogStop());
+  // Keyboard (Enter on the focused button): one step, whatever the mode.
+  b.addEventListener("click", (e) => e.detail === 0 && !b.disabled && jogStep(dx, dy, dz));
+  b.setAttribute("aria-label", `Déplacer ${label}`);
   return b;
 }
 
@@ -801,8 +892,14 @@ let spaceTaken = false;
 // keep it for keyboard navigation.
 document.addEventListener("click", (e) => { if (e.detail) e.target.closest?.("button")?.blur(); }, true);
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
+  // An open menu or dialog takes Escape for itself: closing it must not stop the job (STOP stays one click away).
+  if (e.key === "Escape" && (openMenu || $("dialog").open)) {
+    e.preventDefault();
     if (openMenu) closeMenu();
+    else $("dialog").close();
+    return;
+  }
+  if (e.key === "Escape") {
     if (mayMove()) {
       e.preventDefault();
       jogStop();
@@ -819,7 +916,8 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   const k = KEYS[e.key];
-  if (!k || !document.querySelector(".pad")?.matches(":hover")) return;
+  const pad = document.querySelector(".pad");
+  if (!k || !(pad?.matches(":hover") || pad?.contains(document.activeElement))) return;
   if (editable(document.activeElement) || !snap || !can.move(snap)) return;
   e.preventDefault();
   if (e.repeat) return;
@@ -836,10 +934,10 @@ document.addEventListener("keyup", (e) => {
 });
 
 // --- Positions: work position per axis with its zero and « = », the work offset in use ---
-function setPos(axis) {
-  const v = prompt(`Position pièce de ${axis} à définir ici (mm) :`, "0");
-  if (v === null || v.trim() === "" || Number.isNaN(num(v))) return null;
-  return { action: "set_work", axis, value: num(v) };
+async function setPos(axis) {
+  const v = await ask({ title: `Position pièce de ${axis}`, text: "Valeur à donner à la position actuelle (mm) :", value: "0" });
+  if (v === null || v.trim() === "" || Number.isNaN(num(v))) return;
+  act({ action: "set_work", axis, value: num(v) });
 }
 const axisEls = ["X", "Y", "Z"].map((n) => {
   const row = document.createElement("div");
@@ -847,8 +945,10 @@ const axisEls = ["X", "Y", "Z"].map((n) => {
   row.innerHTML = `<span class="n ax-${n}">${n}</span><span class="w">0.000</span>`;
   const zero = button("0", { action: "zero", x: n === "X", y: n === "Y", z: n === "Z" }, can.cmd);
   zero.title = `Zéro ${n} : la position actuelle devient ${n}0`;
-  const set = button("=", () => setPos(n), can.cmd);
-  set.title = `Définir la position pièce de ${n}`;
+  zero.setAttribute("aria-label", `Zéro ${n}`);
+  const set = button("", () => (setPos(n), null), can.cmd, "", "edit");
+  set.title = `Définir la position pièce de ${n}…`;
+  set.setAttribute("aria-label", `Définir la position pièce de ${n}`);
   const m = document.createElement("span");
   m.className = "m";
   row.append(zero, set, m);
@@ -858,15 +958,18 @@ const axisEls = ["X", "Y", "Z"].map((n) => {
 for (const w of ["G54", "G55", "G56", "G57", "G58", "G59"]) {
   const b = button(w, { action: "wcs", name: w }, can.cmd);
   b.title = `Repère de travail ${w}`;
-  renderHooks.push((s) => b.classList.toggle("on", s.wcs === w));
+  renderHooks.push((s) => {
+    b.classList.toggle("sel", s.wcs === w);
+    b.setAttribute("aria-pressed", String(s.wcs === w));
+  });
   $("wcs-select").appendChild(b);
 }
 {
   const xy = button("Zéro XY", { action: "zero", x: true, y: true, z: false }, can.cmd);
-  const xyz = button("Zéro XYZ", () => confirmed(`Zéro XYZ dans ${snap.wcs} : la position actuelle devient l'origine de la pièce sur les trois axes ?`, { action: "zero", x: true, y: true, z: true })(), can.cmd, "destructive");
+  const xyz = armed(button("Zéro XYZ", null, can.cmd), "Confirmer XYZ", () => ({ action: "zero", x: true, y: true, z: true }), true);
   renderHooks.push((s) => {
     setLabel(xy, `Zéro XY (${s.wcs})`);
-    setLabel(xyz, `Zéro XYZ (${s.wcs})`);
+    if (!xyz.dataset.armed) setLabel(xyz, `Zéro XYZ (${s.wcs})`);
   });
   $("zeros").append(xy, xyz);
 }
@@ -897,6 +1000,9 @@ function macrosPanel() {
       const c = Object.assign(document.createElement("input"), { value: cmds, placeholder: "Commandes : G21 G90 G53 G0 Z-1 ; G0 X0 Y0", className: "cmds" });
       const del = button("✕", () => (row.remove(), drawAdd(), null), null, "flat");
       del.title = "Retirer cette macro";
+      del.setAttribute("aria-label", "Retirer cette macro");
+      n.setAttribute("aria-label", "Nom de la macro");
+      c.setAttribute("aria-label", "Commandes de la macro");
       row.append(n, c, del);
       list.appendChild(row);
       drawAdd();
@@ -932,6 +1038,21 @@ function macrosPanel() {
   return box;
 }
 
+/** Field as on the screen: label over value + unit, in a <label> so the input carries the name. */
+function field(label, input, unit, wide = false) {
+  const f = document.createElement("label");
+  f.className = wide ? "field wide" : "field";
+  f.innerHTML = `<span class="lbl">${esc(label)}</span><span class="val"></span>`;
+  f.querySelector(".val").append(input, Object.assign(document.createElement("span"), { className: "unit", textContent: unit }));
+  return f;
+}
+function fieldsOf(...fields) {
+  const d = document.createElement("div");
+  d.className = "fields";
+  d.append(...fields);
+  return d;
+}
+
 /** Numeric setting input: sent on change, refreshed from the snapshot unless being typed in. */
 function settingInput(field, get) {
   const input = document.createElement("input");
@@ -951,25 +1072,27 @@ function settingInput(field, get) {
 
 /** PCB autoleveling: same actions and guards as the screen's Palpage › Autonivelage PCB view. */
 function levelPanel() {
-  const form = document.createElement("div");
-  form.className = "probe";
-  for (const [field, label, get] of [["grid_step", "Pas de la grille", (s) => s.level.step], ["grid_margin", "Marge autour de la coupe", (s) => s.level.margin]]) {
-    form.append(Object.assign(document.createElement("span"), { textContent: label }), settingInput(field, get), Object.assign(document.createElement("span"), { textContent: "mm" }));
-  }
+  const form = fieldsOf(
+    ...[["grid_step", "Pas de la grille", (s) => s.level.step], ["grid_margin", "Marge autour de la coupe", (s) => s.level.margin]].map(([k, label, get]) =>
+      field(label, settingInput(k, get), "mm"),
+    ),
+  );
   const zone = textOf("hint");
   const run = textOf("label");
   const map = textOf("map-state");
   const flat = textOf("hint pre");
   const probing = (s) => can.cmd(s) && !s.job_running && s.job_loaded && !s.probe_contact && !s.check_mode;
-  const toggle = button("", () => ({ action: "set_leveling", on: !snap.level.on }), (s) => !s.job_running && (s.level.on || [1, 2].includes(s.level.map_kind)));
+  const toggle = button("Autonivelage", () => ({ action: "set_leveling", on: !snap.level.on }), (s) => !s.job_running && (s.level.on || [1, 2].includes(s.level.map_kind)));
+  const clear = armed(button("Effacer la carte", null, (s) => !s.job_running && s.level.map_kind !== 0), "Confirmer l'effacement", () => ({ action: "clear_map" }));
   renderHooks.push((s) => {
     zone.textContent = s.level.zone;
     run.textContent = s.level.run;
     map.textContent = s.level.map;
     map.className = `map-state k${s.level.map_kind}`;
     flat.textContent = s.level.flat || "Planéité pas encore mesurée.";
-    toggle.textContent = s.level.on ? "Autonivelage actif" : "Autonivelage inactif";
-    toggle.className = s.level.on ? "ok" : "";
+    toggle.textContent = s.level.on ? "Autonivelage : actif" : "Autonivelage : inactif";
+    toggle.classList.toggle("on", s.level.on);
+    toggle.setAttribute("aria-pressed", String(s.level.on));
   });
   return foldPanel(
     "Autonivelage PCB",
@@ -982,7 +1105,7 @@ function levelPanel() {
     run,
     textOf("label", "Carte de hauteurs"),
     map,
-    rowOf(toggle, button("Effacer la carte", confirmed("Effacer la carte de hauteurs ?", { action: "clear_map" }), (s) => !s.job_running && s.level.map_kind !== 0)),
+    rowOf(toggle, clear),
     flat,
     textOf("hint", "Pince sur le cuivre, hors de la zone palpée. La grille refait le zéro Z au premier point (coin avant gauche de la zone). Après un changement d'outil, palpe Z à la plaque au-dessus de la zone gravée."),
   );
@@ -999,11 +1122,7 @@ function surfacingPanel() {
     ["surf_pass", "Profondeur par passe", "mm"],
     ["surf_feed", "Avance", "mm/min"],
   ];
-  const form = document.createElement("div");
-  form.className = "probe";
-  fields.forEach(([field, label, unit], i) => {
-    form.append(Object.assign(document.createElement("span"), { textContent: label }), settingInput(field, (s) => s.surfacing[i]), Object.assign(document.createElement("span"), { textContent: unit }));
-  });
+  const form = fieldsOf(...fields.map(([k, label, unit], i) => field(label, settingInput(k, (s) => s.surfacing[i]), unit, i === fields.length - 1)));
   const info = textOf("hint");
   renderHooks.push((s) => (info.textContent = s.surfacing_info));
   return foldPanel(
@@ -1011,7 +1130,7 @@ function surfacingPanel() {
     form,
     info,
     rowOf(button("Créer et charger le programme", { action: "surfacing" }, (s) => !s.job_running, "primary", "job")),
-    textOf("hint", "Origine X0 Y0 au coin avant gauche de la zone, Z0 sur le point le plus haut de la pièce. Pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."),
+    textOf("hint", "Origine X0 Y0 au coin avant gauche de la zone, Z0 sur le point le plus haut de la pièce, puis Démarrer. Pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."),
   );
 }
 
@@ -1020,8 +1139,9 @@ function setupControls() {
   const pad = document.createElement("div");
   pad.className = "pad";
   pad.title = "Au clavier, souris sur la croix : flèches pour X et Y, Page↑ / Page↓ pour Z";
-  const stopJog = button("Stop", { action: "jog_stop" }, (s) => s.connected);
-  stopJog.title = "Arrêter le déplacement";
+  // Cancels a manual move (GRBL jog cancel); STOP is the header's.
+  const stopJog = button("Annuler", { action: "jog_stop" }, (s) => s.connected);
+  stopJog.title = "Annuler le déplacement manuel";
   stopJog.style.gridColumn = 2;
   stopJog.style.gridRow = 2;
   const zLabel = textOf("zlabel", "Z");
@@ -1037,41 +1157,45 @@ function setupControls() {
   );
   const modes = document.createElement("div");
   modes.className = "modes row";
+  modes.setAttribute("role", "group");
+  modes.setAttribute("aria-label", "Mode de déplacement");
   const modeBtns = [["Pas à pas", false, "Un appui = un pas"], ["Continu", true, "Bouge tant que le bouton est enfoncé"]].map(([label, cont, tip]) => {
     const b = document.createElement("button");
     b.textContent = label;
     b.title = tip;
     b.onclick = () => {
       jogState.continuous = cont;
-      modeBtns.forEach((x, i) => x.classList.toggle("on", i === (cont ? 1 : 0)));
+      modeBtns.forEach((x, i) => {
+        x.classList.toggle("sel", i === (cont ? 1 : 0));
+        x.setAttribute("aria-pressed", String(i === (cont ? 1 : 0)));
+      });
     };
     modes.appendChild(b);
     return b;
   });
-  modeBtns[0].classList.add("on");
+  modeBtns[0].classList.add("sel");
   const zHint = textOf("hint");
   renderHooks.push((s) => (zHint.textContent = s.rates[2] > 0 ? `Vitesse Z limitée à ${s.rates[2]} mm/min ($112), XY à ${Math.min(s.rates[0], s.rates[1])} mm/min ($110/$111).` : ""));
   const homing = (s) => can.manual(s) && [KIND.idle, KIND.alarm].includes(s.state_kind);
   c.appendChild(
     panel(
-      "Déplacements",
+      "Déplacement",
       pad,
       modes,
       textOf("label", "Pas XY (mm)"),
-      stepper(STEPS, () => jogState.xy.step, (v) => (jogState.xy.step = v)),
+      stepper("Pas XY", STEPS, () => jogState.xy.step, (v) => (jogState.xy.step = v)),
       textOf("label", "Pas Z (mm)"),
-      stepper(STEPS, () => jogState.z.step, (v) => (jogState.z.step = v)),
+      stepper("Pas Z", STEPS, () => jogState.z.step, (v) => (jogState.z.step = v)),
       textOf("label", "Vitesse XY (mm/min)"),
-      stepper(FEEDS_XY, () => jogState.xy.feed, (v) => (jogState.xy.feed = v), () => feedCap("xy")),
+      stepper("Vitesse XY", FEEDS_XY, () => jogState.xy.feed, (v) => (jogState.xy.feed = v), () => feedCap("xy")),
       textOf("label", "Vitesse Z (mm/min)"),
-      stepper(FEEDS_Z, () => jogState.z.feed, (v) => (jogState.z.feed = v), () => feedCap("z")),
+      stepper("Vitesse Z", FEEDS_Z, () => jogState.z.feed, (v) => (jogState.z.feed = v), () => feedCap("z")),
       zHint,
       keysHint(),
-      textOf("label", "Aller à"),
       rowOf(
-        button("X0 Y0", { action: "goto", to: "xy0" }, can.cmd),
-        button("Z0", { action: "goto", to: "z0" }, can.cmd),
-        button("Z en haut", { action: "goto", to: "z_top" }, can.cmd),
+        button("Aller à X0 Y0", { action: "goto", to: "xy0" }, can.cmd, "", "target"),
+        button("Aller à Z0", { action: "goto", to: "z0" }, can.cmd, "", "zdown"),
+        button("Z en haut", { action: "goto", to: "z_top" }, can.cmd, "", "zup"),
       ),
       textOf("label", "Machine"),
       rowOf(
@@ -1082,10 +1206,14 @@ function setupControls() {
     ),
   );
 
-  const fields = [["plate", "Épaisseur de la plaque", "mm"], ["depth", "Descente maximale", "mm"], ["feed", "Vitesse de palpage", "mm/min"], ["retract", "Dégagement", "mm"]];
-  const form = document.createElement("div");
-  form.className = "probe";
-  form.innerHTML = fields.map(([k, l, u]) => `<span>${l}</span><input data-k="${k}" inputmode="decimal"><span>${u}</span>`).join("");
+  const fields = [["plate", "Épaisseur de la plaque (mesurée au pied à coulisse)", "mm"], ["depth", "Descente maximale", "mm"], ["feed", "Vitesse de palpage", "mm/min"], ["retract", "Dégagement après contact", "mm"]];
+  const form = fieldsOf(
+    ...fields.map(([k, l, u], i) => {
+      const input = Object.assign(document.createElement("input"), { inputMode: "decimal" });
+      input.dataset.k = k;
+      return field(l, input, u, i === 0 || i === 3);
+    }),
+  );
   form.querySelectorAll("input").forEach((input, i) => {
     input.onchange = () => {
       // Empty or unreadable field: +"" would be 0, an accepted plate thickness. The screen refuses it too.
@@ -1100,8 +1228,9 @@ function setupControls() {
   });
   renderHooks.push((s) => form.querySelectorAll("input").forEach((input, i) => document.activeElement !== input && (input.value = s.settings[i])));
   const contact = textOf("light");
+  contact.setAttribute("role", "status");
   renderHooks.push((s) => {
-    contact.textContent = s.probe_contact ? "Sonde : contact" : "Sonde : ouverte";
+    contact.textContent = s.probe_contact ? "Contact" : "Pas de contact";
     contact.classList.toggle("on", s.probe_contact);
   });
   c.appendChild(
@@ -1109,7 +1238,7 @@ function setupControls() {
       "Palpage Z",
       form,
       contact,
-      textOf("hint", "Test : touche la plaque avec la pince, le voyant doit passer au vert."),
+      textOf("hint", "Touche la plaque avec la pince : le voyant doit s'allumer. Sinon, vérifie le branchement avant de palper."),
       rowOf(button("Palper Z", { action: "probe" }, (s) => can.cmd(s) && !s.probe_contact, "primary", "probe")),
     ),
   );
@@ -1118,7 +1247,7 @@ function setupControls() {
   c.appendChild(surfacingPanel());
   const spindle = foldPanel(
     "Broche",
-    rowOf(button("Marche", { action: "spindle_on", cw: true }, can.cmd, "ok", "play"), button("Arrêt", { action: "spindle_off" }, can.manual, "", "cancel")),
+    rowOf(button("Marche (M3)", { action: "spindle_on", cw: true }, can.cmd, "ok", "play"), button("Arrêt (M5)", { action: "spindle_off" }, can.manual, "", "cancel")),
     textOf("hint", "Vitesse réglée par la molette du moteur."),
   );
   renderHooks.push((s) => (spindle.hidden = !s.spindle_relay));
@@ -1127,7 +1256,8 @@ function setupControls() {
   const check = button("Mode test ($C)", { action: "check_mode" }, (s) => s.connected && !s.job_running && (can.idle(s) || s.check_mode), "", "test");
   renderHooks.push((s) => {
     check.classList.toggle("on", s.check_mode);
-    setLabel(check, s.check_mode ? "Mode test ($C) : actif" : "Mode test ($C)");
+    check.setAttribute("aria-pressed", String(s.check_mode));
+    setLabel(check, s.check_mode ? "Mode test ($C) : actif" : "Mode test ($C) : inactif");
   });
   c.appendChild(foldPanel("Machine", rowOf(check)));
 
@@ -1138,44 +1268,83 @@ function setupControls() {
       {
         label: "À une ligne…",
         disabled: !can.resumeAt(snap),
-        run: () => {
-          // The program shown at the click: a load during the prompt makes the resume refused.
+        run: async () => {
+          // The program shown at the click: a load during the dialog makes the resume refused.
           const load = snap.load_id;
-          const n = prompt("Reprendre à la ligne n° (la fraise remonte, va au départ de cette ligne, redescend puis continue) :", String((snap.resume_hint ?? 0) + 1));
-          if (n && +n >= 1 && confirm(ROUTER_ON)) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
+          const n = await ask({
+            title: "Reprendre à une ligne",
+            text: `Ligne n° : la fraise remonte, va au départ de cette ligne, redescend puis continue.\n${ROUTER_ON}`,
+            value: String((snap.resume_hint ?? 0) + 1),
+            ok: "Reprendre",
+          });
+          if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
         },
       },
-      { label: "Après changement d'outil", disabled: !can.toolChange(snap), run: () => confirm(ROUTER_ON) && act({ action: "resume_tool_change" }) },
+      {
+        label: "Après changement d'outil…",
+        disabled: !can.toolChange(snap),
+        run: async () => (await ask({ title: "Reprendre après changement d'outil", text: ROUTER_ON, ok: "Reprendre" })) && act({ action: "resume_tool_change" }),
+      },
     ]);
-  $("exec").append(
-    button("Lancer", () => ({ action: "start_job", load: snap.load_id }), can.start, "ok big", "play"),
-    Object.assign(button("Pause", { action: "pause" }, can.pause, "", "pause"), { title: "Pause (touche Espace)" }),
-    Object.assign(button("Reprise", { action: "resume" }, can.pause, "", "play"), { title: "Reprise (touche Espace)" }),
-    button("STOP", { action: "stop" }, (s) => s.connected, "stop", "stop"),
-    resumeMenu,
-  );
+  resumeMenu.setAttribute("aria-haspopup", "menu");
+  // One Pause / Reprise control, as on the screen: pause on the press, resume on the release and only from a press
+  // that began on « Reprise » (a hold reached during the press does not turn it into a resume). STOP: the header's.
+  const pause = button("Pause", null, can.pause, "warning big", "pause");
+  pause.title = "Pause / reprise (touche Espace)";
+  let pressedHold = false;
+  pause.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || pause.disabled) return;
+    pressedHold = snap.state_kind === KIND.hold;
+    if (!pressedHold) act({ action: "pause" });
+  });
+  pause.addEventListener("click", (e) => {
+    if (e.detail === 0) act({ action: snap.state_kind === KIND.hold ? "resume" : "pause" });
+    else if (pressedHold && snap.state_kind === KIND.hold) act({ action: "resume" });
+  });
+  renderHooks.push((s) => {
+    const hold = s.state_kind === KIND.hold;
+    pause.dataset.icon = hold ? "play" : "pause";
+    pause.className = hold ? "ok big" : "warning big";
+    setLabel(pause, hold ? "Reprise" : "Pause");
+  });
+  $("exec").append(button("Démarrer", () => ({ action: "start_job", load: snap.load_id }), can.start, "ok big", "play"), pause, resumeMenu);
   $("tool-change").appendChild(
-    button("Reprendre", confirmed(ROUTER_ON, { action: "resume_tool_change" }), can.toolChange, "primary", "play"),
+    armed(button("Reprendre", null, can.toolChange, "primary", "play"), "Confirmer : la défonceuse tourne", () => ({ action: "resume_tool_change" }), true),
   );
 
   // Overrides: feed around its current value (click = back to 100 %), rapids 25/50/100. No spindle override: the
   // spindle speed is set by the motor's dial.
   const ov = (label, byte) => button(label, { action: "override", byte }, (s) => s.connected);
+  // Each override stays on one line with its name: on a phone, « +10 » never lands next to « Rapide ».
+  const group = (label, ...els) => {
+    const g = document.createElement("div");
+    g.className = "ov-group";
+    g.setAttribute("role", "group");
+    g.setAttribute("aria-label", label);
+    g.append(Object.assign(document.createElement("span"), { className: "name", textContent: label }), ...els);
+    return g;
+  };
   const feedNow = ov("100 %", 0x90);
   feedNow.classList.add("cur");
   feedNow.title = "Remettre l'avance à 100 %";
   const rapids = [[25, 0x97], [50, 0x96], [100, 0x95]].map(([v, byte]) => [v, ov(`${v} %`, byte)]);
   renderHooks.push((s) => {
     feedNow.textContent = `${s.ov[0]} %`;
-    for (const [v, b] of rapids) b.classList.toggle("on", s.ov[1] === v);
+    for (const [v, b] of rapids) {
+      b.classList.toggle("sel", s.ov[1] === v);
+      b.setAttribute("aria-pressed", String(s.ov[1] === v));
+    }
   });
-  const name = (t) => Object.assign(document.createElement("span"), { className: "name", textContent: t });
-  $("overrides").append(name("Avance"), ov("−10", 0x92), ov("−1", 0x94), feedNow, ov("+1", 0x93), ov("+10", 0x91), name("Rapide"), ...rapids.map(([, b]) => b));
+  $("overrides").append(
+    group("Avance", ov("−10", 0x92), ov("−1", 0x94), feedNow, ov("+1", 0x93), ov("+10", 0x91)),
+    group("Rapide", ...rapids.map(([, b]) => b)),
+  );
 
   // G-code input
   const input = document.createElement("input");
   input.placeholder = "G-code…";
   input.title = "Entrée : envoyer. ↑ / ↓ : commandes précédentes.";
+  input.setAttribute("aria-label", "Commande G-code");
   const hist = { lines: JSON.parse(store.get("cnc-mdi-history") || "[]"), at: 0 };
   hist.at = hist.lines.length;
   input.onkeydown = async (e) => {
@@ -1195,7 +1364,7 @@ function setupControls() {
   guard(input, can.manual);
   const queries = rowOf(...["$$", "$#", "$G", "$I"].map((q) => button(q, { action: "mdi", line: q }, can.manual)));
   queries.classList.add("queries");
-  const softLimits = Object.assign(document.createElement("div"), { id: "soft-limits", className: "warning", hidden: true });
+  const softLimits = Object.assign(document.createElement("div"), { id: "soft-limits", className: "warning-box", hidden: true });
   $("mdi").append(softLimits, rowOf(input), queries);
 }
 
@@ -1208,9 +1377,11 @@ const viewState = { jobId: -1, preview: null, seq: 0 };
  * request is drawn: a big file answering late must not replace the program asked for after it. */
 async function loadInto(url, start) {
   const n = ++viewState.seq;
+  $("view-busy").hidden = false;
   const { ok, tp } = await parseFile(url, { kind: "view", start });
   if (n !== viewState.seq) return;
-  if (!ok) return toast("Parcours illisible");
+  $("view-busy").hidden = true;
+  if (!ok) return toast("Parcours illisible : le fichier n'a pas pu être lu. Recharge la page ou choisis-le à nouveau.");
   view.load(tp);
 }
 async function showPreview(url, name) {
@@ -1231,8 +1402,11 @@ function drawViewTitle() {
   const t = $("view-title");
   if (viewState.preview) {
     t.innerHTML = `Aperçu : ${esc(viewState.preview)} <button>Revenir à l'usinage</button>`;
-    t.querySelector("button").onclick = showJob;
-  } else t.textContent = "Parcours du programme chargé";
+    t.querySelector("button").onclick = () => {
+      showJob();
+      for (const f of [gcodes, usb]) f.redraw();
+    };
+  } else t.textContent = "Parcours";
 }
 function onViewState(s) {
   if (viewState.preview) return;
@@ -1254,9 +1428,32 @@ renderHooks.push(onViewState);
   $("view-presets").appendChild(b);
 });
 {
+  // Rotate or pan with one finger, as the screen's Pivoter / Déplacer (right button or Shift pans with a mouse).
+  const modes = ["Pivoter", "Déplacer"].map((label, i) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    b.onclick = () => {
+      view.panMode = i === 1;
+      modes.forEach((x, k) => {
+        x.classList.toggle("sel", k === i);
+        x.setAttribute("aria-pressed", String(k === i));
+      });
+    };
+    return b;
+  });
+  modes[0].classList.add("sel");
+  const seg = Object.assign(document.createElement("span"), { className: "seg" });
+  seg.setAttribute("role", "group");
+  seg.setAttribute("aria-label", "Geste dans la vue");
+  seg.append(...modes);
+  const zoom = (label, f, name) => {
+    const b = button(label, () => (view.zoom(f), null));
+    b.setAttribute("aria-label", name);
+    return b;
+  };
   const fit = button("Ajuster", () => (view.fit(), null), null, "", "target");
   fit.title = "Recadrer sur le parcours";
-  $("view-presets").appendChild(fit);
+  $("view-presets").append(seg, zoom("−", 0.8, "Zoom arrière"), zoom("+", 1.25, "Zoom avant"), fit);
 }
 $("view-empty-open").onclick = () => {
   openTab("gcodes");
@@ -1277,9 +1474,10 @@ const historyTab = (() => {
   const fmtSecs = (s) => (s >= 3600 ? `${Math.floor(s / 3600)} h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")} min` : `${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`);
   async function reload() {
     if (!body || currentTab !== "history") return;
-    const list = await fetch("/api/history").then((r) => r.json()).catch(() => []);
+    if (!body.firstChild) body.innerHTML = `<p class="dim">Chargement…</p>`;
+    const list = await fetch("/api/history").then((r) => r.json()).catch(() => ({ error: "Écran injoignable : historique non lu." }));
     if (!Array.isArray(list)) {
-      body.innerHTML = `<p class="err">${esc(list.error || "Historique illisible")}</p>`;
+      body.innerHTML = `<p class="err-text">${esc(list.error || "Historique illisible")}</p>`;
       return;
     }
     body.innerHTML = list.length
@@ -1287,7 +1485,7 @@ const historyTab = (() => {
           .map(
             (r) => `<tr><td>${esc(r.file)}</td><td>${fmtDate(r.start)}</td><td>${fmtSecs(r.seconds)}</td>
             <td class="${r.result === "terminé" ? "" : "err"}">${esc(r.result)}${r.reason ? ` : ${esc(r.reason)}` : ""}${r.line ? ` (ligne ${r.line})` : ""}</td>
-            <td class="act">${r.result !== "terminé" ? `<button data-start="${r.start}">Recharger et reprendre</button>` : ""}</td></tr>`,
+            <td class="act">${r.result !== "terminé" ? `<button data-start="${r.start}">Recharger et reprendre…</button>` : ""}</td></tr>`,
           )
           .join("")}</tbody></table>`
       : `<p class="dim">Aucun usinage enregistré.</p>`;
@@ -1297,8 +1495,8 @@ const historyTab = (() => {
         const j = await r.json().catch(() => ({}));
         if (!r.ok) return toast(j.error || `Erreur ${r.status}`);
         // Line checked by the server against the file's content: none if it was regenerated.
-        const n = prompt("Fichier rechargé. Reprendre à la ligne n° :", j.resume_line ?? "");
-        if (n && +n >= 1 && confirm(ROUTER_ON)) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
+        const n = await ask({ title: "Fichier rechargé : reprendre à la ligne", text: ROUTER_ON, value: String(j.resume_line ?? ""), ok: "Reprendre" });
+        if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
       };
     }
   }
