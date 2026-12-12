@@ -139,6 +139,8 @@ pub(super) struct App {
     jog_guard: JogGuard,
     /// Dernier jog envoyé : quand, et sa cible en repère pièce (un jog suivant part de là, voir `jog_from`).
     jog_target: Option<(Instant, [f64; 3])>,
+    /// Un `$J=` attend dans la liaison (`Ev::JogQueued`).
+    jog_in_link: bool,
     /// Jog annulé, pas encore vu à l'arrêt : la position lue est périmée (voir `jog_report`).
     jog_cancel: Option<Instant>,
     /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
@@ -247,6 +249,7 @@ impl App {
             history_rev: 0,
             jog_guard: JogGuard::default(),
             jog_target: None,
+            jog_in_link: false,
             jog_cancel: None,
             job_started_at: 0,
             stop_requested: false,

@@ -340,7 +340,8 @@ Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau). Rien à
   Au clavier, souris posée sur le pavé de déplacement : flèches pour X et Y, Page↑ /
   Page↓ pour Z. Ailleurs dans la page, ces touches font seulement défiler.
   Partout dans la page : **Espace** = pause / reprise, **Échap** = STOP (pendant un
-  usinage ou un déplacement ; sinon Échap ferme seulement un menu ouvert).
+  usinage ou un déplacement ; sinon Échap ferme seulement un menu ouvert). Un
+  déplacement au pavé ne se met pas en pause : PAUSE ou Espace l'arrête.
 - **Macros** : **Modifier les macros…** ouvre l'éditeur (nom, puis les commandes
   séparées par « ; », sans accent ni `! ~ ?`). **Enregistrer** les met à jour sur
   l'écran aussi.

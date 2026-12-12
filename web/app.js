@@ -554,7 +554,7 @@ function fileBrowser(root) {
 const STEPS = [0.01, 0.1, 1, 10, 100];
 const FEEDS_XY = [100, 500, 1000, 2000, 3000];
 const FEEDS_Z = [50, 100, 300, 500, 1000];
-const jogState = { xy: { step: 1, feed: 1000 }, z: { step: 1, feed: 300 }, continuous: false, timer: null, sent: Promise.resolve() };
+const jogState = { xy: { step: 1, feed: 1000 }, z: { step: 1, feed: 300 }, continuous: false, hold: null, sent: Promise.resolve() };
 const editable = (el) => el && ["INPUT", "SELECT", "TEXTAREA"].includes(el.tagName);
 /** Max feed GRBL accepts for these axes ($110-$112); unknown before the first `$$`. */
 function feedCap(axis) {
@@ -648,15 +648,23 @@ function stepper(values, get, set, cap = () => Infinity) {
 // Start and stop go one after the other: a stop overtaking its start on the Wi-Fi would leave the jog running
 // until the dead-man switch.
 const jogSend = (action) => (jogState.sent = jogState.sent.then(() => act(action)));
+// The dead-man is shared by every browser: each press draws an id and renews only its own jog, else its renewals
+// would keep alive the jog of a page that lost the Wi-Fi.
 function jogStart(dx, dy, dz) {
   jogStop();
-  jogSend({ action: "jog_start", dx, dy, dz, feed: jogFeed(dz) });
-  jogState.timer = setInterval(() => act({ action: "jog_keep" }), 250);
+  const hold = (jogState.hold = { timer: null, id: 1 + Math.floor(Math.random() * 2 ** 52) });
+  jogSend({ action: "jog_start", dx, dy, dz, feed: jogFeed(dz), hold: hold.id }).then((ok) => {
+    if (!ok || jogState.hold !== hold) return;
+    const keep = () => act({ action: "jog_keep", hold: hold.id });
+    keep();
+    hold.timer = setInterval(keep, 250);
+  });
 }
 function jogStop() {
-  if (jogState.timer === null) return;
-  clearInterval(jogState.timer);
-  jogState.timer = null;
+  const hold = jogState.hold;
+  if (!hold) return;
+  jogState.hold = null;
+  clearInterval(hold.timer);
   jogSend({ action: "jog_stop" });
 }
 function jogStep(dx, dy, dz) {

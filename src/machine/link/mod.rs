@@ -88,6 +88,9 @@ pub enum Ev {
     /// Un `$H` est en file ou en cours. Aussi envoyé après chaque ligne manuelle reçue, pour corriger l'écran
     /// quand la ligne a été écartée.
     Homing(bool),
+    /// Un `$J=` attend son envoi ou sa réponse (derrière un `G4`, un `$$`…) : GRBL l'ajoutera aux jogs en cours,
+    /// même si le dernier rapport dit Idle.
+    JogQueued(bool),
     /// Réglage `$n=v` lu avec `$$`.
     Setting(u32, String),
     /// Fin d'un palpage : contact en coordonnées machine, et s'il a touché.
@@ -245,6 +248,8 @@ struct Worker {
     eeprom_wait: bool,
     /// Dernière valeur de `Ev::Homing` envoyée.
     homing_shown: bool,
+    /// Dernière valeur de `Ev::JogQueued` envoyée.
+    jog_shown: bool,
     /// ALARM:1/2 : GRBL boucle sans répondre jusqu'au reset (`protocol.c`), son silence n'est pas une panne.
     limit_lock: bool,
     /// Réponses encore attendues pour les lignes en vol lors de la dernière alarme.
@@ -324,6 +329,7 @@ impl Worker {
             silence_limit: SILENCE_LIMIT,
             eeprom_wait: false,
             homing_shown: false,
+            jog_shown: false,
             limit_lock: false,
             stale: 0,
             last_status: None,
@@ -352,6 +358,14 @@ impl Worker {
         if always || h != self.homing_shown {
             self.homing_shown = h;
             self.emit(Ev::Homing(h));
+        }
+    }
+
+    fn publish_jog(&mut self) {
+        let j = self.user_q.iter().chain(&self.user_sent).any(|l| is_jog(l));
+        if j != self.jog_shown {
+            self.jog_shown = j;
+            self.emit(Ev::JogQueued(j));
         }
     }
 
@@ -709,6 +723,7 @@ impl Worker {
             self.stop_done();
         }
 
+        self.publish_jog();
         self.fill()
     }
 

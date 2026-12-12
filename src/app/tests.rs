@@ -14,8 +14,8 @@ use super::job::{
     wcs_reset_text, wcs_text,
 };
 use super::perform::{
-    cancel_jog, capped_feed, cont_dist, free_step, gate_state, goto_line, jog_from, jog_line, jog_report, jog_stop,
-    screen_command, set_origin_line, zero_line,
+    JOG_SETTLING, cancel_jog, capped_feed, cont_dist, forget_pad_jog, free_step, gate_state, goto_line, jog_from,
+    jog_line, jog_queued, jog_report, jog_stop, pause, screen_command, set_origin_line, zero_line,
 };
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
@@ -224,6 +224,64 @@ fn a_jog_queued_behind_another_starts_at_its_target() {
     assert_eq!(jog_from(pos, None, true, now), pos);
 }
 
+/// A jog held in the link (behind a `G4 P2`, a long `$$`) runs later, after the 500 ms window and with the reports
+/// still saying Idle: the next jog starts from its target too, or both would add up 100 mm past the travel.
+#[test]
+fn a_jog_held_in_the_link_is_the_start_of_the_next() {
+    let mut a = homed_app("VZH", 3, [300.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_ok());
+    let t = Instant::now();
+    jog_queued(&mut a, true, t);
+    // 0.6 s later, still in the link, still Idle.
+    a.jog_target = a.jog_target.map(|(sent, p)| (sent - Duration::from_millis(600), p));
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_err());
+    // Its `ok` comes 2 s late: GRBL now runs it, the reports take up to 230 ms to show it.
+    jog_queued(&mut a, false, Instant::now());
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_err());
+}
+
+/// GRBL adds a G91 jog to where its own parser stands, which the app only guesses. With the travel known, the pad
+/// aims at a machine point inside it (G53): wherever GRBL starts from inside the travel, the move stays inside.
+#[test]
+fn pad_jogs_aim_at_a_machine_point_inside_the_travel() {
+    use crate::machine::grbl::Pos;
+    let mut a = homed_app("VZH", 3, [250.0, 200.0, -10.0]);
+    a.wco = Pos {
+        x: 100.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    a.wpos = Some([150.0, 200.0, -10.0]);
+    let line = jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).unwrap();
+    assert_eq!(line, "$J=G53 G90 G21 X350.000 F2000");
+    // A ghost target (a pad jog GRBL refused) 50 mm ahead: the cut from it stays inside the machine travel.
+    let mut a = homed_app("VZH", 3, [250.0, 200.0, -10.0]);
+    a.jog_target = Some((Instant::now(), [399.99, 200.0, -10.0]));
+    let line = jog_line(&mut a, [-1, 0, 0], 400.0, 2000.0).unwrap();
+    assert_eq!(line, "$J=G53 G90 G21 X0.010 F2000");
+    // Travel unknown: nothing to aim at, the jog stays relative.
+    a.homed = [false; 3];
+    a.jog_target = None;
+    let line = jog_line(&mut a, [-1, 0, 0], 5.0, 2000.0).unwrap();
+    assert_eq!(line, "$J=G91 G21 X-5.000 F2000");
+}
+
+/// A `$J=` typed in the console or run by a macro has a target the pad does not know: a pad press meanwhile could
+/// turn back from where GRBL will be. It waits for the end of that jog.
+#[test]
+fn a_pad_jog_waits_for_a_jog_it_did_not_send() {
+    let mut a = homed_app("VZH", 3, [250.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 1.0, 2000.0).is_ok());
+    forget_pad_jog(&mut a, "G0 X10");
+    assert!(a.jog_target.is_some());
+    forget_pad_jog(&mut a, "$J=G91X100F500");
+    assert!(a.jog_target.is_none());
+    a.state = "Jog".into();
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_err());
+    a.state = "Idle".into();
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_ok());
+}
+
 /// MDI lines and macros are not checked against the travel: only GRBL's soft limits stop them, and the 4040-PRO
 /// ships with `$20=0`. The console says so while they are off.
 #[test]
@@ -363,7 +421,9 @@ fn a_jog_right_after_a_cancel_waits_for_a_report_at_rest() {
     jog_report(&mut a, "Jog", t + Duration::from_millis(40));
     jog_report(&mut a, "Idle", t + Duration::from_millis(100));
     assert!(jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).is_err());
+    // `events` sets the state from the same report.
     jog_report(&mut a, "Idle", t + Duration::from_millis(200));
+    a.state = "Idle".into();
     assert!(jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).is_ok());
 }
 
@@ -397,6 +457,52 @@ fn pad_stop_also_stops_a_go_to() {
     assert_eq!(sent(&mut a, "Jog", false), 0);
     // A job (or its tool-change pause) is stopped with STOP, not by a jog release.
     assert_eq!(sent(&mut a, "Run", true), 0);
+}
+
+/// GRBL takes `!` during a jog as a cancel, not a hold: the next jog must not start from the target the cancelled
+/// one never reached. Here X stops near 40 on the way to 130; a jog back 100 mm cut from 130 would aim at X -60.
+#[test]
+fn a_pause_during_a_jog_is_a_cancel() {
+    use crate::machine::link::{Cmd, rt};
+    let paused = |a: &mut App, t: Instant| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.tx = tx;
+        pause(a, t);
+        rx.try_iter()
+            .map(|c| match c {
+                Cmd::Realtime(rt::JOG_CANCEL) => "0x85",
+                Cmd::Pause => "!",
+                _ => "other",
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut a = homed_app("VZH", 3, [30.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_ok());
+    a.state = "Jog".into();
+    let t = Instant::now();
+    assert_eq!(paused(&mut a, t), ["0x85"]);
+    assert_eq!(jog_line(&mut a, [-1, 0, 0], 100.0, 2000.0), Err(JOG_SETTLING.into()));
+    a.state = "Idle".into();
+    a.wpos = Some([40.0, 200.0, -10.0]);
+    jog_report(&mut a, "Idle", t + Duration::from_millis(200));
+    let line = jog_line(&mut a, [-1, 0, 0], 100.0, 2000.0).unwrap();
+    // 39.99 mm back from 40, at machine X 0.01 (work offset 0).
+    assert!(line.contains("X0.010"), "{line}");
+
+    // Just sent, the last report still says Idle: the jog may run, or be over with a G0 typed in the console
+    // running after it (GRBL ignores 0x85 outside a jog). Both bytes go.
+    assert!(jog_line(&mut a, [1, 0, 0], 5.0, 2000.0).is_ok());
+    assert_eq!(paused(&mut a, Instant::now()), ["0x85", "!"]);
+    // A fresh report shows that G0.
+    let mut a = homed_app("VZH", 3, [30.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 0.1, 2000.0).is_ok());
+    a.state = "Run".into();
+    assert_eq!(paused(&mut a, Instant::now()), ["0x85", "!"]);
+
+    // No jog: a « ALLER À… » (Run) or a job is held as before.
+    let mut a = homed_app("VZH", 3, [30.0, 200.0, -10.0]);
+    a.state = "Run".into();
+    assert_eq!(paused(&mut a, Instant::now()), ["!"]);
 }
 
 /// With `$13=1` the positions come in inches: the travel cut would read 300 mm as 11.8 and allow 388 mm.

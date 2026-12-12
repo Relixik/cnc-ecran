@@ -31,6 +31,21 @@ fn jog_moves_and_zero() {
     assert_eq!(s.wco[0], 10.0);
 }
 
+/// The pad aims at machine coordinates (`$J=G53 G90`) once the travel is known: the work offset must not apply.
+#[test]
+fn g53_jog_aims_at_machine_coordinates() {
+    let mut s = Sim::new();
+    drain(&mut s);
+    s.write_all(b"G10L20P1X-30\n").unwrap();
+    drain(&mut s);
+    s.write_all(b"$J=G53 G90 G21 X10.000 F6000\n").unwrap();
+    assert!(drain(&mut s).contains("ok"));
+    std::thread::sleep(Duration::from_millis(150));
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("MPos:10.000"), "{st}");
+}
+
 #[test]
 fn probe_sets_z_zero_on_plate() {
     let mut s = Sim::new();

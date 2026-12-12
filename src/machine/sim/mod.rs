@@ -823,7 +823,9 @@ impl Sim {
             }
             r if r.starts_with("J=") => {
                 let w = Self::words(&r[2..]);
-                let rel = w.iter().any(|&(c, v)| c == 'G' && v as i32 == 91);
+                let g = |n: f64| w.iter().any(|&(c, v)| c == 'G' && (v * 10.0).round() == n * 10.0);
+                // G53 : cotes machine, absolues même en G91 (`gcode.c`).
+                let (machine, rel) = (g(53.0), g(91.0) && !g(53.0));
                 let mut feed = 0.0;
                 let mut t = self.planned;
                 for &(c, v) in &w {
@@ -831,7 +833,13 @@ impl Sim {
                         'F' => feed = v,
                         'X' | 'Y' | 'Z' => {
                             let i = (c as u8 - b'X') as usize;
-                            t[i] = if rel { self.planned[i] + v } else { v + self.wco[i] };
+                            t[i] = if rel {
+                                self.planned[i] + v
+                            } else if machine {
+                                v
+                            } else {
+                                v + self.wco[i]
+                            };
                         }
                         _ => {}
                     }

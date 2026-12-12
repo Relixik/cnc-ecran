@@ -671,6 +671,35 @@ fn jog_cancel_waits_for_a_jog_not_read_yet() {
     assert!(sent[before..].contains(&rt::JOG_CANCEL), "no cancel after the jog's ok");
 }
 
+/// A `$J=` waits behind a dwell (`G4 P2`): GRBL stays Idle, then adds the jog to the ones queued after it. The app
+/// is told the jog waits until its answer, whatever the reports say.
+#[test]
+fn a_jog_waiting_in_the_link_is_published() {
+    let queued = |rx: &Receiver<Ev>| {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                Ev::JogQueued(q) => Some(q),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("G4 P2".into()));
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("$J=G91 G21 X99.990 F2000".into()));
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), [true]);
+    assert!(!port.lines().iter().any(|l| l.starts_with("$J=")), "{:?}", port.lines());
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    assert!(port.lines().iter().any(|l| l.starts_with("$J=")), "{:?}", port.lines());
+    assert_eq!(queued(&rx), Vec::<bool>::new(), "still waiting for its ok");
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), [false]);
+}
+
 /// DÉCONNECTER while someone holds a continuous jog: once the port is closed, the release goes nowhere and GRBL
 /// would run the whole jog. The link cancels it before letting go.
 #[test]

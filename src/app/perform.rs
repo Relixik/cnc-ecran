@@ -111,6 +111,41 @@ pub(super) fn jog_stop(a: &mut App, now: Instant) {
     }
 }
 
+/// Bouton PAUSE, touche Espace du web. GRBL prend `!` pendant un jog pour une annulation : 0x85 garde la position
+/// suivie et retire les jogs en file. Hors d'un jog sûr, `!` part aussi : un rapport d'état a jusqu'à 200 ms de
+/// retard, et un G0 parti après un jog court ignorerait 0x85. Au pire, un Hold:0 à reprendre.
+pub(super) fn pause(a: &mut App, now: Instant) {
+    if a.state == "Jog" || jog_recent(a, now) {
+        cancel_jog(a, now);
+    }
+    if a.state != "Jog" {
+        let _ = a.tx.send(Cmd::Pause);
+    }
+}
+
+/// Ligne de la console ou d'une macro : un `$J=` vise une cible que le pavé ne connaît pas (voir `jog_line`).
+pub(super) fn forget_pad_jog(a: &mut App, line: &str) {
+    if line.trim().to_ascii_uppercase().starts_with("$J=") {
+        a.jog_target = None;
+    }
+}
+
+/// `Ev::JogQueued` reçu à `now`. Un jog retenu dans la liaison part quand elle le lâche : le retard des rapports
+/// compte à partir de là.
+pub(super) fn jog_queued(a: &mut App, queued: bool, now: Instant) {
+    a.jog_in_link = queued;
+    if !queued && let Some((_, target)) = a.jog_target {
+        a.jog_target = Some((now, target));
+    }
+}
+
+/// Jog en attente dans la liaison, ou envoyé depuis trop peu de temps pour paraître dans le dernier rapport.
+fn jog_recent(a: &App, now: Instant) -> bool {
+    a.jog_in_link
+        || a.jog_target
+            .is_some_and(|(sent, _)| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
+}
+
 /// Rapport d'état `state` reçu à `now` : Idle, assez longtemps après une annulation, la position est de nouveau sûre.
 pub(super) fn jog_report(a: &mut App, state: &str, now: Instant) {
     let late = a
@@ -124,10 +159,7 @@ pub(super) fn jog_report(a: &mut App, state: &str, now: Instant) {
 /// État vu par les garde-fous : un jog parti ou annulé depuis le dernier rapport compte comme un mouvement.
 pub(super) fn gate_state(a: &App, now: Instant) -> Kind {
     let kind = grbl::state_kind(&a.state);
-    let recent = a
-        .jog_target
-        .is_some_and(|(sent, _)| now.saturating_duration_since(sent) < JOG_REPORT_LAG);
-    if kind == Kind::Idle && (recent || a.jog_cancel.is_some()) {
+    if kind == Kind::Idle && (jog_recent(a, now) || a.jog_cancel.is_some()) {
         Kind::Moving
     } else {
         kind
@@ -170,23 +202,38 @@ pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Resul
     if !inch_report_text(&a.grbl_settings).is_empty() {
         return Err(INCH_MOVE.into());
     }
+    let jogging = a.state == "Jog" || a.jog_in_link;
+    if jogging && a.jog_target.is_none() {
+        return Err(OTHER_JOG.into());
+    }
     let now = Instant::now();
-    let from = a
-        .wpos
-        .map(|w| jog_from(w.map(f64::from), a.jog_target, a.state == "Jog", now));
-    let delta = match (travel(a), from) {
-        (Travel::Known(lo, hi), Some(f)) => actions::jog_deltas(dir, dist, f, lo, hi)?,
-        _ => dir.map(|d| f64::from(d) * dist),
+    let from = a.wpos.map(|w| jog_from(w.map(f64::from), a.jog_target, jogging, now));
+    let (delta, absolute) = match (travel(a), from) {
+        (Travel::Known(lo, hi), Some(f)) => (actions::jog_deltas(dir, dist, f, lo, hi)?, true),
+        _ => (dir.map(|d| f64::from(d) * dist), false),
     };
     a.jog_target = from.map(|f| (now, [0, 1, 2].map(|k| f[k] + delta[k])));
-    let mut s = String::from("$J=G91 G21");
-    for (name, d) in ["X", "Y", "Z"].iter().zip(delta) {
-        if d != 0.0 {
-            s += &format!(" {name}{d:.3}");
+    // Course connue : cible machine dans la course (G53), juste quel que soit le point d'où GRBL part. La course en
+    // repère pièce vient du même décalage : il s'annule.
+    let target = match (absolute, a.jog_target) {
+        (true, Some((_, t))) => Some([t[0] + a.wco.x, t[1] + a.wco.y, t[2] + a.wco.z]),
+        _ => None,
+    };
+    let mut s = String::from(if target.is_some() {
+        "$J=G53 G90 G21"
+    } else {
+        "$J=G91 G21"
+    });
+    for (k, name) in ["X", "Y", "Z"].iter().enumerate() {
+        if delta[k] != 0.0 {
+            let v = target.map_or(delta[k], |t| t[k]);
+            s += &format!(" {name}{v:.3}");
         }
     }
     Ok(s + &format!(" F{feed:.0}"))
 }
+
+const OTHER_JOG: &str = "Déplacement lancé depuis la console ou une macro en cours : attends sa fin";
 
 const INCH_MOVE: &str = "Positions rapportées en pouces ($13=1) : déplacement refusé. Remets $13=0 (console : $13=0).";
 
@@ -296,16 +343,16 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 capped_feed(dx, dy, dz, feed, a.rates),
             )?);
         }
-        Action::JogStart { dx, dy, dz, feed } => {
+        Action::JogStart { dx, dy, dz, feed, hold } => {
             let feed = capped_feed(dx, dy, dz, feed, a.rates);
             let dist = cont_dist([dx, dy, dz], feed);
             send(&jog_line(a, [dx, dy, dz], dist, feed)?);
             if origin == Origin::Web {
-                a.jog_guard.start(Instant::now());
+                a.jog_guard.start(Instant::now(), hold);
             }
         }
-        Action::JogKeep => {
-            a.jog_guard.keep(Instant::now());
+        Action::JogKeep { hold } => {
+            a.jog_guard.keep(Instant::now(), hold);
             return Ok(());
         }
         Action::JogStop => jog_stop(a, Instant::now()),
@@ -367,6 +414,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             }
             // Comme le bouton : sans attendre `Ev::Homing`.
             a.homing |= actions::starts_homing(&line);
+            forget_pad_jog(a, &line);
             send(&line);
             // Repère changé ou broche : relire l'état modal ($G) pour l'affichage.
             if ["G5", "M3", "M4", "M5"].iter().any(|p| line.starts_with(p)) {
@@ -385,7 +433,9 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err(format!("Macro {known} : {e}"));
             }
             let homes = cmds.iter().any(|c| actions::starts_homing(c));
-            for c in cmds {
+            let cmds = cmds.clone();
+            for c in &cmds {
+                forget_pad_jog(a, c);
                 send(c);
             }
             a.homing |= homes;
@@ -393,9 +443,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         Action::Override { byte } => {
             let _ = tx.send(Cmd::Realtime(byte));
         }
-        Action::Pause => {
-            let _ = tx.send(Cmd::Pause);
-        }
+        Action::Pause => pause(a, Instant::now()),
         Action::Resume => {
             let _ = tx.send(Cmd::Resume);
         }

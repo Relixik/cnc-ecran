@@ -61,7 +61,13 @@ fn check_jog_refuses_values_the_screen_cannot_send() {
     ] {
         assert!(check(&bad, &idle()).is_err(), "{bad:?}");
     }
-    let start = |dz: i8, feed: f64| Action::JogStart { dx: 0, dy: 0, dz, feed };
+    let start = |dz: i8, feed: f64| Action::JogStart {
+        dx: 0,
+        dy: 0,
+        dz,
+        feed,
+        hold: 0,
+    };
     assert!(check(&start(-1, 300.0), &idle()).is_ok());
     assert!(check(&start(-1, -300.0), &idle()).is_err());
     assert!(check(&start(-2, 300.0), &idle()).is_err());
@@ -254,7 +260,7 @@ fn check_z_homing_needs_the_firmware_option() {
 fn jog_guard_expires_after_500ms() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.start(t0);
+    g.start(t0, 1);
     assert!(!g.expired(t0 + Duration::from_millis(400)));
     assert!(g.expired(t0 + Duration::from_millis(501)));
     assert!(!g.expired(t0 + Duration::from_millis(600)));
@@ -264,8 +270,8 @@ fn jog_guard_expires_after_500ms() {
 fn jog_guard_keep_extends() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.start(t0);
-    g.keep(t0 + Duration::from_millis(400));
+    g.start(t0, 1);
+    g.keep(t0 + Duration::from_millis(400), 1);
     assert!(!g.expired(t0 + Duration::from_millis(800)));
     assert!(g.expired(t0 + Duration::from_millis(901)));
 }
@@ -274,7 +280,7 @@ fn jog_guard_keep_extends() {
 fn jog_guard_stop_disarms() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.start(t0);
+    g.start(t0, 1);
     g.stop();
     assert!(!g.expired(t0 + Duration::from_secs(5)));
 }
@@ -283,8 +289,32 @@ fn jog_guard_stop_disarms() {
 fn jog_guard_keep_without_start_does_nothing() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.keep(t0);
+    g.keep(t0, 1);
     assert!(!g.expired(t0 + Duration::from_secs(5)));
+}
+
+/// Browser A still holds a finished jog and renews it; browser B starts another one, then loses the Wi-Fi. A's
+/// renewals must not keep B's jog alive.
+#[test]
+fn jog_guard_ignores_the_renewals_of_another_hold() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut g = JogGuard::default();
+    g.start(t0, 1);
+    g.start(t0 + ms(1000), 2);
+    g.keep(t0 + ms(1400), 1);
+    assert!(g.expired(t0 + ms(1600)));
+}
+
+/// The hold id comes with the start and every renewal; a page cached before it sends none (0).
+#[test]
+fn jog_hold_id_parses_from_json() {
+    let a: Action = serde_json::from_str(r#"{"action":"jog_keep","hold":7}"#).unwrap();
+    assert_eq!(a, Action::JogKeep { hold: 7 });
+    let a: Action = serde_json::from_str(r#"{"action":"jog_keep"}"#).unwrap();
+    assert_eq!(a, Action::JogKeep { hold: 0 });
+    let a: Action = serde_json::from_str(r#"{"action":"jog_start","dx":1,"dy":0,"dz":0,"feed":500,"hold":7}"#).unwrap();
+    assert!(matches!(a, Action::JogStart { hold: 7, .. }), "{a:?}");
 }
 
 #[test]
@@ -320,6 +350,56 @@ fn action_parses_from_json() {
     );
 }
 
+/// The jog line writes F as a whole number: a speed under 1 mm/min from the web would become `F0` (error:22).
+#[test]
+fn jog_speed_under_1_mm_min_is_refused() {
+    let jog = |feed| Action::Jog {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        step: 1.0,
+        feed,
+    };
+    let start = |feed| Action::JogStart {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        feed,
+        hold: 0,
+    };
+    for a in [jog(0.4), jog(0.99), start(0.4)] {
+        assert!(check(&a, &idle()).is_err(), "{a:?}");
+    }
+    assert!(check(&jog(1.0), &idle()).is_ok());
+}
+
+/// The web dead-man is one for all browsers: a second continuous jog queued behind the first one would let its
+/// renewals keep the first alive after that browser lost the Wi-Fi. A step jog may still queue up.
+#[test]
+fn a_continuous_jog_starts_at_rest_only() {
+    let moving = Gate {
+        state: Kind::Moving,
+        ..idle()
+    };
+    let start = Action::JogStart {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        feed: 1000.0,
+        hold: 0,
+    };
+    assert!(check(&start, &idle()).is_ok());
+    assert!(check(&start, &moving).is_err());
+    let step = Action::Jog {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        step: 1.0,
+        feed: 1000.0,
+    };
+    assert!(check(&step, &moving).is_ok());
+}
+
 /// GRBL answers no `?` while homing, so the state stays the last Idle: a jog queued then would start on its own
 /// when homing ends, and its 0x85 cancel is ignored outside the Jog state.
 #[test]
@@ -338,6 +418,7 @@ fn check_homing_in_progress_refuses_every_line_but_stop_works() {
             dy: 0,
             dz: 0,
             feed: 500.0,
+            hold: 0,
         },
         Action::Home,
         Action::HomeZ,
@@ -667,4 +748,26 @@ fn a_valid_map_refuses_z_origin_lines_typed_by_hand() {
     for l in ["G10 L20 P0 X0 Y0", "G0 Z5", "G38.2 Z-2 F20"] {
         assert!(check(&mdi(l), &mapped).is_ok(), "{l}");
     }
+}
+
+/// Loading a file parses it on the UI thread, which also handles the jog release and the web dead-man: a big file
+/// loaded while the machine moves would delay the stop by the length of the load.
+#[test]
+fn no_load_while_the_machine_moves() {
+    let load = Action::LoadFile { path: "a.nc".into() };
+    for state in [Kind::Moving, Kind::Run] {
+        let g = Gate { state, ..idle() };
+        for a in [&load, &Action::ReloadResume, &Action::Surfacing] {
+            assert!(check(a, &g).is_err(), "{a:?} en {state:?}");
+        }
+    }
+    for state in [Kind::Idle, Kind::Hold, Kind::Alarm] {
+        assert!(check(&load, &Gate { state, ..idle() }).is_ok(), "{state:?}");
+    }
+    let off = Gate {
+        connected: false,
+        state: Kind::Disconnected,
+        ..idle()
+    };
+    assert!(check(&load, &off).is_ok());
 }

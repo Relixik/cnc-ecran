@@ -19,7 +19,7 @@ use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
 use super::job::{clear_resume, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text};
 use super::path_view::render_path;
-use super::perform::{cancel_jog, jog_report, perform};
+use super::perform::{cancel_jog, jog_queued, jog_report, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
 use super::settings_view::settings_rows;
 use super::{App, AppRef};
@@ -99,6 +99,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             set_msg(ui, &text, error);
         }
         Ev::Homing(h) => a.homing = h,
+        Ev::JogQueued(q) => jog_queued(a, q, Instant::now()),
         Ev::Options(o) => {
             a.build_opts = Some(o);
             ui.set_home_z(a.build_opt('H'));
@@ -117,6 +118,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.wcs.clear();
             a.job_starting = false;
             a.jog_guard.stop();
+            a.jog_in_link = false;
             a.jog_cancel = None;
             a.wpos = None;
             a.has_wco = false;

@@ -60,13 +60,19 @@ pub enum Action {
         step: f64,
         feed: f64,
     },
+    /// `hold`: drawn by the web page for each press, sent again with every renewal (see `JogGuard`).
     JogStart {
         dx: i8,
         dy: i8,
         dz: i8,
         feed: f64,
+        #[serde(default)]
+        hold: u64,
     },
-    JogKeep,
+    JogKeep {
+        #[serde(default)]
+        hold: u64,
+    },
     JogStop,
     Home,
     HomeZ,
@@ -215,17 +221,22 @@ pub const JOG_KEEP_TIMEOUT: Duration = Duration::from_millis(500);
 /// stops the machine instead of letting it run to the 8 s cap.
 #[derive(Default)]
 pub struct JogGuard {
-    last: Option<Instant>,
+    /// Last renewal, and the press (`hold`) it belongs to.
+    last: Option<(Instant, u64)>,
 }
 
 impl JogGuard {
-    pub fn start(&mut self, now: Instant) {
-        self.last = Some(now);
+    pub fn start(&mut self, now: Instant, hold: u64) {
+        self.last = Some((now, hold));
     }
 
-    pub fn keep(&mut self, now: Instant) {
-        if self.last.is_some() {
-            self.last = Some(now);
+    /// Only the press that armed the guard renews it: another browser still holding a finished jog would keep this
+    /// one alive.
+    pub fn keep(&mut self, now: Instant, hold: u64) {
+        if let Some((_, h)) = self.last
+            && h == hold
+        {
+            self.last = Some((now, h));
         }
     }
 
@@ -237,7 +248,7 @@ impl JogGuard {
     pub fn expired(&mut self, now: Instant) -> bool {
         let late = self
             .last
-            .is_some_and(|t| now.saturating_duration_since(t) > JOG_KEEP_TIMEOUT);
+            .is_some_and(|(t, _)| now.saturating_duration_since(t) > JOG_KEEP_TIMEOUT);
         if late {
             self.last = None;
         }
@@ -268,7 +279,8 @@ fn jog_refusal(dir: [i8; 3], step: Option<f64>, feed: f64) -> Option<String> {
     if step.is_some_and(|s| !JOG_STEPS.contains(&s)) {
         return Some("Pas de déplacement invalide (0.001 à 400 mm)".into());
     }
-    (!(feed.is_finite() && feed > 0.0)).then(|| "Vitesse de déplacement invalide".into())
+    // La ligne de jog écrit F en entier : sous 1 mm/min, elle deviendrait F0 (error:22).
+    (!(feed.is_finite() && feed >= 1.0)).then(|| "Vitesse de déplacement invalide (1 mm/min au moins)".into())
 }
 
 /// Stays this far inside the travel: GRBL rounds the jog target and refuses (error:15) one a hair outside.
@@ -460,9 +472,11 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         Disconnect | Reset => ok(g.connected && !g.job_running),
         Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),
-        JogStart { dx, dy, dz, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
-        Jog { .. } | JogStart { .. } => ok(manual && matches!(g.state, Kind::Idle | Kind::Moving)),
-        JogKeep | JogStop | Stop => ok(g.connected),
+        JogStart { dx, dy, dz, feed, .. } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
+        Jog { .. } => ok(manual && matches!(g.state, Kind::Idle | Kind::Moving)),
+        // Un seul homme mort pour tous les navigateurs : un 2e jog continu en file prolongerait le 1er.
+        JogStart { .. } => ok(manual && idle),
+        JogKeep { .. } | JogStop | Stop => ok(g.connected),
         Override { byte } if !(0x90..=0x9D).contains(byte) => Err("Commande temps réel refusée".into()),
         Override { .. } => ok(g.connected),
         // GRBL accepts homing in alarm; the screen offers $HZ in that state.
@@ -481,7 +495,10 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         SpindleOff | Mdi { .. } => ok(manual),
         Pause | Resume => ok(g.connected),
         CheckMode => ok(g.connected && !g.job_running && (idle || g.check_mode)),
-        LoadFile { .. } | ReloadResume => ok(!g.job_running),
+        // Le chargement bloque le thread qui traite le relâchement d'un jog et l'homme mort du web.
+        LoadFile { .. } | ReloadResume | Surfacing => {
+            ok(!g.job_running && !matches!(g.state, Kind::Run | Kind::Moving))
+        }
         StartJob { .. } | ResumeAt { .. } if !g.job_loaded => Err("Aucun programme chargé".into()),
         StartJob { load } | ResumeAt { load, .. } if *load != g.load_id => {
             Err("Le programme chargé a changé : vérifie-le avant de lancer".into())
@@ -502,7 +519,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
             Err("Impossible en mode test : GRBL ne palpe pas".into())
         }
         ProbeGrid { .. } | CheckFlatness { .. } => ok(g.connected && idle && !g.job_running),
-        SetLeveling { .. } | ClearMap | Surfacing => ok(!g.job_running),
+        SetLeveling { .. } | ClearMap => ok(!g.job_running),
         SetSetting { .. } => Ok(()),
         SetMacros { macros } => macros_refusal(macros).map_or(Ok(()), Err),
     }
@@ -524,7 +541,7 @@ pub fn label(action: &Action) -> String {
         Disconnect => "déconnexion".into(),
         Jog { dx, dy, dz, step, .. } => format!("déplacement {} de {step} mm", axes(*dx, *dy, *dz)),
         JogStart { dx, dy, dz, .. } => format!("déplacement continu {}", axes(*dx, *dy, *dz)),
-        JogKeep | JogStop => "fin du déplacement".into(),
+        JogKeep { .. } | JogStop => "fin du déplacement".into(),
         Home => "origine machine".into(),
         HomeZ => "origine Z".into(),
         Unlock => "déverrouillage".into(),
