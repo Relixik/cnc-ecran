@@ -17,7 +17,9 @@ use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
-use super::job::{clear_resume, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text};
+use super::job::{
+    clear_resume, grbl_modes, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text, travel_problem,
+};
 use super::path_view::render_path;
 use super::perform::{cancel_jog, jog_queued, jog_report, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
@@ -87,6 +89,24 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
 /// qui redémarre vraiment repart de 0 machine, en Alarm si elle a le verrou d'origine, en Idle sinon.
 pub(super) fn lost_at_boot(state: &str, before: [f32; 3], now: [f32; 3]) -> bool {
     state.starts_with("Alarm") || (now == [0.0; 3] && before != [0.0; 3])
+}
+
+/// GRBL vient de redémarrer : un reset remet G21, G90 et G54, et efface G92 et l'offset d'outil. Le décalage (WCO)
+/// connu n'est plus sûr avant le premier rapport, qui donne le nouveau.
+pub(super) fn after_welcome(a: &mut App) {
+    a.after_boot = true;
+    a.limit_alarm = false;
+    (a.grbl_inches, a.grbl_relative) = (false, false);
+    a.has_wco = false;
+    remember_lost_wcs(a);
+}
+
+/// Réglage `$n` passé de `before` à `after` : côté d'origine ($23), sens d'un axe ($3), pas par mm ($100 à $102) ou
+/// course ($130 à $132 : GRBL standard, origine côté négatif, place le contact à -course). La position machine reste
+/// celle de l'ancienne prise d'origine : il faut la refaire.
+pub(super) fn drops_origin(n: u32, before: Option<&str>, after: &str) -> bool {
+    let num = |v: &str| v.trim().parse::<f64>().ok();
+    matches!(n, 3 | 23 | 100..=102 | 130..=132) && before.is_some_and(|b| num(b) != num(after))
 }
 
 fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
@@ -177,12 +197,9 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             jog_report(a, &st.state, Instant::now());
             a.state = st.state;
         }
-        Ev::Welcome => {
-            a.after_boot = true;
-            a.limit_alarm = false;
-            remember_lost_wcs(a);
-        }
+        Ev::Welcome => after_welcome(a),
         Ev::Modal(words) => {
+            grbl_modes(a, &words);
             if let Some(w) = words.iter().find(|w| gcode::WCS.contains(&w.as_str())) {
                 if *w == a.wcs_lost {
                     a.wcs_lost.clear();
@@ -193,6 +210,10 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_spindle_running(words.iter().any(|w| w == "M3" || w == "M4"));
         }
         Ev::Setting(n, v) => {
+            if a.homed != [false; 3] && drops_origin(n, a.grbl_settings.get(&n).map(String::as_str), &v) {
+                a.homed = [false; 3];
+                set_msg(ui, &format!("${n} changé : refais la prise d'origine"), true);
+            }
             let num = v.trim().parse::<f32>().ok();
             match (n, num) {
                 (23, Some(d)) => {
@@ -463,10 +484,11 @@ fn track_job(ui: &AppWindow, a: &mut App) {
 }
 
 fn refresh_panels(ui: &AppWindow, a: &mut App) {
-    let warn = if a.job_running {
-        String::new()
-    } else {
-        limits_problem(a)
+    // Pendant un changement d'outil, le nouveau zéro Z peut faire sortir la suite du programme de la course.
+    let warn = match (a.job_running, ui.get_job_suspended()) {
+        (true, true) => travel_problem(a),
+        (true, false) => String::new(),
+        (false, _) => limits_problem(a),
     };
     if warn != a.job_warning {
         ui.set_job_warning(warn.clone().into());

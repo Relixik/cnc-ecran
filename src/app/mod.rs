@@ -101,6 +101,13 @@ pub(super) struct App {
     prog_wcs: Vec<String>,
     /// Déplacements en cotes machine (G53, G28, G30) du programme chargé.
     prog_machine: Vec<gcode::MachineMove>,
+    /// Le programme chargé bouge avant de choisir ses unités, son mode absolu/relatif (`gcode::open_modes`).
+    prog_open_modes: (bool, bool),
+    /// GRBL en G20, en G91, lu avec `$G` (G21 et G90 tant qu'il n'est pas lu, comme après un reset).
+    grbl_inches: bool,
+    grbl_relative: bool,
+    /// Envoi de la dernière ligne qui peut déplacer l'origine pièce (voir `perform::origin_settling`).
+    origin_sent: Option<Instant>,
     /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
     wcs: String,
     /// Repère actif avant un redémarrage de GRBL, quand ce n'était pas G54 ; vidé quand l'utilisateur choisit un repère.
@@ -230,6 +237,10 @@ impl App {
             cut_zone: None,
             prog_wcs: Vec::new(),
             prog_machine: Vec::new(),
+            prog_open_modes: (false, false),
+            grbl_inches: false,
+            grbl_relative: false,
+            origin_sent: None,
             wcs: String::new(),
             wcs_lost: String::new(),
             resume_hint: None,

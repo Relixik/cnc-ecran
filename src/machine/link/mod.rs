@@ -819,6 +819,8 @@ impl Worker {
                 && let Some(t @ ("$H" | "$HZ")) = text.as_deref()
             {
                 self.emit(Ev::Homed { z_only: t == "$HZ" });
+                // GRBL lance les lignes de démarrage ($N) après un `$H` complet : elles peuvent changer l'état modal.
+                self.request_config();
             }
             // Course, vitesses, `$22`… : les gardes jugent sur les réglages lus, à relire après une écriture.
             if err.is_none() && text.as_deref().is_some_and(writes_setting) {
@@ -925,6 +927,10 @@ impl Worker {
                     let up = l.trim().to_ascii_uppercase();
                     up.starts_with('$') && !up.starts_with("$J=")
                 });
+                // Un palpage raté perd le G90 de fin de séquence, sans reset : GRBL reste en G91.
+                if matches!(n, 4 | 5) {
+                    self.request_config();
+                }
                 self.publish_homing(false);
                 if let Some(mut st) = self.last_status.clone() {
                     st.state = "Alarm".into();
@@ -976,6 +982,8 @@ impl Worker {
                 if self.job.as_ref().is_some_and(|j| j.draining) && idle {
                     self.job = None;
                     self.emit(Ev::JobDone);
+                    // M2/M30 laissent G20 : le contrôle du programme suivant a besoin des unités réelles.
+                    self.request_config();
                 }
                 self.last_status = Some(st.clone());
                 self.emit(Ev::Status(st));

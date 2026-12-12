@@ -817,6 +817,10 @@ fn homing_in_progress_is_published() {
     port.answer("ok\r\n");
     w.pump().unwrap();
     assert_eq!(homing_events(&rx), [false]);
+    // The `$G` read after a homing.
+    w.pump().unwrap();
+    port.answer("[GC:G0 G54 G17 G21 G90 G94 M5 M9 T0 F0 S0]\r\nok\r\n");
+    w.pump().unwrap();
     // Refused by GRBL.
     w.handle_cmd(Cmd::Send("$HZ".into()));
     w.pump().unwrap();
@@ -886,8 +890,50 @@ fn lines_queued_behind_an_alarm_are_dropped() {
     port.answer("ALARM:5\r\nok\r\n");
     w.pump().unwrap();
     w.pump().unwrap();
-    assert_eq!(port.lines(), ["G38.2Z-10F20"]);
+    assert_eq!(port.lines(), ["G38.2Z-10F20", "$G"]);
     assert!(!rx.try_iter().any(|e| matches!(e, Ev::Error(_))));
+}
+
+/// The probe sequence sets G91 and its closing G90 is dropped by a failed probe: GRBL stays in G91 (no reset after
+/// ALARM:4/5). The modal state is read again for the next program's check.
+#[test]
+fn a_failed_probe_reads_the_modal_state_again() {
+    let (mut w, _rx, port) = script_worker();
+    for l in ["G21 G91", "G38.2Z-10F20", "G90"] {
+        w.handle_cmd(Cmd::Send(l.into()));
+    }
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    port.answer("ALARM:5\r\nok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["G21G91", "G38.2Z-10F20", "$G"]);
+}
+
+/// A macro sends its lines as written: `$h` is cleaned to `$H` like GRBL does, and its homing is seen.
+#[test]
+fn a_lowercase_homing_line_is_seen_done() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send(" $h ".into()));
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["$H"]);
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::Homed { z_only: false })));
+}
+
+/// GRBL runs the startup lines (`$N`) after a full `$H`: one may set G20, G91 or G55. The modal state is read again.
+#[test]
+fn homing_reads_the_modal_state_again() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$H".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::Homed { z_only: false })));
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["$H", "$G"]);
 }
 
 /// A missed contact: GRBL sends ALARM:5, then `[PRB:…:0]`, then `ok` (`mc_probe_cycle`). That report comes after
@@ -1440,6 +1486,21 @@ fn one_idle_report_right_after_the_last_ok_does_not_end_the_job() {
     port.answer(IDLE);
     w.pump().unwrap();
     assert!(rx.try_iter().any(|e| matches!(e, Ev::JobDone)));
+}
+
+/// M2/M30 leave G20 active: the next program's travel check needs the units GRBL is really in.
+#[test]
+fn the_modal_state_is_read_again_at_the_end_of_a_job() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(vec!["G20G0X1".to_string(), "M30".to_string()].into()));
+    w.pump().unwrap();
+    port.answer("ok\r\nok\r\n");
+    port.answer(IDLE);
+    port.answer(IDLE);
+    w.pump().unwrap();
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::JobDone)));
+    w.pump().unwrap();
+    assert!(port.lines().contains(&"$G".to_string()), "{:?}", port.lines());
 }
 
 /// DÉCONNECTER right after STOP: closing the port before the reset leaves the board in Hold with the aborted job's

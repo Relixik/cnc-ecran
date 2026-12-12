@@ -594,6 +594,29 @@ fn check_machine_coordinates_need_homing() {
     assert!(mdi("G0 X0 Y0", &idle()).is_ok());
 }
 
+/// At power-up GRBL sets machine 0 where the machine stands but reloads G54 from its EEPROM: before homing, the work
+/// zero is yesterday's offset applied to that point. Going to it waits for the homing of the axes it moves. With
+/// `$22=0` homing cannot be done: left to the user (start notice, decision of 2026-12-10).
+#[test]
+fn going_to_the_work_zero_needs_homing() {
+    let xy0 = Action::Goto { to: Goto::Xy0 };
+    let z0 = Action::Goto { to: Goto::Z0 };
+    assert_eq!(check(&xy0, &idle()).unwrap_err(), GOTO_NOT_HOMED);
+    assert_eq!(check(&z0, &idle()).unwrap_err(), GOTO_NOT_HOMED);
+    let xy_homed = Gate {
+        homed: [true, true, false],
+        ..idle()
+    };
+    assert!(check(&xy0, &xy_homed).is_ok());
+    assert_eq!(check(&z0, &xy_homed).unwrap_err(), GOTO_NOT_HOMED);
+    let off = Gate {
+        homing_off: true,
+        ..idle()
+    };
+    assert!(check(&xy0, &off).is_ok());
+    assert!(check(&z0, &off).is_ok());
+}
+
 /// G28 and G30 go to a position stored in machine coordinates: the named axes, or all three without an axis word.
 #[test]
 fn check_g28_g30_need_homing_like_g53() {
@@ -791,4 +814,16 @@ fn no_load_while_the_machine_moves() {
         ..idle()
     };
     assert!(check(&load, &off).is_ok());
+}
+
+/// The work offset GRBL reports includes the tool offset: a G43.1 typed by hand, then a G49 in the safety line of
+/// a program (allowed in files), would cut lower than the travel check saw. No screen button uses G43.1.
+#[test]
+fn a_tool_offset_typed_by_hand_is_refused() {
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G43.1 Z5", "G43.1Z-0.2", "G90 G43.1 Z1"] {
+        let e = check(&mdi(l), &idle()).unwrap_err();
+        assert!(e.contains("G43.1"), "{l}: {e}");
+    }
+    assert!(check(&mdi("G49"), &idle()).is_ok());
 }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::AppWindow;
+use crate::actions;
 use crate::job::toolpath::{self, Toolpath};
 use crate::job::{files, gcode};
 use crate::machine::grbl;
@@ -164,25 +165,75 @@ pub(super) fn limits_problem(a: &App) -> String {
     if !a.connected {
         return String::new();
     }
+    [
+        inch_report_text(&a.grbl_settings),
+        modes_text(a.prog_open_modes, a.grbl_inches, a.grbl_relative),
+        wcs_text(&a.prog_wcs, &a.wcs),
+        wcs_reset_text(&a.wcs_lost, &a.wcs),
+        travel_problem(a),
+    ]
+    .into_iter()
+    .filter(|t| !t.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// La partie de `limits_problem` qui compare le programme à la course depuis le zéro actuel : la seule qui vaut encore
+/// en cours de programme (reprise après un changement d'outil, avec un nouveau zéro Z).
+pub(super) fn travel_problem(a: &App) -> String {
+    if !a.connected {
+        return String::new();
+    }
     let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
     let machine = match (travel(a), a.travel) {
         (Travel::Known(..), [Some(x), Some(y), Some(z)]) => {
             let (lo, hi) = machine_travel(a, [x, y, z]);
             machine_text(&a.prog_machine, lo, hi)
         }
+        // Même refus que pour une ligne saisie : sans prise d'origine possible, ces cibles ne correspondent à rien.
+        (Travel::NoHoming, _) => a
+            .prog_machine
+            .first()
+            .map(|m| format!("ligne {} : {}.", m.line + 1, actions::HOMING_OFF))
+            .unwrap_or_default(),
+        // Sans parcours pièce (que du G53/G28/G30), `limits_text` ne dit rien : ces lignes demandent la course aussi.
+        (t, _) if bounds.is_none() => match (a.prog_machine.first(), unchecked_text(&t)) {
+            (Some(m), Some(why)) => format!("ligne {} : {why}", m.line + 1),
+            _ => String::new(),
+        },
         _ => String::new(),
     };
-    [
-        inch_report_text(&a.grbl_settings),
-        wcs_text(&a.prog_wcs, &a.wcs),
-        wcs_reset_text(&a.wcs_lost, &a.wcs),
-        limits_text(&travel(a), bounds),
-        machine,
-    ]
-    .into_iter()
-    .filter(|t| !t.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n")
+    [limits_text(&travel(a), bounds), machine]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Unités et mode absolu/relatif de GRBL lus dans une réponse à `$G`.
+pub(super) fn grbl_modes(a: &mut App, words: &[String]) {
+    for w in words {
+        match w.as_str() {
+            "G20" => a.grbl_inches = true,
+            "G21" => a.grbl_inches = false,
+            "G90" => a.grbl_relative = false,
+            "G91" => a.grbl_relative = true,
+            _ => {}
+        }
+    }
+}
+
+/// Le contrôle de course suppose G21 et G90 au départ : un programme qui bouge avant de les choisir tournerait dans le
+/// mode laissé par le programme précédent (G20 reste après M30) ou par la console.
+pub(super) fn modes_text((units, distance): (bool, bool), inches: bool, relative: bool) -> String {
+    let mut out = Vec::new();
+    if units && inches {
+        out.push("Unités : GRBL est resté en pouces (G20) et le programme ne choisit pas ses unités avant de bouger. Tape G21 dans la console, ou ajoute G21 en tête du programme.");
+    }
+    if distance && relative {
+        out.push("Mode relatif : GRBL est resté en G91 et le programme ne choisit pas G90 avant de bouger. Tape G90 dans la console, ou ajoute G90 en tête du programme.");
+    }
+    out.join("\n")
 }
 
 /// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
@@ -209,19 +260,28 @@ pub(super) fn wcs_reset_text(lost: &str, active: &str) -> String {
     )
 }
 
+/// Course pas encore lue, ou origine pas faite : le contrôle est impossible pour l'instant.
+fn unchecked_text(travel: &Travel) -> Option<&'static str> {
+    match travel {
+        Travel::Unknown => Some(
+            "Course machine pas encore lue ($130 à $132, $22) : contrôle des limites impossible. Attends quelques secondes après la connexion.",
+        ),
+        Travel::NotHomed => Some(
+            "Prise d'origine pas faite : impossible de vérifier que le programme reste dans la course. Fais l'origine (page Machine) avant de lancer.",
+        ),
+        Travel::NoHoming | Travel::Known(..) => None,
+    }
+}
+
 pub(super) fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>) -> String {
     let Some((min, max)) = bounds else {
         return String::new();
     };
-    let (lo, hi) = match travel {
-        Travel::Unknown => {
-            return "Course machine pas encore lue ($130 à $132, $22) : contrôle des limites impossible. Attends quelques secondes après la connexion.".into();
-        }
-        Travel::NotHomed => {
-            return "Prise d'origine pas faite : impossible de vérifier que le programme reste dans la course. Fais l'origine (page Machine) avant de lancer.".into();
-        }
-        Travel::NoHoming => return String::new(),
-        Travel::Known(lo, hi) => (lo, hi),
+    if let Some(why) = unchecked_text(travel) {
+        return why.into();
+    }
+    let Travel::Known(lo, hi) = travel else {
+        return String::new();
     };
     let mut out = Vec::new();
     let tol = 0.01;
@@ -353,6 +413,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     a.cut_zone = gcode::cut_bounds(&lines);
     a.prog_wcs = gcode::wcs_used(&lines);
     a.prog_machine = gcode::machine_moves(&lines);
+    a.prog_open_modes = gcode::open_modes(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
     a.resume_hint = match &a.pending_resume {

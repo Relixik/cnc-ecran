@@ -218,6 +218,8 @@ pub struct Gate {
     pub homing_off: bool,
     /// A height map holds for the current X/Y origin.
     pub map_valid: bool,
+    /// A line that may move the work origin left less than a report ago: the offset checked is maybe the old one.
+    pub origin_settling: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -262,9 +264,13 @@ impl JogGuard {
     }
 }
 
+pub const ORIGIN_SETTLING: &str =
+    "Zéro ou commande tout juste envoyé : relance dans un instant, le contrôle de course attend le nouveau zéro";
+pub const RESUME_OUT_OF_LIMITS: &str = "Reprise impossible : depuis ce zéro Z, le programme sort de la course machine (outil plus long ?). Refais le zéro Z plus bas, sur la pièce";
 pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
 pub const DURING_TOOL_CHANGE: &str = "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y, ni changement de repère)";
 pub const NOT_HOMED: &str = "Prise d'origine pas faite : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Fais l'origine d'abord";
+pub const GOTO_NOT_HOMED: &str = "Prise d'origine pas faite : à la mise sous tension, GRBL reprend le zéro pièce de la dernière fois depuis un point quelconque. Fais l'origine d'abord";
 pub const HOMING_OFF: &str = "Prise d'origine désactivée ($22=0) : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Active-la ($22=1) et fais l'origine";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
@@ -355,7 +361,7 @@ fn sets_volatile_offset(clean: &str) -> bool {
             .any(|&(c, v)| c == b'G' && matches!(code(v), 920 | 431))
 }
 
-pub const VOLATILE_OFFSET: &str = "G92 et G43.1 sont refusés : GRBL les efface sans prévenir à chaque redémarrage (STOP, reconnexion) et l'usinage suivant partirait d'un autre zéro. Fais tes zéros avec les boutons ZÉRO (G10 L20), gardés en mémoire.";
+pub const VOLATILE_OFFSET: &str = "G92 et G43.1 sont refusés : GRBL les efface sans prévenir à chaque redémarrage (STOP, reconnexion) et l'usinage suivant partirait d'un autre zéro ; un G49 dans un programme annulerait aussi G43.1 sans que le contrôle de course le voie. Fais tes zéros avec les boutons ZÉRO (G10 L20), gardés en mémoire.";
 
 pub const MAP_Z_ORIGIN: &str = "Carte de hauteurs active : fais le zéro Z avec ZÉRO Z ou PALPER Z, qui tiennent compte de la carte, ou efface la carte (Palpage › Autonivelage)";
 
@@ -507,6 +513,8 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
         Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
         Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(not_homed(g).into()),
+        Goto { to: self::Goto::Xy0 } if !g.homing_off && !(g.homed[0] && g.homed[1]) => Err(GOTO_NOT_HOMED.into()),
+        Goto { to: self::Goto::Z0 } if !g.homing_off && !g.homed[2] => Err(GOTO_NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
         Probe => ok(manual && idle),
@@ -522,10 +530,13 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         StartJob { load } | ResumeAt { load, .. } if *load != g.load_id => {
             Err("Le programme chargé a changé : vérifie-le avant de lancer".into())
         }
+        StartJob { .. } | ResumeAt { .. } if g.origin_settling => Err(ORIGIN_SETTLING.into()),
         StartJob { .. } | ResumeAt { .. } if g.out_of_limits => Err(OUT_OF_LIMITS.into()),
         StartJob { .. } | ResumeAt { .. } if g.job_running => Err("Impossible pendant un usinage".into()),
         StartJob { .. } => ok(g.connected && (idle || g.check_mode) && !g.job_running),
         ResumeAt { .. } => ok(g.connected && idle && !g.job_running && !g.check_mode),
+        ResumeToolChange if g.origin_settling => Err(ORIGIN_SETTLING.into()),
+        ResumeToolChange if g.out_of_limits => Err(RESUME_OUT_OF_LIMITS.into()),
         ResumeToolChange => ok(g.job_suspended && idle),
         ProbeGrid { .. } | CheckFlatness { .. } if !g.job_loaded => Err(NO_PCB.into()),
         ProbeGrid { load } | CheckFlatness { load } if *load != g.load_id => {

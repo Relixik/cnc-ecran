@@ -15,7 +15,7 @@ use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
 
 use super::file_list::refresh_files;
-use super::job::{inch_report_text, limits_problem, load_file, toolpath_from_here, travel, z_top};
+use super::job::{inch_report_text, limits_problem, load_file, toolpath_from_here, travel, travel_problem, z_top};
 use super::publish::set_msg;
 use super::settings_view::{apply_settings, show_macros};
 use super::{App, Travel};
@@ -49,14 +49,14 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         },
         check_mode: ui.get_check_mode(),
         probe_contact: ui.get_probe_contact(),
-        // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
-        out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
+        out_of_limits: out_of_limits(a, ui.get_job_suspended()),
         homed: a.homed,
         homing: a.homing,
         limit_alarm: a.limit_alarm,
         home_z: a.build_opt('H'),
         homing_off: a.grbl_settings.get(&22).is_some_and(|v| v.trim() == "0"),
         map_valid: autolevel::valid_map(a).is_some(),
+        origin_settling: origin_settling(a, Instant::now()),
     }
 }
 
@@ -75,6 +75,21 @@ pub(super) fn free_step(text: &str) -> Result<f64, String> {
         Ok(v) if actions::JOG_STEPS.contains(&v) => Ok(v),
         _ => Err(format!("Pas invalide : « {text} » (0.001 à 400 mm)")),
     }
+}
+
+/// Une ligne G-code saisie peut changer le repère, la broche, les unités (G20) ou le mode relatif (G91) : l'état
+/// modal est relu après, pour l'affichage et le contrôle du programme chargé.
+pub(super) fn rereads_modal(line: &str) -> bool {
+    !line.trim_start().starts_with('$')
+}
+
+/// « Aller à », « Z en haut » et les zéros envoient G90 ou G21 : l'état modal est relu après, sinon un G91 ou un G20
+/// cru à tort refuserait le lancement suivant.
+pub(super) fn action_rereads_modal(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Goto { .. } | Action::Zero { .. } | Action::SetWork { .. }
+    )
 }
 
 /// Un rapport d'état a jusqu'à 200 ms de retard : un jog envoyé depuis moins longtemps peut ne pas y paraître.
@@ -154,6 +169,24 @@ pub(super) fn jog_report(a: &mut App, state: &str, now: Instant) {
     if state == "Idle" && late {
         a.jog_cancel = None;
     }
+}
+
+/// Le programme sort de la course depuis le zéro actuel. Recalculé ici : l'avertissement affiché n'est rafraîchi
+/// qu'en fin de tick, après les demandes du web. En cours d'usinage, seule la reprise après un changement d'outil
+/// (`suspended`, nouveau zéro Z possible) en dépend, et seulement par la course.
+pub(super) fn out_of_limits(a: &App, suspended: bool) -> bool {
+    if a.job_running {
+        suspended && !travel_problem(a).is_empty()
+    } else {
+        !limits_problem(a).is_empty()
+    }
+}
+
+/// Une ligne qui peut déplacer l'origine pièce (zéro, repère, console, macro) est partie il y a moins d'un rapport :
+/// le décalage (WCO) lu est peut-être encore l'ancien.
+pub(super) fn origin_settling(a: &App, now: Instant) -> bool {
+    a.origin_sent
+        .is_some_and(|sent| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
 }
 
 /// État vu par les garde-fous : un jog parti ou annulé depuis le dernier rapport compte comme un mouvement.
@@ -322,6 +355,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
     }
     actions::check(&action, &gate(ui, a))?;
     let label = actions::label(&action);
+    let moves_origin = matches!(
+        action,
+        Action::Zero { .. } | Action::SetWork { .. } | Action::Wcs { .. } | Action::Mdi { .. } | Action::Macro { .. }
+    );
+    let rereads = action_rereads_modal(&action);
     let tx = a.tx.clone();
     let send = |s: &str| {
         let _ = tx.send(Cmd::Send(s.to_string()));
@@ -416,8 +454,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             a.homing |= actions::starts_homing(&line);
             forget_pad_jog(a, &line);
             send(&line);
-            // Repère changé ou broche : relire l'état modal ($G) pour l'affichage.
-            if ["G5", "M3", "M4", "M5"].iter().any(|p| line.starts_with(p)) {
+            if rereads_modal(&line) {
                 send("$G");
             }
         }
@@ -437,6 +474,9 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             for c in &cmds {
                 forget_pad_jog(a, c);
                 send(c);
+            }
+            if cmds.iter().any(|c| rereads_modal(c)) {
+                send("$G");
             }
             a.homing |= homes;
         }
@@ -631,6 +671,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             a.macros = macros;
             show_macros(ui, &a.macros);
         }
+    }
+    if moves_origin {
+        a.origin_sent = Some(Instant::now());
+    }
+    if rereads {
+        let _ = a.tx.send(Cmd::Send("$G".into()));
     }
     if origin == Origin::Web {
         set_msg(ui, &format!("Depuis le PC : {label}"), false);

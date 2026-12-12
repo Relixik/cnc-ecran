@@ -789,7 +789,7 @@ function macrosPanel() {
       const row = document.createElement("div");
       row.className = "macro-edit";
       const n = Object.assign(document.createElement("input"), { value: name, maxLength: 30, placeholder: "Nom (ex. Parking)", className: "name" });
-      const c = Object.assign(document.createElement("input"), { value: cmds, placeholder: "Commandes : G53 G0 Z0 ; G53 G0 X0 Y0", className: "cmds" });
+      const c = Object.assign(document.createElement("input"), { value: cmds, placeholder: "Commandes : G21 G90 G53 G0 Z-1 ; G0 X0 Y0", className: "cmds" });
       const del = button("✕", () => (row.remove(), drawAdd(), null), null, "flat");
       del.title = "Retirer cette macro";
       row.append(n, c, del);

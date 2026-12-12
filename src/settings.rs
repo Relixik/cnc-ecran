@@ -235,7 +235,7 @@ const MACROS_HEADER: &str = "# Macros de l'écran CNC : une par ligne, « Nom | 
 
 /// Macros d'une nouvelle installation. Aucune ne va en X0 ou Y0 machine : avec l'origine GRBL standard, ce sont des
 /// contacts d'origine (et les macros ne sont pas contrôlées par rapport à la course).
-const DEFAULT_MACROS: &str = "Au-dessus du zéro | G53 G0 Z-1 ; G90 G0 X0 Y0 ; G0 Z5\n";
+const DEFAULT_MACROS: &str = "Au-dessus du zéro | G21 G90 G53 G0 Z-1 ; G0 X0 Y0 ; G0 Z5\n";
 
 /// Nombre maximum de macros affichées.
 pub const MACROS_MAX: usize = 6;
@@ -322,6 +322,15 @@ mod tests {
         let lines: Vec<String> = macros.into_iter().flat_map(|(_, c)| c).collect();
         for m in crate::job::gcode::machine_moves(&lines) {
             assert_eq!((m.target[0], m.target[1]), (None, None), "{}", lines[m.line]);
+        }
+    }
+
+    /// Macros are not checked against the travel, and GRBL keeps G20 after an inch program and G91 after a typed
+    /// line: a default macro chooses both before it moves.
+    #[test]
+    fn default_macros_set_mm_and_absolute_before_moving() {
+        for (name, cmds) in parse_macros(DEFAULT_MACROS) {
+            assert_eq!(crate::job::gcode::open_modes(&cmds), (false, false), "{name}");
         }
     }
 

@@ -299,6 +299,26 @@ impl Tracker {
     }
 }
 
+/// Whether a program moves before choosing its units (G20/G21) and its distance mode (G90/G91): GRBL keeps G20
+/// after M2/M30 and G91 until a reset, so such a program runs in the mode left by the previous one or the console.
+pub fn open_modes(lines: &[String]) -> (bool, bool) {
+    let (mut units, mut distance) = (false, false);
+    for l in lines {
+        let w = words(l);
+        for &(c, v) in &w {
+            match (c, code(v)) {
+                (b'G', 200 | 210) => units = true,
+                (b'G', 900 | 910) => distance = true,
+                _ => {}
+            }
+        }
+        if w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z')) {
+            return (!units, !distance);
+        }
+    }
+    (false, false)
+}
+
 /// GRBL's work coordinate systems.
 pub const WCS: [&str; 6] = ["G54", "G55", "G56", "G57", "G58", "G59"];
 
@@ -342,6 +362,21 @@ pub fn cut_bounds(lines: &[String]) -> Option<([f64; 2], [f64; 2])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GRBL keeps G20 after M2/M30 and G91 until a reset: a program that moves before choosing runs in whatever a
+    /// previous program or the console left.
+    #[test]
+    fn modes_a_program_leaves_to_grbl() {
+        let open = |l: &[&str]| open_modes(&lines(l));
+        assert_eq!(open(&["G0X10Y10", "G1Z-1F100"]), (true, true));
+        assert_eq!(open(&["G21 G90", "G0X10"]), (false, false));
+        assert_eq!(open(&["G21 G0X10", "G90"]), (false, true));
+        assert_eq!(open(&["G91 G0Z5", "G20"]), (true, false));
+        // No move at all: nothing depends on the state left.
+        assert_eq!(open(&["M3 S1000", "G4 P1"]), (false, false));
+        // G28 without axis words goes to the stored machine position, in no unit.
+        assert_eq!(open(&["G28", "G21 G90 G0X1"]), (false, false));
+    }
 
     #[test]
     fn work_systems_used_by_a_program() {

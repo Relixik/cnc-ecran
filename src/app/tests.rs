@@ -384,6 +384,69 @@ fn a_relative_program_is_checked_from_the_position_at_start() {
     );
 }
 
+/// A program in inches ends with M30: GRBL stays in G20. A hand-written file without G21 is then run in inches, 25.4
+/// times larger than checked. Same with a G91 typed in the console. The start is blocked until the mode is set.
+#[test]
+fn a_program_that_relies_on_the_units_left_by_grbl_is_blocked() {
+    let mut a = homed_app("VZH", 3, [200.0, 200.0, -10.0]);
+    let load = |a: &mut App, l: &[&str]| {
+        let lines: Vec<String> = l.iter().map(|s| s.to_string()).collect();
+        a.tp = toolpath::parse_from(&lines, [200.0, 200.0, -10.0]);
+        a.prog_open_modes = crate::job::gcode::open_modes(&lines);
+        a.job = Some(("main.nc".into(), lines));
+    };
+    load(&mut a, &["G0X10Y10", "G1Z-1F100"]);
+    assert_eq!(super::job::limits_problem(&a), "", "GRBL en mm et en absolu");
+    super::job::grbl_modes(&mut a, &["G0", "G54", "G20", "G90"].map(String::from));
+    assert!(
+        super::job::limits_problem(&a).contains("G21"),
+        "{}",
+        super::job::limits_problem(&a)
+    );
+    load(&mut a, &["G21", "G0X10Y10"]);
+    assert_eq!(super::job::limits_problem(&a), "", "le programme choisit ses unités");
+    super::job::grbl_modes(&mut a, &["G21", "G91"].map(String::from));
+    load(&mut a, &["G0X10Y10"]);
+    assert!(
+        super::job::limits_problem(&a).contains("G90"),
+        "{}",
+        super::job::limits_problem(&a)
+    );
+}
+
+/// The modal state is read again after any G-code typed or sent by a macro: a G20 or G91 there changes how the next
+/// program runs.
+#[test]
+fn typed_g_code_reads_the_modal_state_again() {
+    use super::perform::rereads_modal;
+    for l in ["G91", "G20 G0 X1", "G55", "M3 S1000"] {
+        assert!(rereads_modal(l), "{l}");
+    }
+    for l in ["$H", "$J=G91X1F100", "$X"] {
+        assert!(!rereads_modal(l), "{l}");
+    }
+}
+
+/// « Aller à », « Z en haut » and the zeros send G90 or G21: a G91 or G20 the screen still believed in would
+/// refuse the next start for nothing. The modal state is read again after them.
+#[test]
+fn screen_moves_and_zeros_read_the_modal_state_again() {
+    use super::perform::action_rereads_modal;
+    for act in [
+        Action::Goto { to: Goto::Xy0 },
+        Action::Goto { to: Goto::ZTop },
+        Action::Zero {
+            x: false,
+            y: false,
+            z: true,
+        },
+        Action::SetWork { axis: 'Z', value: 1.0 },
+    ] {
+        assert!(action_rereads_modal(&act), "{act:?}");
+    }
+    assert!(!action_rereads_modal(&Action::Home));
+}
+
 /// With `$13=1` the work zero check would compare inches with mm: going to it is refused, « Z en haut » (G53 in mm,
 /// travel from the settings) is not.
 #[test]
@@ -407,6 +470,26 @@ fn a_restart_that_zeroes_the_position_loses_the_origin() {
     assert!(!super::events::lost_at_boot("Idle", here, here));
     // Homed with the origin forced to 0 and still there: nothing moved.
     assert!(!super::events::lost_at_boot("Idle", [0.0; 3], [0.0; 3]));
+}
+
+/// The machine position comes from the last homing: changing the homing side ($23), an axis direction ($3), the
+/// steps per mm ($100 to $102) or the travel ($130 to $132: stock GRBL homed to the negative side puts the switch at
+/// -travel) leaves it on the old frame. The origin has to be done again.
+#[test]
+fn a_setting_that_moves_the_frame_drops_the_origin() {
+    use super::events::drops_origin;
+    assert!(drops_origin(23, Some("0"), "3"));
+    assert!(drops_origin(3, Some("0"), "1"));
+    assert!(drops_origin(100, Some("800.000"), "400"));
+    assert!(drops_origin(130, Some("400"), "420"));
+    // Read again after any `$n=`: same value.
+    assert!(!drops_origin(23, Some("3"), "3"));
+    assert!(!drops_origin(100, Some("800.000"), "800"));
+    // First read at connection.
+    assert!(!drops_origin(23, None, "3"));
+    // Pull-off, speeds: the position stays right.
+    assert!(!drops_origin(27, Some("1"), "2"));
+    assert!(!drops_origin(110, Some("3000"), "2000"));
 }
 
 /// After a cancel the last report was taken in motion, up to 230 ms before: the machine is further on. A jog is cut
@@ -540,6 +623,28 @@ fn a_jog_just_sent_counts_as_moving() {
     assert_eq!(gate_state(&a, now + Duration::from_secs(1)), Kind::Moving);
 }
 
+/// A zero (here from the web) changes the work offset GRBL reports in the next status, up to 200 ms later: a START
+/// right after would check the program against the old zero, and run it on the new one. It waits for that report.
+#[test]
+fn a_start_right_after_a_zero_waits_for_the_new_offset() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let now = Instant::now();
+    assert!(!super::perform::origin_settling(&a, now));
+    a.origin_sent = Some(now - Duration::from_millis(100));
+    assert!(super::perform::origin_settling(&a, now));
+    let g = actions::Gate {
+        connected: true,
+        job_loaded: true,
+        state: crate::machine::grbl::Kind::Idle,
+        homed: [true; 3],
+        origin_settling: super::perform::origin_settling(&a, now),
+        ..Default::default()
+    };
+    assert!(actions::check(&Action::StartJob { load: 0 }, &g).is_err());
+    assert!(actions::check(&Action::ResumeAt { line: 5, load: 0 }, &g).is_err());
+    assert!(!super::perform::origin_settling(&a, now + Duration::from_secs(1)));
+}
+
 /// The limits check blocks a start when it cannot be done, except when homing is off ($22=0), where it is
 /// impossible for good: a notice is shown at start instead.
 #[test]
@@ -572,6 +677,113 @@ fn machine_moves_outside_the_travel_are_flagged() {
     assert!(t.contains("ligne 4") && t.contains("Z0"), "{t}");
     // Origin forced to 0: machine 0 is the pulled-off position, inside the travel.
     assert_eq!(machine_text(&[mv(41, 280, 0.0)], [0.0; 3], [400.0, 400.0, 78.0]), "");
+}
+
+/// With `$22=0` GRBL sets machine 0 where the bit was at power-up: G53, G28 and G30 go to a point that means
+/// nothing. The console refuses these lines; a program that holds one is refused too.
+#[test]
+fn machine_moves_block_the_start_when_homing_is_off() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.grbl_settings.insert(22, "0".into());
+    let lines: Vec<String> = ["G21 G90", "G0X10", "G28G91Z0"].iter().map(|s| s.to_string()).collect();
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, -10.0]);
+    a.prog_machine = crate::job::gcode::machine_moves(&lines);
+    a.job = Some(("fin.nc".into(), lines));
+    let t = super::job::limits_problem(&a);
+    assert!(t.contains("$22=0") && t.contains("ligne 3"), "{t}");
+    a.prog_machine.clear();
+    assert_eq!(
+        super::job::limits_problem(&a),
+        "",
+        "sans G53/G28/G30 : avertissement au lancement seulement"
+    );
+}
+
+/// A program made of G53/G28/G30 only has no work path to check: before homing it would still start, while the
+/// same line typed in the console is refused.
+#[test]
+fn a_machine_moves_only_program_needs_homing() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.homed = [false; 3];
+    let lines: Vec<String> = ["G21 G90", "G53G0Z-5", "G53G0X380Y380"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, -10.0]);
+    a.prog_machine = crate::job::gcode::machine_moves(&lines);
+    a.job = Some(("parking.nc".into(), lines));
+    assert!(a.tp.is_empty());
+    let t = super::job::limits_problem(&a);
+    assert!(t.contains("ligne 2") && t.contains("Prise d'origine pas faite"), "{t}");
+    // Travel not read yet.
+    a.homed = [true; 3];
+    a.has_wco = false;
+    assert!(super::job::limits_problem(&a).contains("pas encore lue"));
+}
+
+/// A reset clears G92 and the tool offset: the work offset known before it is stale until the first report after
+/// the welcome, which carries the new one. A START in between would be checked against the old zero.
+#[test]
+fn a_reset_forgets_the_work_offset_until_the_next_report() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let lines: Vec<String> = ["G21 G90", "G0X10Y10"].iter().map(|s| s.to_string()).collect();
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, -10.0]);
+    a.job = Some(("main.nc".into(), lines));
+    assert_eq!(super::job::limits_problem(&a), "");
+    super::events::after_welcome(&mut a);
+    assert!(
+        super::job::limits_problem(&a).contains("pas encore lue"),
+        "{}",
+        super::job::limits_problem(&a)
+    );
+}
+
+/// During an M6 the new tool gets a new Z zero: a longer tool puts the program's top above the Z switch. REPRENDRE
+/// checks the program against the travel from that zero (only the travel: the start-time checks of work system
+/// and modes no longer apply mid-program).
+#[test]
+fn resume_after_a_tool_change_checks_the_new_z_zero() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -20.0]);
+    let lines: Vec<String> = ["G21 G90", "G0Z15", "G1Z-1F100", "M6 T2", "G0Z15"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.wco = crate::machine::grbl::Pos {
+        x: 0.0,
+        y: 0.0,
+        z: -20.0,
+    };
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, 0.0]);
+    a.job = Some(("outils.nc".into(), lines));
+    a.job_running = true;
+    assert!(!super::perform::out_of_limits(&a, true), "outil 1 : Z15 = machine -5");
+    // Tool 2 sticks out 12 mm more: Z0 is now at machine -8, Z15 at +7.
+    a.wco.z = -8.0;
+    assert!(super::perform::out_of_limits(&a, true));
+    assert!(
+        !super::perform::out_of_limits(&a, false),
+        "en cours d'usinage : rien à décider"
+    );
+    let g = actions::Gate {
+        connected: true,
+        job_running: true,
+        job_suspended: true,
+        state: crate::machine::grbl::Kind::Idle,
+        homed: [true; 3],
+        out_of_limits: super::perform::out_of_limits(&a, true),
+        ..Default::default()
+    };
+    assert_eq!(
+        actions::check(&Action::ResumeToolChange, &g).unwrap_err(),
+        actions::RESUME_OUT_OF_LIMITS
+    );
+    // A Z zero just sent: the offset read may still be the old one.
+    let settling = actions::Gate {
+        out_of_limits: false,
+        origin_settling: true,
+        ..g
+    };
+    assert!(actions::check(&Action::ResumeToolChange, &settling).is_err());
 }
 
 /// A height map measured under the work offset (100, 50), its reference point at X-1 Y-1 (the grid margin), the
