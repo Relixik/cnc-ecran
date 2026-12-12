@@ -159,7 +159,7 @@ fn commands(ui: &AppWindow, app: &AppRef) {
             let Some(ui) = weak.upgrade() else { return };
             set_msg(
                 &ui,
-                "Écran verrouillé : maintiens DÉVERROUILLER (en haut). PAUSE et STOP restent actifs.",
+                "Écran verrouillé : maintiens Libérer l'écran (en haut). Pause et STOP restent actifs.",
                 false,
             )
         }
@@ -485,7 +485,7 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                 return;
             }
             match power_off() {
-                Ok(()) => set_msg(&ui, "Extinction du CB1… attendez que l'écran s'éteigne", false),
+                Ok(()) => set_msg(&ui, "Extinction du CB1… attends que l'écran s'éteigne", false),
                 Err(e) => set_msg(&ui, &e, true),
             }
         }

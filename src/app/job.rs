@@ -494,6 +494,6 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
 pub(super) fn tool_change_text(tool: Option<u32>, line: usize) -> String {
     let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
     format!(
-        "Changement d'outil ({t}) à la ligne {line}. Coupez la défonceuse à son interrupteur : l'écran ne l'arrête pas. Remontez Z, changez la fraise, refaites le palpage Z (onglet Palpage), rallumez la défonceuse, puis REPRENDRE."
+        "Changement d'outil ({t}) à la ligne {line}. Coupe la défonceuse à son interrupteur : l'écran ne l'arrête pas. Remonte Z, change la fraise, refais le palpage Z (onglet Palpage), rallume la défonceuse, puis Reprendre."
     )
 }

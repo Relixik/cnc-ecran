@@ -515,7 +515,7 @@ impl Worker {
             // Pendant un arrêt, `~` relancerait l'usinage abandonné ; avant le message d'accueil, des lignes laissées
             // par la connexion précédente.
             Cmd::Resume if self.restarting() => {
-                self.emit(Ev::LineRefused(format!("REPRISE ignorée : {}", self.busy_reason())));
+                self.emit(Ev::LineRefused(format!("Reprise ignorée : {}", self.busy_reason())));
             }
             Cmd::Resume => self.write_rt(rt::RESUME),
             Cmd::Stop => self.stop(),

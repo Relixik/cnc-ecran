@@ -378,9 +378,9 @@ fn sets_volatile_offset(clean: &str) -> bool {
             .any(|&(c, v)| c == b'G' && matches!(code(v), 920 | 431))
 }
 
-pub const VOLATILE_OFFSET: &str = "G92 et G43.1 sont refusés : GRBL les efface sans prévenir à chaque redémarrage (STOP, reconnexion) et l'usinage suivant partirait d'un autre zéro ; un G49 dans un programme annulerait aussi G43.1 sans que le contrôle de course le voie. Fais tes zéros avec les boutons ZÉRO (G10 L20), gardés en mémoire.";
+pub const VOLATILE_OFFSET: &str = "G92 et G43.1 sont refusés : GRBL les efface sans prévenir à chaque redémarrage (STOP, reconnexion) et l'usinage suivant partirait d'un autre zéro ; un G49 dans un programme annulerait aussi G43.1 sans que le contrôle de course le voie. Fais tes zéros avec les boutons Zéro (G10 L20), gardés en mémoire.";
 
-pub const MAP_Z_ORIGIN: &str = "Carte de hauteurs active : fais le zéro Z avec ZÉRO Z ou PALPER Z, qui tiennent compte de la carte, ou efface la carte (Palpage › Autonivelage)";
+pub const MAP_Z_ORIGIN: &str = "Carte de hauteurs active : fais le zéro Z avec le bouton 0 de Z ou Palper Z, qui tiennent compte de la carte, ou efface la carte (Palpage › Autonivelage)";
 
 /// Ends a program (M2, M30): GRBL goes back to G54 and G1, which the rest of a suspended job does not expect.
 fn ends_program(w: &[(u8, f64)]) -> bool {
@@ -627,8 +627,8 @@ pub fn label(action: &Action) -> String {
         Macro { index, .. } => format!("macro n° {}", index.saturating_add(1)),
         SetMacros { .. } => "macros modifiées".into(),
         Override { .. } => "correction de vitesse".into(),
-        Pause => "PAUSE".into(),
-        Resume => "REPRISE".into(),
+        Pause => "pause".into(),
+        Resume => "reprise".into(),
         Stop => "STOP".into(),
         Reset => "réinitialisation".into(),
         CheckMode => "mode test".into(),

@@ -402,7 +402,7 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_job_suspended(true);
             ui.set_tool_change_text(tool_change_text(tool, line).into());
             ui.set_page(2);
-            set_msg(ui, &format!("Changement d'outil : installez l'outil {t}"), false);
+            set_msg(ui, &format!("Changement d'outil : installe l'outil {t}"), false);
         }
         Ev::JobResumed => {
             a.tool_change_line = None;
@@ -636,7 +636,7 @@ fn auto_connect(ui: &AppWindow, app: &AppRef, refresh_ports: &dyn Fn()) {
         }
         // Repassé toutes les 3 s : une erreur affichée reste.
         None if ui.get_message_error() => {}
-        None if real.is_empty() => set_msg(ui, "Branchez la CNC en USB : connexion automatique", false),
-        None => set_msg(ui, "Plusieurs ports USB : choisissez dans l'onglet Machine", false),
+        None if real.is_empty() => set_msg(ui, "Branche la CNC en USB : connexion automatique", false),
+        None => set_msg(ui, "Plusieurs ports USB : choisis-en un dans l'onglet Machine", false),
     }
 }

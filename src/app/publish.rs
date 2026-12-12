@@ -37,7 +37,7 @@ pub(super) fn connected_msg(
 pub(super) fn interrupted_msg(file: &Path, line: usize) -> String {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
     format!(
-        "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
+        "Usinage de {name} interrompu à la ligne {}. Recharge-le puis Reprendre à une ligne.",
         line + 1
     )
 }
