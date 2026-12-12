@@ -4,8 +4,9 @@
 //! on remonte Z, on se place au-dessus du point de départ de la ligne choisie, on redescend
 //! doucement, puis on enchaîne la suite du programme.
 
-use crate::job::gcode::{Modal, Tracker, code, g_word, machine_moves, non_modal_axes, words};
+use crate::job::gcode::{Modal, Tracker, code, g_word, is_motion, machine_moves, non_modal_axes, words};
 use crate::job::toolpath::Toolpath;
+use crate::machine::grbl::{LINE_MAX, clean_gcode_line};
 
 pub struct Resume {
     pub lines: Vec<String>,
@@ -53,9 +54,7 @@ fn unsafe_start(lines: &[String], n: usize) -> Option<String> {
 /// dont les axes ne sont pas un mouvement d'arc, aussi (error:24).
 fn with_motion(line: &str, before: &Modal) -> String {
     let w = words(line);
-    let has_motion = w
-        .iter()
-        .any(|&(c, v)| c == b'G' && matches!(code(v), 0 | 10 | 20 | 30 | 382..=385 | 800));
+    let has_motion = w.iter().any(|&(c, v)| c == b'G' && is_motion(code(v)));
     let has_axis = w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z'));
     if matches!(before.motion, 20 | 30) && !has_motion && has_axis && non_modal_axes(&w).is_none() {
         format!("{}{line}", g_word(before.motion))
@@ -106,10 +105,27 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Result<
         out.push(format!("G0 Z{}", fmt((start[2] + 2.0).min(tp.max[2]).max(start[2]))));
         out.push(format!("G1 Z{} F{}", fmt(start[2]), fmt(plunge as f32)));
     }
-    out.push(modal.restore_line(&lines[n]));
+    // Les lignes sans axe ni mouvement (M8, F…) laissent le mode arc à la suivante, qui reçoit alors la G80.
+    let first_move = (n..lines.len())
+        .find(|&i| {
+            words(&lines[i])
+                .iter()
+                .any(|&(c, v)| matches!(c, b'X' | b'Y' | b'Z') || (c == b'G' && is_motion(code(v))))
+        })
+        .unwrap_or(n);
+    // Le G2/G3 rendu allonge la ligne : au-delà de ce que GRBL lit, elle serait refusée fraise dans la matière.
+    if clean_gcode_line(&with_motion(&lines[first_move], &modal)).is_some_and(|l| l.len() > LINE_MAX) {
+        return Err("ligne d'arc trop longue une fois complétée de son G2/G3".into());
+    }
+    out.push(modal.restore_line(&lines[first_move]));
     let preamble = out.len();
-    out.push(with_motion(&lines[n], &modal));
-    out.extend(lines[n + 1..].iter().cloned());
+    out.extend(lines[n..].iter().enumerate().map(|(i, l)| {
+        if n + i == first_move {
+            with_motion(l, &modal)
+        } else {
+            l.clone()
+        }
+    }));
     Ok(Resume { lines: out, preamble })
 }
 
@@ -239,6 +255,22 @@ mod tests {
         // Sans mot d'axe, G2 serait error:26.
         let r = build(&lines, &tp, 5, Raise::Machine(-1.0)).unwrap();
         assert_eq!(r.lines[r.preamble], "F200");
+    }
+
+    /// Un arc continué de 78 caractères en fait 80 avec son G2 : GRBL le refuserait (error:11) après l'approche.
+    #[test]
+    fn a_continued_arc_too_long_with_its_g_word_is_refused() {
+        let arc = format!("X0.{}Y0I-5J0", "0".repeat(68));
+        let (lines, tp) = prog(&["G21G90", "G0X0Y0Z1", "G1Z-1F100", "G2X10Y0I5J0", &arc]);
+        assert!(build(&lines, &tp, 4, Raise::Machine(-1.0)).is_err());
+    }
+
+    /// Reprise sur une ligne sans axe (M8, F…) : c'est l'arc suivant qui doit retrouver son G2.
+    #[test]
+    fn an_arc_after_a_line_without_axis_gets_it_back() {
+        let (lines, tp) = prog(&["G21G90", "G0X0Y0Z1", "G1Z-1F100", "G2X10Y0I5J0", "M8", "X0Y0I-5J0"]);
+        let r = build(&lines, &tp, 4, Raise::Machine(-1.0)).unwrap();
+        assert_eq!(r.lines[r.preamble..], ["M8", "G2X0Y0I-5J0"]);
     }
 
     /// Un trajet X/Y après la remontée ne redescend pas la fraise : le Z suivi est encore celui d'avant la remontée,

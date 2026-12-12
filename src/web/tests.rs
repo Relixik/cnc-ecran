@@ -273,6 +273,48 @@ fn slow_transfers_do_not_hold_up_actions() {
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
 }
 
+/// Only actions stay on the workers: a USB copy or a history reload lasts as long as the file, and a request whose
+/// body crawls in holds its thread just the same.
+#[test]
+fn other_requests_do_not_hold_up_actions() {
+    let port = server(Ok(()));
+    let _stuck: Vec<TcpStream> = (0..HTTP_THREADS + 1)
+        .map(|_| {
+            let mut s = connect(port);
+            write!(
+                s,
+                "POST /api/files/copy HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n{{"
+            )
+            .unwrap();
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let r = request(port, "POST", "/api/action", r#"{"action":"stop"}"#);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+}
+
+/// A phone that leaves the Wi-Fi while the page loads stops reading: a font, bigger than the TCP buffers, blocks
+/// its writer until TCP gives up, some 15 minutes later.
+#[test]
+fn unread_pages_do_not_hold_up_actions() {
+    let port = server(Ok(()));
+    let font = FONTS[0].0;
+    let _stuck: Vec<TcpStream> = (0..HTTP_THREADS + 1)
+        .map(|_| {
+            let mut s = connect(port);
+            // Pipelined: more than the loopback buffers hold, as a dead peer's window would.
+            for _ in 0..100 {
+                write!(s, "GET {font} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            }
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let r = request(port, "POST", "/api/action", r#"{"action":"stop"}"#);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+}
+
 #[test]
 fn cut_upload_leaves_no_file() {
     let (port, dir, _, _) = server_with(Ok(()), "cut-upload");
@@ -420,15 +462,35 @@ fn a_fifth_browser_gets_the_stream_and_the_oldest_is_closed() {
 #[test]
 fn a_new_browser_evicts_the_oldest_stream() {
     let mut s = SseSlots::default();
-    let ids: Vec<u64> = (0..SSE_MAX).map(|_| s.open().unwrap()).collect();
-    let fifth = s.open().unwrap();
-    assert!(!s.live.contains(&ids[0]));
-    assert!(s.live.contains(&fifth));
+    let ids: Vec<u64> = (0..SSE_MAX).map(|i| s.open(&format!("p{i}")).unwrap()).collect();
+    let fifth = s.open("p5").unwrap();
+    assert!(!s.is_live(ids[0]));
+    assert!(s.is_live(fifth));
     assert_eq!(s.live.len(), SSE_MAX);
     s.close(ids[0]);
     assert_eq!((s.live.len(), s.threads), (SSE_MAX, SSE_MAX));
     while s.threads < SSE_THREADS_MAX {
-        s.open().unwrap();
+        s.open("").unwrap();
     }
-    assert_eq!(s.open(), None, "blocked threads are capped");
+    assert_eq!(s.open(""), None, "blocked threads are capped");
+}
+
+/// A reloaded page's old stream stays live until a write fails, up to 10 s: the page takes its own place back
+/// instead of evicting another browser's.
+#[test]
+fn a_reloaded_page_takes_its_own_place_back() {
+    let mut s = SseSlots::default();
+    let ids: Vec<u64> = (0..SSE_MAX).map(|i| s.open(&format!("p{i}")).unwrap()).collect();
+    let again = s.open("p3").unwrap();
+    assert!(!s.is_live(ids[3]));
+    assert!(ids[..3].iter().all(|&id| s.is_live(id)), "another browser evicted");
+    assert!(s.is_live(again));
+    // A duplicated tab copies `sessionStorage`, so its id: while places are free, both stay live.
+    let mut d = SseSlots::default();
+    let first = d.open("dup").unwrap();
+    let second = d.open("dup").unwrap();
+    assert!(d.is_live(first) && d.is_live(second));
+    // Pages without an id (an old page still open) keep the oldest-first rule.
+    s.open("").unwrap();
+    assert!(!s.is_live(ids[0]));
 }

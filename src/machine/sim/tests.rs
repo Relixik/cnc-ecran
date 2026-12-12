@@ -692,7 +692,7 @@ fn a_cut_without_feed_is_refused_in_check_mode() {
 #[test]
 fn program_end_resets_the_modal_state() {
     let mut s = idle(SimOptions::default());
-    s.write_all(b"G91G0X1\nM3S1000\nM30\n").unwrap();
+    s.write_all(b"G91G0\nM3S1000\nM30\n").unwrap();
     let out = drain(&mut s);
     assert!(out.contains("[MSG:Pgm End]"), "{out}");
     s.write_all(b"$G\n").unwrap();
@@ -727,4 +727,58 @@ fn program_end_restores_the_overrides() {
         out += &drain(&mut s);
     }
     assert!(out.contains("Ov:100,100,100"), "{out}");
+}
+
+/// GRBL syncs the planner before M2/M30 (`protocol_buffer_synchronize`): the last moves keep the operator's overrides.
+#[test]
+fn program_end_waits_for_the_moves() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(&[0x91, 0x91]).unwrap();
+    s.write_all(b"G1X100F100\nM30\n").unwrap();
+    let mut out = drain(&mut s);
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(250));
+        s.write_all(b"?").unwrap();
+        out += &drain(&mut s);
+    }
+    assert!(out.contains("Ov:120,100,100"), "{out}");
+    assert!(!out.contains("Pgm End"), "{out}");
+}
+
+/// GRBL refuses any G-code while it jogs (error:9): an M2 after a jog does not wait for the jog's end.
+#[test]
+fn program_end_during_a_jog_is_refused() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"$J=G91G21X50F500\nM2\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("error:9"), "{out}");
+}
+
+/// GRBL syncs the planner before a spindle change (`spindle_sync`): an M5 after the last pass stops the spindle
+/// when the pass ends, not when the line is read.
+#[test]
+fn a_spindle_change_waits_for_the_moves() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"M3S1000\nG1X100F100\nM5\n").unwrap();
+    let mut out = drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"?").unwrap();
+    out += &drain(&mut s);
+    assert!(out.contains(",1000"), "{out}");
+}
+
+/// `$Nn=line` runs the block to check it, like GRBL (`system.c`), then `$N` shows it.
+#[test]
+fn a_startup_line_runs_and_is_stored() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"$N0=G1X5\n").unwrap();
+    assert!(drain(&mut s).contains("error:22"), "no feed");
+    // `$N` is refused while the machine moves (error:8): a line that does not move is read back at once.
+    s.write_all(b"$N1=G90\n$N\n").unwrap();
+    assert!(drain(&mut s).contains("$N1=G90"));
+    s.write_all(b"$N0=G0X50\n").unwrap();
+    drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"?").unwrap();
+    assert!(!drain(&mut s).contains("MPos:0.000,"), "the startup line did not move");
 }

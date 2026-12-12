@@ -361,11 +361,18 @@ export component AppWindow inherits Window {
                             // Verrouillé : la pause reste possible, la reprise demande de déverrouiller.
                             enabled: root.connected && (root.state-kind == 2 || root.state-kind == 3 || root.state-kind == 5) && !(root.locked && root.state-kind == 3);
                             bg: root.state-kind == 3 ? Pal.success : Pal.warning;
-                            clicked => {
-                                if (root.state-kind == 3) {
-                                    root.resume();
-                                } else {
+                            // La pause part à l'appui, comme STOP. La reprise attend le relâchement, et seulement si
+                            // l'appui a commencé sur REPRISE : un Hold arrivé pendant l'appui ne relance rien.
+                            property <bool> pressed-hold;
+                            down => {
+                                self.pressed-hold = root.state-kind == 3;
+                                if (!self.pressed-hold) {
                                     root.pause();
+                                }
+                            }
+                            clicked => {
+                                if (self.pressed-hold && root.state-kind == 3) {
+                                    root.resume();
                                 }
                             }
                         }

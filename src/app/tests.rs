@@ -728,6 +728,11 @@ fn pad_stop_also_stops_a_go_to() {
     assert_eq!(sent(&mut a, "Jog", false), 0);
     // A job (or its tool-change pause) is stopped with STOP, not by a jog release.
     assert_eq!(sent(&mut a, "Run", true), 0);
+    // Right after « ALLER À », the last report may still say Idle: the G0 must stop all the same.
+    a.motion_sent = Some(Instant::now());
+    assert_eq!(sent(&mut a, "Idle", false), 1);
+    a.motion_sent = None;
+    assert_eq!(sent(&mut a, "Idle", false), 0);
 }
 
 /// GRBL takes `!` during a jog as a cancel, not a hold: the next jog must not start from the target the cancelled
@@ -1286,6 +1291,15 @@ fn press(ui: &crate::AppWindow, x: f32, y: f32) {
     });
 }
 
+fn release(ui: &crate::AppWindow, x: f32, y: f32) {
+    use slint::ComponentHandle;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(x, y),
+        button: PointerEventButton::Left,
+    });
+}
+
 /// STOP fires on the press: a panicked finger that slides off the button before lifting must still stop.
 #[test]
 fn stop_fires_on_the_press() {
@@ -1299,6 +1313,36 @@ fn stop_fires_on_the_press() {
     ui.set_connected(true);
     press(&ui, 1024.0 - 64.0, 30.0);
     assert!(rx.try_iter().any(|c| matches!(c, Cmd::Stop)), "no stop on press");
+}
+
+/// PAUSE fires on the press like STOP. REPRISE stays on the release, and only from a press that began on it: a Hold
+/// reached during the press (M0, door, the web) does not turn a PAUSE into a resume.
+#[test]
+fn pause_fires_on_the_press() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    a.state = "Run".into();
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_connected(true);
+    ui.set_state_kind(2);
+    press(&ui, 1024.0 - 196.0, 30.0);
+    assert!(rx.try_iter().any(|c| matches!(c, Cmd::Pause)), "no pause on press");
+    ui.set_state_kind(3);
+    release(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        !rx.try_iter().any(|c| matches!(c, Cmd::Resume)),
+        "a PAUSE press resumed"
+    );
+    press(&ui, 1024.0 - 196.0, 30.0);
+    release(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        rx.try_iter().any(|c| matches!(c, Cmd::Resume)),
+        "REPRISE does not resume"
+    );
 }
 
 /// Power-off and restart close the port: while the machine moves, nothing could stop it any more.
@@ -1482,4 +1526,130 @@ fn a_load_right_after_a_jog_start_is_refused() {
     };
     let r = super::perform::perform(&ui, &mut a, load, Origin::Web);
     assert_eq!(r.unwrap_err(), "Machine occupée, attends qu'elle soit à l'arrêt");
+}
+
+/// GRBL reports every 200 ms: a second PALPER Z in that time would still see Idle, and its target, computed in the
+/// old frame, would run after the first one's G10 L20. Any move just sent counts as one, like a jog.
+#[test]
+fn a_move_just_sent_counts_as_moving() {
+    use crate::actions::Origin;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(super::perform::perform(&ui, &mut a, Action::Probe, Origin::Web), Ok(()));
+    assert!(super::perform::perform(&ui, &mut a, Action::Probe, Origin::Web).is_err());
+    // Check mode is read from the reports too: a probe right after `$C` would write a G10 L20 from a target GRBL
+    // only pretended to reach.
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(
+        super::perform::perform(&ui, &mut a, Action::CheckMode, Origin::Web),
+        Ok(())
+    );
+    assert!(super::perform::perform(&ui, &mut a, Action::Probe, Origin::Web).is_err());
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let goto = Action::Goto { to: Goto::ZTop };
+    assert_eq!(super::perform::perform(&ui, &mut a, goto, Origin::Web), Ok(()));
+    let load = Action::LoadFile {
+        path: PathBuf::from("a.nc"),
+    };
+    let r = super::perform::perform(&ui, &mut a, load, Origin::Web);
+    assert_eq!(r.unwrap_err(), "Machine occupée, attends qu'elle soit à l'arrêt");
+}
+
+/// The toolpath is rebuilt from the whole program on the UI thread, which also runs the jog's dead-man switch: not
+/// for a start the machine refuses anyway.
+#[test]
+fn a_refused_start_does_not_walk_the_program() {
+    use crate::actions::Origin;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("t.nc".into(), vec!["G0X1".into()]));
+    let goto = Action::Goto { to: Goto::ZTop };
+    assert_eq!(super::perform::perform(&ui, &mut a, goto, Origin::Web), Ok(()));
+    let start = Action::StartJob { load: a.load_id };
+    assert!(super::perform::perform(&ui, &mut a, start, Origin::Web).is_err());
+    assert!(a.tp.segs.is_empty(), "toolpath rebuilt for a refused start");
+}
+
+/// A new axes model at each report makes Slint rebuild the rows: a tap on an axis « 0 » spanning a report (every
+/// 200 ms) lands its release on a new button that never saw the press, and the zero is lost without a word.
+#[test]
+fn status_reports_keep_the_axis_rows() {
+    use crate::machine::grbl::parse_status;
+    use crate::machine::link::Ev;
+    use slint::Model;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let report = |z: &str| Ev::Status(parse_status(&format!("<Idle|MPos:1.000,2.000,{z}|FS:0,0>")).unwrap());
+    super::events::on_event(&ui, &mut a, report("-3.000"));
+    let first = ui.get_axes();
+    super::events::on_event(&ui, &mut a, report("-4.000"));
+    assert!(first == ui.get_axes(), "axes model replaced");
+    assert_eq!(first.row_data(2).unwrap().machine, "-4.000");
+}
+
+/// A request whose browser stopped waiting (504 « L'écran ne répond pas ») must not run once the screen is free:
+/// three Z- taps answered as failed would plunge 30 mm. Stopping actions still run.
+#[test]
+fn a_web_request_answered_as_failed_does_nothing() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.tx = tx;
+    let late = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let req = |action| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        (
+            crate::web::WebReq {
+                action,
+                reply,
+                deadline: late,
+            },
+            answer,
+        )
+    };
+    let jog = Action::Jog {
+        dx: 0,
+        dy: 0,
+        dz: -1,
+        step: 10.0,
+        feed: 500.0,
+    };
+    let (r, answer) = req(jog);
+    super::events::web_request(&ui, &mut a, r);
+    assert!(answer.recv().unwrap().is_err());
+    assert!(rx.try_iter().next().is_none(), "late jog sent");
+    let (r, _answer) = req(Action::Stop);
+    super::events::web_request(&ui, &mut a, r);
+    assert!(rx.try_iter().any(|c| matches!(c, Cmd::Stop)), "late STOP dropped");
+}
+
+/// Lines waiting in the link (behind a dwell, GRBL Idle) count as a move, and so does the report lag after the last
+/// one left.
+#[test]
+fn manual_lines_in_the_link_count_as_moving() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let now = Instant::now();
+    use crate::machine::grbl::Kind;
+    super::events::on_event(&ui, &mut a, Ev::ManualQueued(true));
+    assert_eq!(
+        super::perform::gate_state(&a, now + Duration::from_secs(5)),
+        Kind::Moving
+    );
+    super::events::on_event(&ui, &mut a, Ev::ManualQueued(false));
+    assert_eq!(super::perform::gate_state(&a, Instant::now()), Kind::Moving);
+}
+
+/// `perform` walks the program from the start position before sending it: `JobStarted` arrives with the machine on
+/// its way, and walking it again there would hold STOP's thread for nothing.
+#[test]
+fn job_started_does_not_walk_the_program_again() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("t.nc".into(), vec!["G0X1".into()]));
+    super::events::on_event(&ui, &mut a, Ev::JobStarted(1));
+    assert!(a.tp.segs.is_empty(), "toolpath walked again at JobStarted");
 }

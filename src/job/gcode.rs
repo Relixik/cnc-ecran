@@ -43,6 +43,11 @@ pub fn code(v: f64) -> i32 {
     (v * 10.0).round() as i32
 }
 
+/// Motion modes (G0 G1 G2 G3 G38.2-5 G80), as `code` numbers.
+pub fn is_motion(n: i32) -> bool {
+    matches!(n, 0 | 10 | 20 | 30 | 382..=385 | 800)
+}
+
 /// `G` word for a code × 10: 170 → "G17", 382 → "G38.2".
 pub fn g_word(n: i32) -> String {
     if n % 10 == 0 {
@@ -98,7 +103,7 @@ impl Modal {
         for (c, v) in words(line) {
             let n = code(v);
             match (c, n) {
-                (b'G', 0 | 10 | 20 | 30 | 382..=385 | 800) => self.motion = n,
+                (b'G', n) if is_motion(n) => self.motion = n,
                 (b'G', 900) => self.absolute = true,
                 (b'G', 910) => self.absolute = false,
                 (b'G', 200) => self.inches = true,
@@ -108,8 +113,15 @@ impl Modal {
                 (b'G', 940) => self.inverse_time = false,
                 (b'G', 540..=590) if n % 10 == 0 => self.wcs = Some(n),
                 (b'M', 30 | 40 | 50) => self.spindle = n,
-                // M2/M30 end the program: GRBL stops the spindle.
-                (b'M', 20 | 300) => self.spindle = 50,
+                // M2/M30 end the program: GRBL resets these modes (`gcode.c`, program flow completed).
+                (b'M', 20 | 300) => {
+                    self.motion = 10;
+                    self.absolute = true;
+                    self.plane = 170;
+                    self.inverse_time = false;
+                    self.wcs = Some(540);
+                    self.spindle = 50;
+                }
                 (b'F', _) => f = Some(v),
                 (b'S', _) => self.speed = Some(v),
                 (b'T', _) if v >= 0.0 => self.tool = Some(v as u32),
@@ -166,9 +178,7 @@ impl Modal {
         let w = words(next);
         let retract = matches!(non_modal_axes(&w), Some(280 | 300))
             && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z'))
-            && !w
-                .iter()
-                .any(|&(c, v)| c == b'G' && matches!(code(v), 0 | 10 | 20 | 30 | 382..=385 | 800));
+            && !w.iter().any(|&(c, v)| c == b'G' && is_motion(code(v)));
         let motion = match self.motion {
             20 | 30 | 382..=385 if retract => 0,
             20 | 30 | 382..=385 => 800,
@@ -604,6 +614,9 @@ mod tests {
         let m = Modal::after(&lines(&["G54", "G1Z-1F150", "X5", "M30"]));
         assert_eq!(m.restore_line(""), "G21 G90 G17 G94 G54 G1 F150");
         assert_eq!(m.spindle, 50);
+        // Two programs end to end: GRBL runs the second one in G54 G90 G17 G94 G1, whatever the first one chose.
+        let m = Modal::after(&lines(&["G55G91G18G93G0X1", "M30"]));
+        assert_eq!(m.restore_line(""), "G21 G90 G17 G94 G54 G1");
     }
 
     /// Under G80 GRBL refuses any axis word, even on G28/G30 (error:31): before such a line, an arc or probe mode is

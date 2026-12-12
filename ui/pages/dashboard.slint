@@ -170,7 +170,7 @@ export component DashboardPage inherits VerticalLayout {
                         height: 44px;
                         spacing: 6px;
                         Btn { text: "MARCHE"; icon: Icons.play; bg: Pal.success; enabled: root.can-cmd; clicked => { root.spindle-on(true); } }
-                        Btn { text: "ARRÊT"; icon: Icons.cancel; enabled: root.manual; clicked => { root.command("M5"); } }
+                        Btn { text: "ARRÊT"; icon: Icons.cancel; enabled: root.manual; down => { root.command("M5"); } }
                     }
                     Caption {
                         text: root.spindle-relay ? "Vitesse réglée par la molette du moteur."

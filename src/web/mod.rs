@@ -56,6 +56,8 @@ const FONTS: [(&str, &[u8]); 3] = [
 pub struct WebReq {
     pub action: Action,
     pub reply: Sender<Result<u64, String>>,
+    /// Past it, the browser was told the screen did not answer.
+    pub deadline: Instant,
 }
 
 struct Ctx {
@@ -104,13 +106,14 @@ fn start(addr: &str, shared: SharedRef, ui: Sender<WebReq>, roots: Roots, config
         let (server, ctx) = (server.clone(), ctx.clone());
         std::thread::spawn(move || {
             while let Ok(req) = server.recv() {
-                // A file transfer lasts as long as the network allows: never let it hold a worker STOP may need.
+                // Only actions stay on the workers STOP needs. Anything else may last as long as the network or a
+                // file allows: a page a dead phone stops reading (until TCP gives up), an upload, a USB copy.
                 let path = req.url().split('?').next().unwrap_or("");
-                if matches!(path, "/api/files/download" | "/api/files/upload" | "/api/job/file") {
+                if path == "/api/action" {
+                    handle(req, &ctx);
+                } else {
                     let ctx = ctx.clone();
                     std::thread::spawn(move || handle(req, &ctx));
-                } else {
-                    handle(req, &ctx);
                 }
             }
         });
@@ -462,7 +465,16 @@ fn run_action_with(req: Request, ctx: &Ctx, action: Action, resume_line: Option<
         _ => UI_TIMEOUT,
     };
     let (tx, rx) = channel();
-    if ctx.ui.send(WebReq { action, reply: tx }).is_err() {
+    let deadline = Instant::now() + wait;
+    if ctx
+        .ui
+        .send(WebReq {
+            action,
+            reply: tx,
+            deadline,
+        })
+        .is_err()
+    {
         return send_error(req, 503, "L'écran ne répond pas");
     }
     match rx.recv_timeout(wait) {
@@ -480,28 +492,35 @@ fn run_action_with(req: Request, ctx: &Ctx, action: Action, resume_line: Option<
 /// until TCP gives up, about 15 minutes: a new browser takes the oldest stream's place instead of being refused.
 #[derive(Default)]
 struct SseSlots {
-    live: VecDeque<u64>,
+    /// Stream id and the page id the browser sent (empty: unknown).
+    live: VecDeque<(u64, String)>,
     next: u64,
     threads: usize,
 }
 
 impl SseSlots {
-    /// A new stream's id, evicting the oldest one when all places are taken; `None` past `SSE_THREADS_MAX`.
-    fn open(&mut self) -> Option<u64> {
+    /// A new stream's id for `page`. When all places are taken, it evicts that page's previous stream (a reload, or
+    /// a duplicated tab, which shares the id), else the oldest one; `None` past `SSE_THREADS_MAX`.
+    fn open(&mut self, page: &str) -> Option<u64> {
         if self.threads >= SSE_THREADS_MAX {
             return None;
         }
         if self.live.len() >= SSE_MAX {
-            self.live.pop_front();
+            let own = self.live.iter().position(|(_, p)| !page.is_empty() && p == page);
+            self.live.remove(own.unwrap_or(0));
         }
         self.next += 1;
-        self.live.push_back(self.next);
+        self.live.push_back((self.next, page.to_string()));
         self.threads += 1;
         Some(self.next)
     }
 
+    fn is_live(&self, id: u64) -> bool {
+        self.live.iter().any(|&(l, _)| l == id)
+    }
+
     fn close(&mut self, id: u64) {
-        self.live.retain(|&l| l != id);
+        self.live.retain(|&(l, _)| l != id);
         self.threads -= 1;
     }
 }
@@ -517,7 +536,13 @@ impl Drop for SseSlot<'_> {
 }
 
 fn sse(req: Request, ctx: &Arc<Ctx>) {
-    let Some(id) = ctx.sse.lock().ok().and_then(|mut s| s.open()) else {
+    let page: String = query(req.url())
+        .remove("page")
+        .unwrap_or_default()
+        .chars()
+        .take(64)
+        .collect();
+    let Some(id) = ctx.sse.lock().ok().and_then(|mut s| s.open(&page)) else {
         return send_error(req, 503, "Trop de navigateurs connectés");
     };
     let ctx = ctx.clone();
@@ -525,7 +550,7 @@ fn sse(req: Request, ctx: &Arc<Ctx>) {
         let _slot = SseSlot(&ctx.sse, id);
         // Raw stream: tiny_http's own response writer may buffer events.
         let mut w = req.into_writer();
-        let alive = || ctx.sse.lock().is_ok_and(|s| s.live.contains(&id));
+        let alive = || ctx.sse.lock().is_ok_and(|s| s.is_live(id));
         let _ = stream_events(&mut w, &ctx.shared, &alive);
     });
 }

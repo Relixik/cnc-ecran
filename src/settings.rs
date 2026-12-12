@@ -100,6 +100,10 @@ impl Default for Settings {
 }
 
 pub fn config_dir() -> PathBuf {
+    // Les tests créent de vraies App : dans `config/`, ils liraient la reprise locale et effaceraient la carte.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
+    }
     if let Ok(d) = std::env::var("CNC_CONFIG_DIR") {
         return PathBuf::from(d);
     }
@@ -302,6 +306,13 @@ mod tests {
         assert_eq!(s.probe_lines_at(0.0, 3.2, 2.0, 1.5)[3], "G0 Z16.85");
     }
 
+    /// Tests build real `App`s: on `config/` they would read the local resume point and delete the simulator's map.
+    #[test]
+    fn tests_never_touch_the_real_config() {
+        let d = config_dir();
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
+    }
+
     #[test]
     fn default_macros_stay_off_the_x_y_homing_switches() {
         let macros = parse_macros(DEFAULT_MACROS);
@@ -336,7 +347,8 @@ mod tests {
 
     #[test]
     fn save_and_reload() {
-        let dir = std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
+        // Not `config_dir()`: the other tests' apps live there, and this one deletes its folder.
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-save-{}", std::process::id()));
         let s = Settings {
             plate: 15.35,
             depth: 12.0,

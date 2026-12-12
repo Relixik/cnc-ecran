@@ -113,6 +113,8 @@ pub(super) struct App {
     grbl_relative: bool,
     /// Envoi de la dernière ligne qui peut déplacer l'origine pièce (voir `perform::origin_settling`).
     origin_sent: Option<Instant>,
+    /// Envoi du dernier déplacement hors jog (aller à, palpage, console, macro) : voir `perform::gate_state`.
+    motion_sent: Option<Instant>,
     /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
     wcs: String,
     /// Repère actif avant un redémarrage de GRBL, quand ce n'était pas G54 ; vidé quand l'utilisateur choisit un repère.
@@ -162,6 +164,8 @@ pub(super) struct App {
     jog_target: Option<(Instant, [f64; 3])>,
     /// Un `$J=` attend dans la liaison (`Ev::JogQueued`).
     jog_in_link: bool,
+    /// Une ligne G-code manuelle attend dans la liaison (`Ev::ManualQueued`).
+    manual_in_link: bool,
     /// Jog annulé, pas encore vu à l'arrêt : la position lue est périmée (voir `jog_report`).
     jog_cancel: Option<Instant>,
     /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
@@ -268,6 +272,7 @@ impl App {
             grbl_inches: false,
             grbl_relative: false,
             origin_sent: None,
+            motion_sent: None,
             wcs: String::new(),
             wcs_lost: String::new(),
             resume_hint: None,
@@ -294,6 +299,7 @@ impl App {
             jog_guard: JogGuard::default(),
             jog_target: None,
             jog_in_link: false,
+            manual_in_link: false,
             jog_cancel: None,
             job_started_at: 0,
             stop_requested: false,

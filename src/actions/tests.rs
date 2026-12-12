@@ -988,3 +988,18 @@ fn a_tool_offset_typed_by_hand_is_refused() {
     }
     assert!(check(&mdi("G49"), &idle()).is_ok());
 }
+
+/// Indexes come straight from the web's JSON: the label of an accepted action must not overflow (debug panic).
+#[test]
+fn label_takes_any_index() {
+    let m = Action::Macro {
+        index: usize::MAX,
+        name: None,
+    };
+    assert!(label(&m).starts_with("macro"));
+    let r = Action::ResumeAt {
+        line: usize::MAX,
+        load: 0,
+    };
+    assert!(label(&r).starts_with("reprise"));
+}

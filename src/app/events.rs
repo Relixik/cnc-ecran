@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use super::autolevel;
-use crate::actions::Origin;
-use crate::job::{gcode, toolpath};
+use crate::actions::{Action, Origin};
+use crate::job::gcode;
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, Ev, SIM_PORT};
 use crate::settings::fmt_num;
@@ -19,7 +19,7 @@ use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, fmt_estimate, unix_now};
 use super::job::{clear_resume, grbl_modes, job_info, save_resume, soft_limits_text, tool_change_text, travel_warning};
 use super::path_view::render_path;
-use super::perform::{cancel_jog, jog_queued, jog_report, perform};
+use super::perform::{cancel_jog, jog_queued, jog_report, manual_queued, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
 use super::settings_view::settings_rows;
 use super::{App, AppRef};
@@ -45,6 +45,21 @@ pub fn start(
     timer
 }
 
+/// Demande du navigateur. Arrivée après son délai, le navigateur a déjà lu « L'écran ne répond pas » : seuls les
+/// arrêts partent encore, sinon trois appuis sur Z− « en échec » feraient trois descentes une fois l'écran libre.
+pub(super) fn web_request(ui: &AppWindow, a: &mut App, r: WebReq) {
+    let stops = matches!(
+        r.action,
+        Action::Stop | Action::JogStop | Action::Pause | Action::SpindleOff
+    );
+    let res = if Instant::now() > r.deadline && !stops {
+        Err("Demande arrivée trop tard, l'écran était occupé : rien n'a été fait".into())
+    } else {
+        perform(ui, a, r.action, Origin::Web).map(|()| a.load_id)
+    };
+    let _ = r.reply.send(res);
+}
+
 fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebReq>, refresh_ports: &dyn Fn()) {
     let mut a = app.borrow_mut();
     let files_dirty = a
@@ -57,8 +72,7 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     }
     // Demandes du navigateur : mêmes garde-fous que l'écran.
     while let Ok(r) = web_rx.try_recv() {
-        let res = perform(ui, &mut a, r.action, Origin::Web).map(|()| a.load_id);
-        let _ = r.reply.send(res);
+        web_request(ui, &mut a, r);
     }
 
     if a.jog_guard.expired(Instant::now()) {
@@ -137,6 +151,7 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
         }
         Ev::Homing(h) => a.homing = h,
         Ev::JogQueued(q) => jog_queued(a, q, Instant::now()),
+        Ev::ManualQueued(q) => manual_queued(a, q, Instant::now()),
         Ev::Options(o) => {
             a.build_opts = Some(o);
             ui.set_home_z(a.build_opt('H'));
@@ -158,6 +173,7 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.probe_run = None;
             a.jog_guard.stop();
             a.jog_in_link = false;
+            a.manual_in_link = false;
             a.jog_cancel = None;
             a.wpos = None;
             a.has_wco = false;
@@ -193,7 +209,16 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
                     machine: format!("{mv:.3}").into(),
                 })
                 .collect();
-            ui.set_axes(ModelRc::new(VecModel::from(axes)));
+            // Lignes mises à jour sur place : un modèle neuf recréerait les boutons « 0 », et un appui à cheval sur
+            // un rapport perdrait son clic.
+            let model = ui.get_axes();
+            if model.row_count() == axes.len() {
+                for (i, ax) in axes.into_iter().enumerate() {
+                    model.set_row_data(i, ax);
+                }
+            } else {
+                ui.set_axes(ModelRc::new(VecModel::from(axes)));
+            }
             let mpos = [m.x as f32, m.y as f32, m.z as f32];
             if boot && lost_at_boot(&st.state, a.mpos, mpos) {
                 a.homed = [false; 3];
@@ -330,11 +355,10 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.job_start = Some(Instant::now());
             a.job_end = None;
             a.progress = (0, total);
-            // Le premier trajet part de la position réelle de la fraise.
-            // Autonivelage : le parcours corrigé, celui que suit vraiment la fraise.
-            let level_tp = a.level_tp.take();
-            if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
-                a.tp = level_tp.unwrap_or_else(|| toolpath::parse_from(lines, w));
+            // `perform` a déjà parcouru le programme depuis la position de départ ; avec l'autonivelage, la fraise suit
+            // le parcours corrigé.
+            if let Some(tp) = a.level_tp.take() {
+                a.tp = tp;
                 a.est = a.tp.remaining_times(a.rates, a.accel);
             }
             // Reprise : tout ce qui précède la ligne de départ est déjà usiné.

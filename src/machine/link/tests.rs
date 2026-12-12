@@ -791,6 +791,46 @@ fn jog_cancel_waits_for_a_jog_not_read_yet() {
     assert!(sent[before..].contains(&rt::JOG_CANCEL), "no cancel after the jog's ok");
 }
 
+/// A macro `G4 P5` then `G0 X0 Y0`: GRBL says Idle during the dwell, and the G0 waits in the link for its answer.
+/// The app is told, or it would accept a probe or a start from a position the G0 is about to leave. Reads do not
+/// count.
+#[test]
+fn a_manual_line_waiting_in_the_link_is_published() {
+    let queued = |rx: &Receiver<Ev>| {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                Ev::ManualQueued(q) => Some(q),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$G".into()));
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), Vec::<bool>::new());
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("G4 P5".into()));
+    w.handle_cmd(Cmd::Send("G0 X0 Y0".into()));
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), [true]);
+    for _ in 0..2 {
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+    }
+    assert_eq!(queued(&rx), [false]);
+    // Port lost with a line waiting: the screen forgets it on `Disconnected`, the next session publishes again.
+    w.handle_cmd(Cmd::Send("G4 P5".into()));
+    w.pump().unwrap();
+    w.close(None);
+    w.attach(Box::new(port.clone()), "test");
+    port.answer(WELCOME);
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("G4 P5".into()));
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), [true, true]);
+}
+
 /// A `$J=` waits behind a dwell (`G4 P2`): GRBL stays Idle, then adds the jog to the ones queued after it. The app
 /// is told the jog waits until its answer, whatever the reports say.
 #[test]
@@ -1820,6 +1860,17 @@ fn a_startup_line_that_moves_is_reported() {
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].contains("$N1=G0X10"), "{notes:?}");
     assert!(notes[1].contains("$N2=M3S1000"), "{notes:?}");
+}
+
+/// A startup line written during the session runs at the next STOP: it is read back like any other setting write.
+#[test]
+fn a_startup_line_written_now_is_read_back() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$N0=M3S1000".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    assert!(!w.config_seen, "$N not read back after a write");
 }
 
 /// Suspends a scripted job on its M6 and resumes it: returns the lines sent before the resume.

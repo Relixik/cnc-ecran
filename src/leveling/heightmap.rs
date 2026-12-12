@@ -122,7 +122,9 @@ pub fn probe_program(points: &[[f64; 2]], start_z: f64, zero_first: bool) -> Vec
         out.push(format!("G91G0Z{}", fmt_num(rise)));
         out.push("G90".into());
     }
-    out.push(format!("G0Z{}", fmt_num(SAFE)));
+    // Without a new zero, a surface can stand above Z5: the bit goes back to its starting height, over every contact.
+    let end = if zero_first { SAFE } else { SAFE.max(start_z) };
+    out.push(format!("G0Z{}", fmt_num(end)));
     out
 }
 
@@ -321,7 +323,8 @@ mod tests {
                 "G90",
                 "G91G0Z5",
                 "G90",
-                "G0Z5"
+                // A board 6 mm above Z0 would take a rapid plunge to Z5.
+                "G0Z10"
             ]
         );
         // Without a zero on the first point, every point goes down to the full depth.

@@ -274,8 +274,12 @@ function setupConsoleTools() {
   );
 }
 
+// Kept across reloads of this tab: the server swaps this tab's old stream instead of evicting another browser.
+// (crypto.randomUUID needs HTTPS.)
+const pageId = (sessionStorage.cncPage ||= Math.random().toString(36).slice(2));
+
 function connectEvents() {
-  const es = new EventSource("/api/events");
+  const es = new EventSource(`/api/events?page=${pageId}`);
   es.addEventListener("state", (e) => render(JSON.parse(e.data)));
   es.addEventListener("console", (e) => appendConsole(JSON.parse(e.data)));
   // Every stream starts with the server's last 500 console lines.
@@ -433,9 +437,10 @@ function fileBrowser(root) {
       const x = new XMLHttpRequest();
       x.open("PUT", `/api/files/upload?path=${encodeURIComponent(join(file.name))}&replace=${replace ? 1 : 0}`);
       const bar = body.querySelector(".upload");
-      x.upload.onprogress = (e) => (bar.textContent = `Envoi de ${file.name} : ${Math.round((100 * e.loaded) / e.total)} %`);
+      // The History tab may have replaced the bar: the next files must still go.
+      x.upload.onprogress = (e) => bar && (bar.textContent = `Envoi de ${file.name} : ${Math.round((100 * e.loaded) / e.total)} %`);
       x.onloadend = async () => {
-        bar.textContent = "";
+        if (bar) bar.textContent = "";
         const j = JSON.parse(x.responseText || "{}");
         if (x.status === 409 && !replace && j.error === "Le fichier existe déjà") {
           if (confirm(`${file.name} existe déjà. Le remplacer ?`)) return resolve(await upload(file, true));
@@ -745,6 +750,9 @@ const moving = (s) => s.connected && (s.homing || s.job_running || [KIND.run, KI
 // An action sent less than a second ago may already move while the state still says Idle.
 const mayMove = () => !!snap && (moving(snap) || (snap.connected && performance.now() - lastAct < 1000));
 let spaceTaken = false;
+// A clicked button keeps the focus: Enter would run it again (a macro, a zero, a move). Keyboard clicks (detail 0)
+// keep it for keyboard navigation.
+document.addEventListener("click", (e) => { if (e.detail) e.target.closest?.("button")?.blur(); }, true);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (openMenu) closeMenu();

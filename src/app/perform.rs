@@ -119,10 +119,11 @@ pub(super) fn cancel_jog(a: &mut App, now: Instant) {
 }
 
 /// Bouton ARRÊT du pavé, relâchement d'un jog continu. GRBL ignore 0x85 hors d'un jog : un « ALLER À… » (G0, état
-/// Run) s'arrête par l'arrêt sûr. Un usinage, même suspendu, ne s'arrête que par STOP.
+/// Run, ou parti depuis le dernier rapport) s'arrête par l'arrêt sûr. Un usinage, même suspendu, ne s'arrête que par
+/// STOP.
 pub(super) fn jog_stop(a: &mut App, now: Instant) {
     cancel_jog(a, now);
-    if a.state == "Run" && !a.job_running && !a.job_starting {
+    if (a.state == "Run" || a.manual_in_link || motion_recent(a, now)) && !a.job_running && !a.job_starting {
         let _ = a.tx.send(Cmd::Stop);
     }
 }
@@ -143,6 +144,14 @@ pub(super) fn pause(a: &mut App, now: Instant) {
 pub(super) fn forget_pad_jog(a: &mut App, line: &str) {
     if line.trim().to_ascii_uppercase().starts_with("$J=") {
         a.jog_target = None;
+    }
+}
+
+/// `Ev::ManualQueued` reçu à `now` : la dernière ligne lâchée par la liaison n'apparaît qu'au rapport suivant.
+pub(super) fn manual_queued(a: &mut App, queued: bool, now: Instant) {
+    a.manual_in_link = queued;
+    if !queued {
+        a.motion_sent = Some(now);
     }
 }
 
@@ -186,14 +195,18 @@ pub(super) fn origin_settling(a: &App, now: Instant) -> bool {
         .is_some_and(|sent| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
 }
 
-/// État vu par les garde-fous : un jog parti ou annulé depuis le dernier rapport compte comme un mouvement.
+/// Déplacement hors jog envoyé depuis trop peu de temps pour paraître dans le dernier rapport.
+fn motion_recent(a: &App, now: Instant) -> bool {
+    a.motion_sent
+        .is_some_and(|sent| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
+}
+
+/// État vu par les garde-fous : un jog ou un déplacement parti, ou un jog annulé, depuis le dernier rapport compte
+/// comme un mouvement.
 pub(super) fn gate_state(a: &App, now: Instant) -> Kind {
     let kind = grbl::state_kind(&a.state);
-    if kind == Kind::Idle && (jog_recent(a, now) || a.jog_cancel.is_some()) {
-        Kind::Moving
-    } else {
-        kind
-    }
+    let busy = jog_recent(a, now) || a.manual_in_link || motion_recent(a, now) || a.jog_cancel.is_some();
+    if kind == Kind::Idle && busy { Kind::Moving } else { kind }
 }
 
 /// Remontée avant de reprendre un programme : en haut de la course, ou sans prise d'origine (G53 ne désigne alors
@@ -410,13 +423,33 @@ pub(super) fn screen_act(ui: &AppWindow, app: &RefCell<App>, action: Action) -> 
 /// Chemin unique d'une action (écran ou web) vers la liaison série : garde-fou, puis exécution.
 pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Result<(), String> {
     if matches!(action, Action::StartJob { .. } | Action::ResumeAt { .. }) && !a.job_running {
+        // Le parcours se recalcule sur tout le programme, sur le thread de l'écran : pas pour un lancement déjà refusé
+        // (sans la course, qui dépend de ce parcours, il ne refuse que ce que le contrôle complet refuse aussi).
+        let g = gate(ui, a);
+        actions::check(
+            &action,
+            &actions::Gate {
+                out_of_limits: false,
+                ..g
+            },
+        )?;
         toolpath_from_here(a);
     }
     actions::check(&action, &gate(ui, a))?;
     let label = actions::label(&action);
     let moves_origin = matches!(
         action,
-        Action::Zero { .. } | Action::SetWork { .. } | Action::Wcs { .. } | Action::Mdi { .. } | Action::Macro { .. }
+        Action::Zero { .. }
+            | Action::SetWork { .. }
+            | Action::Wcs { .. }
+            | Action::Mdi { .. }
+            | Action::Macro { .. }
+            | Action::Probe
+    );
+    // Ce que le prochain rapport seul montrera : un déplacement, ou le mode test (`$C`).
+    let moves = matches!(
+        action,
+        Action::Goto { .. } | Action::Probe | Action::Mdi { .. } | Action::Macro { .. } | Action::CheckMode
     );
     let rereads = action_rereads_modal(&action);
     let msg_before = ui.get_message();
@@ -762,6 +795,9 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
     }
     if moves_origin {
         a.origin_sent = Some(Instant::now());
+    }
+    if moves {
+        a.motion_sent = Some(Instant::now());
     }
     if rereads {
         let _ = a.tx.send(Cmd::Send("$G".into()));

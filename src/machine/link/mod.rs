@@ -91,6 +91,9 @@ pub enum Ev {
     /// Un `$J=` attend son envoi ou sa réponse (derrière un `G4`, un `$$`…) : GRBL l'ajoutera aux jogs en cours,
     /// même si le dernier rapport dit Idle.
     JogQueued(bool),
+    /// Une ligne G-code manuelle (console, macro, palpage, aller à) attend son envoi ou sa réponse : derrière un
+    /// `G4`, GRBL dit Idle alors qu'elle va bouger. Les lectures (`$G`, `$$`…) ne comptent pas.
+    ManualQueued(bool),
     /// Réglage `$n=v` lu avec `$$`.
     Setting(u32, String),
     /// Fin d'un palpage : contact en coordonnées machine, et s'il a touché.
@@ -190,13 +193,13 @@ pub(crate) fn writes_eeprom(line: &str) -> bool {
     (g(100) && (l(2) || l(20))) || g(281) || g(301)
 }
 
-/// `$n=v` ou `$RST=` : réglages GRBL changés.
+/// `$n=v`, `$Nn=ligne` ou `$RST=` : réglages GRBL changés.
 fn writes_setting(line: &str) -> bool {
     let up = line.trim().to_ascii_uppercase();
     up.starts_with("$RST=")
         || up
             .strip_prefix('$')
-            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.contains('='))
+            .is_some_and(|r| r.trim_start_matches('N').starts_with(|c: char| c.is_ascii_digit()) && r.contains('='))
 }
 
 /// Ligne de démarrage qui déplace la machine (des axes hors réglage de décalage G10, G92, G43.1, ou G28/G30) ou
@@ -252,6 +255,8 @@ struct Worker {
     homing_shown: bool,
     /// Dernière valeur de `Ev::JogQueued` envoyée.
     jog_shown: bool,
+    /// Dernière valeur de `Ev::ManualQueued` envoyée.
+    manual_shown: bool,
     /// ALARM:1/2 : GRBL boucle sans répondre jusqu'au reset (`protocol.c`), son silence n'est pas une panne.
     limit_lock: bool,
     /// Réponses encore attendues pour les lignes en vol lors de la dernière alarme.
@@ -335,6 +340,7 @@ impl Worker {
             eeprom_wait: false,
             homing_shown: false,
             jog_shown: false,
+            manual_shown: false,
             limit_lock: false,
             stale: 0,
             probe_modal: false,
@@ -372,6 +378,15 @@ impl Worker {
         if j != self.jog_shown {
             self.jog_shown = j;
             self.emit(Ev::JogQueued(j));
+        }
+        let m = self
+            .user_q
+            .iter()
+            .chain(&self.user_sent)
+            .any(|l| !l.trim_start().starts_with('$'));
+        if m != self.manual_shown {
+            self.manual_shown = m;
+            self.emit(Ev::ManualQueued(m));
         }
     }
 
@@ -581,8 +596,10 @@ impl Worker {
         self.user_sent.clear();
         self.watched = false;
         self.eeprom_wait = false;
-        // L'écran remet son indicateur à zéro sur `Ev::Disconnected`.
+        // L'écran remet ses indicateurs à zéro sur `Ev::Disconnected`.
         self.homing_shown = false;
+        self.jog_shown = false;
+        self.manual_shown = false;
         self.limit_lock = false;
         self.stale = 0;
         self.probe_modal = false;

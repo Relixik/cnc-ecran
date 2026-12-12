@@ -15,6 +15,7 @@ $bin = Join-Path $racine "target-cb1\aarch64-unknown-linux-gnu\release\cnc-ecran
 
 if (-not $SansCompiler) {
     docker build -q -t cnc-ecran-cross (Join-Path $racine "deploy") | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "échec de l'image Docker" }
     docker run --rm -v "${racine}:/src" -v cnc-ecran-cargo:/usr/local/cargo/registry -w /src `
         -e CARGO_TARGET_DIR=/src/target-cb1 cnc-ecran-cross `
         cargo build --release --target aarch64-unknown-linux-gnu
@@ -46,6 +47,10 @@ S systemctl daemon-reload
 # L'interface web de l'écran remplace CNCjs (qui bloquerait aussi le port série).
 S systemctl disable --now cncjs.service
 S systemctl enable cnc-ecran.service
+# Second contrôle sur place : la session SSH a pris quelques secondes depuis celui du PC. Sans les guillemets (cf. \042).
+if curl -s -m 5 http://localhost/api/state | grep -Eq '(job_running|moving|homing).:true|state_kind.:[25][,}]'; then
+  echo 'machine en mouvement : redémarrage annulé, le nouveau programme sera pris au prochain démarrage' >&2; exit 3
+fi
 S systemctl restart cnc-ecran.service
 sleep 2; systemctl is-active cnc-ecran
 "@ -replace "`r", ""
@@ -55,7 +60,9 @@ try { $etat = Invoke-RestMethod -TimeoutSec 5 "http://${Ip}/api/state" } catch {
 if (-not $etat -and -not $Force) {
     throw "état de l'écran illisible sur http://${Ip} : déploiement annulé (relancer avec -Force si l'appli est arrêtée)"
 }
-if ($etat -and ($etat.job_running -or $etat.moving)) {
+# `homing` et `state_kind` couvrent un écran d'avant le champ `moving`.
+if ($etat -and ($etat.job_running -or $etat.moving -or $etat.homing -or $etat.state_kind -in 2, 5)) {
     throw "machine en mouvement sur le CB1 : déploiement annulé, relancer avec -SansCompiler une fois la machine arrêtée"
 }
 plink @ssh -ssh "${User}@${Ip}" $distant
+if ($LASTEXITCODE -ne 0) { throw "échec de l'installation sur le CB1 (code $LASTEXITCODE)" }

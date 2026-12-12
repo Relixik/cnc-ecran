@@ -125,7 +125,7 @@ class View3D {
     return { width: w, height: h };
   }
 
-  /** One paint per frame: each state redraws the whole toolpath, and several changes come with one state. */
+  /** One paint per frame: several changes come with one state. */
   draw() {
     this.frame ||= requestAnimationFrame(() => {
       this.frame = 0;
@@ -133,62 +133,63 @@ class View3D {
     });
   }
 
+  /** Projection to canvas pixels for the current view. */
+  projector() {
+    const r = this.rot();
+    const cx = this.canvas.width / 2 + this.pan[0];
+    const cy = this.canvas.height / 2 + this.pan[1];
+    const [c0, c1, c2] = this.center;
+    const s = this.scale;
+    return (x, y, z) => {
+      const [px, py] = View3D.raw(r, x - c0, y - c1, z - c2);
+      return [cx + px * s, cy - py * s];
+    };
+  }
+
+  /**
+   * The toolpath is drawn once per view in `base`, and the done moves are added to `doneLayer` as the job goes:
+   * redrawing millions of moves at each state would hold the page, and its STOP, for the whole paint.
+   */
   paint() {
     const { ctx, canvas } = this;
     const w = canvas.width;
     const h = canvas.height;
-    ctx.fillStyle = "#161616";
-    ctx.fillRect(0, 0, w, h);
-    if (!this.segs) return;
-    const r = this.rot();
-    const cx = w / 2 + this.pan[0];
-    const cy = h / 2 + this.pan[1];
-    const [c0, c1, c2] = this.center;
-    const s = this.scale;
-    const P = (x, y, z) => {
-      const [px, py] = View3D.raw(r, x - c0, y - c1, z - c2);
-      return [cx + px * s, cy - py * s];
-    };
-    // One path per colour: rapids, done, and 8 height bands for cutting moves.
-    const zlo = this.min[2];
-    const span = Math.max(this.max[2] - zlo, 1e-3);
     const dpr = window.devicePixelRatio || 1;
-    this.drawGrid(P, dpr);
-    const paths = { rapid: new Path2D(), done: new Path2D(), bins: Array.from({ length: Z_BINS }, () => new Path2D()) };
-    const seg = this.segs;
-    const done = this.done ?? -1;
-    for (let i = 0; i < this.count; i++) {
-      const o = i * 6;
-      const a = P(seg[o], seg[o + 1], seg[o + 2]);
-      const b = P(seg[o + 3], seg[o + 4], seg[o + 5]);
-      let p;
-      if (this.rapid[i]) p = paths.rapid;
-      else if (i < done) p = paths.done;
-      else {
-        const t = ((seg[o + 2] + seg[o + 5]) / 2 - zlo) / span;
-        p = paths.bins[Math.min(Z_BINS - 1, Math.max(0, Math.floor(t * Z_BINS)))];
-      }
-      p.moveTo(a[0], a[1]);
-      p.lineTo(b[0], b[1]);
+    const P = this.projector();
+    const key = [w, h, dpr, this.yaw, this.pitch, this.scale, ...this.pan, ...this.center, this.envKey].join();
+    if (key !== this.baseKey || this.baseSegs !== this.segs) {
+      this.baseKey = key;
+      this.baseSegs = this.segs;
+      this.base = View3D.layer(this.base, w, h);
+      this.paintBase(this.base.getContext("2d"), P, dpr);
+      this.doneLayer = View3D.layer(this.doneLayer, w, h);
+      this.doneTo = 0;
     }
-    ctx.lineWidth = dpr;
-    ctx.setLineDash([4 * dpr, 4 * dpr]);
-    ctx.strokeStyle = "rgba(128,128,128,0.6)";
-    ctx.stroke(paths.rapid);
-    ctx.setLineDash([]);
-    paths.bins.forEach((p, k) => {
-      const t = (k + 0.5) / Z_BINS;
-      ctx.strokeStyle = `rgb(${CUT_LOW.map((v, j) => Math.round(v + (CUT_HIGH[j] - v) * t)).join(",")})`;
-      ctx.stroke(p);
-    });
-    ctx.lineWidth = 1.5 * dpr;
-    ctx.strokeStyle = DONE;
-    ctx.stroke(paths.done);
-    this.drawAxes(P, dpr);
-    if (this.tool) {
+    const done = this.segs ? Math.min(this.count, Math.max(0, this.done ?? 0)) : 0;
+    if (done < this.doneTo) {
+      this.doneLayer = View3D.layer(this.doneLayer, w, h);
+      this.doneTo = 0;
+    }
+    if (done > this.doneTo) {
+      const path = new Path2D();
+      for (let i = this.doneTo; i < done; i++) {
+        if (this.rapid[i]) continue;
+        const o = i * 6;
+        path.moveTo(...P(this.segs[o], this.segs[o + 1], this.segs[o + 2]));
+        path.lineTo(...P(this.segs[o + 3], this.segs[o + 4], this.segs[o + 5]));
+      }
+      const dc = this.doneLayer.getContext("2d");
+      dc.lineWidth = 1.5 * dpr;
+      dc.strokeStyle = DONE;
+      dc.stroke(path);
+      this.doneTo = done;
+    }
+    ctx.drawImage(this.base, 0, 0);
+    ctx.drawImage(this.doneLayer, 0, 0);
+    if (this.segs && this.tool) {
       const [x, y, z] = this.tool;
       const tip = P(x, y, z);
-      const top = P(x, y, z + 20 / s);
+      const top = P(x, y, z + 20 / this.scale);
       ctx.strokeStyle = "#ffffff";
       ctx.lineWidth = 3 * dpr;
       ctx.beginPath();
@@ -202,9 +203,55 @@ class View3D {
     }
   }
 
+  /** An empty canvas of `w` x `h`, reusing `c` when it has that size. */
+  static layer(c, w, h) {
+    c ||= document.createElement("canvas");
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+    } else {
+      c.getContext("2d").clearRect(0, 0, w, h);
+    }
+    return c;
+  }
+
+  /** Background, grid, travel box, the whole toolpath (one path per colour: rapids and 8 height bands) and axes. */
+  paintBase(ctx, P, dpr) {
+    ctx.fillStyle = "#161616";
+    ctx.fillRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    if (!this.segs) return;
+    const zlo = this.min[2];
+    const span = Math.max(this.max[2] - zlo, 1e-3);
+    this.drawGrid(ctx, P, dpr);
+    const rapid = new Path2D();
+    const bins = Array.from({ length: Z_BINS }, () => new Path2D());
+    const seg = this.segs;
+    for (let i = 0; i < this.count; i++) {
+      const o = i * 6;
+      let p;
+      if (this.rapid[i]) p = rapid;
+      else {
+        const t = ((seg[o + 2] + seg[o + 5]) / 2 - zlo) / span;
+        p = bins[Math.min(Z_BINS - 1, Math.max(0, Math.floor(t * Z_BINS)))];
+      }
+      p.moveTo(...P(seg[o], seg[o + 1], seg[o + 2]));
+      p.lineTo(...P(seg[o + 3], seg[o + 4], seg[o + 5]));
+    }
+    ctx.lineWidth = dpr;
+    ctx.setLineDash([4 * dpr, 4 * dpr]);
+    ctx.strokeStyle = "rgba(128,128,128,0.6)";
+    ctx.stroke(rapid);
+    ctx.setLineDash([]);
+    bins.forEach((p, k) => {
+      const t = (k + 0.5) / Z_BINS;
+      ctx.strokeStyle = `rgb(${CUT_LOW.map((v, j) => Math.round(v + (CUT_HIGH[j] - v) * t)).join(",")})`;
+      ctx.stroke(p);
+    });
+    this.drawAxes(ctx, P, dpr);
+  }
+
   /** 10 mm grid on the Z0 plane around the toolpath, and the machine travel as a dashed box. */
-  drawGrid(P, dpr) {
-    const { ctx } = this;
+  drawGrid(ctx, P, dpr) {
     const lo = [0, 1].map((k) => Math.floor(Math.min(0, this.min[k]) / GRID_MM) * GRID_MM - GRID_MM);
     const hi = [0, 1].map((k) => Math.ceil(Math.max(0, this.max[k]) / GRID_MM) * GRID_MM + GRID_MM);
     const grid = new Path2D();
@@ -238,8 +285,7 @@ class View3D {
   }
 
   /** X / Y / Z at the work origin, with a fixed length on screen like the screen's view. */
-  drawAxes(P, dpr) {
-    const { ctx } = this;
+  drawAxes(ctx, P, dpr) {
     const o = P(0, 0, 0);
     ctx.lineWidth = 2 * dpr;
     AXES.forEach((color, k) => {
