@@ -3,14 +3,14 @@
 
 use std::path::PathBuf;
 
-use crate::job::toolpath;
+use crate::job::{gcode, toolpath};
 use crate::leveling::heightmap::{self, Grid, LEVEL_LIMIT, Map, ProbeParams, SPREAD_WARN, TOUCHES};
 use crate::leveling::level::{self, Leveled};
 use crate::settings::{self, fmt_num};
 
-use super::App;
 use super::format::{fmt_ago, unix_now};
-use super::job::{limits_text, travel};
+use super::job::{inch_report_text, limits_text, travel};
+use super::{App, Travel};
 
 pub enum RunKind {
     Grid(Grid),
@@ -49,6 +49,42 @@ pub fn surface_offset(a: &App) -> Result<f64, String> {
     Ok(m.at(x, y))
 }
 
+/// GRBL (re)started: its first work offset tells whether the reset moved Z0.
+pub fn on_reset(a: &mut App) {
+    a.wco_z_at_reset = a.last_wco_z;
+}
+
+/// Work offset Z reported. A reset clears G92 and G43.1, so a Z that moved across it means the grid zero was made
+/// under one of them: Z0 is no longer in the map's frame, while the X/Y origin that validates the map stayed. The
+/// map goes; a work system switched back to G54 is told apart by `wcs_lost`.
+pub fn on_wco(a: &mut App, z: f64) -> Option<String> {
+    a.last_wco_z = Some(z);
+    let before = a.wco_z_at_reset.take()?;
+    let moved = z - before;
+    if moved.abs() <= 0.01 || a.map.is_none() || !a.wcs_lost.is_empty() {
+        return None;
+    }
+    a.map = None;
+    a.level_on = false;
+    let _ = std::fs::remove_file(map_path());
+    Some(format!(
+        "Carte d'autonivelage effacée : au redémarrage de GRBL, le zéro Z a bougé de {:.3} mm (décalage G92 ou G43.1 perdu). Refais le zéro Z puis la grille.",
+        moved.abs()
+    ))
+}
+
+/// What a Z zero adds for the map (`surface`, from `surface_offset`): shown at the zero, since a map of another PCB
+/// clamped at the same place would shift it unseen. Empty when nothing is added.
+pub fn map_note(a: &App, surface: f64) -> String {
+    match valid_map(a) {
+        Some(m) if surface != 0.0 => format!(
+            "carte d'autonivelage : {surface:+.3} mm ici, mesurée {}",
+            fmt_ago(unix_now().saturating_sub(m.time))
+        ),
+        _ => String::new(),
+    }
+}
+
 /// `surface_offset` for a zero of X (`x`), Y (`y`) and Z here: 0 when zeroing X/Y moves the origin, since the map
 /// then no longer holds.
 pub fn zero_surface(a: &App, x: bool, y: bool) -> Result<f64, String> {
@@ -83,6 +119,10 @@ pub fn grid(a: &App) -> Result<Grid, String> {
 
 /// Probing program of `points`, checked against the machine travel like a job.
 fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> Result<Vec<String>, String> {
+    let inches = inch_report_text(&a.grbl_settings);
+    if !inches.is_empty() {
+        return Err(inches);
+    }
     let w = a.wpos.ok_or("Position de la fraise inconnue")?;
     let lo = points
         .iter()
@@ -90,9 +130,26 @@ fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> R
     let hi = points
         .iter()
         .fold([f64::MIN; 2], |m, q| [m[0].max(q[0]), m[1].max(q[1])]);
+    // The grid zero shifts the frame by the first contact, anywhere between the start height and -depth: the points
+    // after it go `LEVEL_LIMIT + 0.2` under that, and the end goes `safe` above it.
+    let start = p.safe.max(f64::from(w[2]));
+    let (down, up) = if zero_first {
+        (p.depth + p.depth.min(LEVEL_LIMIT + 0.2), p.safe)
+    } else {
+        (p.depth, p.hop)
+    };
+    if let Travel::Known(_, top) = travel(a)
+        && start + up > f64::from(top[2]) + 0.01
+    {
+        return Err(format!(
+            "Fraise trop haute pour palper : la fin peut remonter {} mm au-dessus du départ. Descends-la sous Z{:.1} avant de lancer.",
+            fmt_num(up),
+            f64::from(top[2]) - up
+        ));
+    }
     let bounds = (
-        [lo[0] as f32, lo[1] as f32, -p.depth as f32],
-        [hi[0] as f32, hi[1] as f32, (p.safe as f32).max(w[2])],
+        [lo[0] as f32, lo[1] as f32, -down as f32],
+        [hi[0] as f32, hi[1] as f32, (start + up) as f32],
     );
     let problem = limits_text(&travel(a), Some(bounds));
     if !problem.is_empty() {
@@ -102,8 +159,26 @@ fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> R
 }
 
 /// Starts the grid probing: the old map goes, since the probing sets Z0 on the new reference point.
+/// The cutting zone from where the bit is now: a G91 program cuts from there, as the leveling reads it.
+fn cut_zone_from_here(a: &mut App) {
+    if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
+        a.cut_zone = gcode::cut_bounds(lines, w.map(f64::from));
+    }
+}
+
 pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
+    cut_zone_from_here(a);
     let g = grid(a)?;
+    // A program the leveling refuses (arcs…) is refused now, not after the probing moved Z0.
+    if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
+        let flat = Map {
+            grid: g,
+            h: vec![0.0; g.len()],
+            wco: [a.wco.x, a.wco.y],
+            time: 0,
+        };
+        level::apply(lines, &flat, w.map(f64::from)).map_err(|e| format!("Autonivelage impossible, {e}"))?;
+    }
     let points: Vec<[f64; 2]> = g.order().into_iter().map(|(i, j)| g.point(i, j)).collect();
     let prog = program(a, &points, &ProbeParams::default(), true)?;
     a.map = None;
@@ -118,6 +193,7 @@ pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
 }
 
 pub fn start_flatness(a: &mut App) -> Result<Vec<String>, String> {
+    cut_zone_from_here(a);
     let (lo, hi) = zone(a)?;
     let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     let points = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]], mid];

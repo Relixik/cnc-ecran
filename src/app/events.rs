@@ -17,9 +17,9 @@ use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
-use super::job::{clear_resume, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text};
+use super::job::{clear_resume, grbl_modes, job_info, save_resume, soft_limits_text, tool_change_text, travel_warning};
 use super::path_view::render_path;
-use super::perform::{cancel_jog, jog_report, perform};
+use super::perform::{cancel_jog, jog_queued, jog_report, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
 use super::settings_view::settings_rows;
 use super::{App, AppRef};
@@ -89,7 +89,44 @@ pub(super) fn lost_at_boot(state: &str, before: [f32; 3], now: [f32; 3]) -> bool
     state.starts_with("Alarm") || (now == [0.0; 3] && before != [0.0; 3])
 }
 
+/// GRBL vient de redémarrer : un reset remet G21, G90 et G54, et efface G92 et l'offset d'outil. Le décalage (WCO)
+/// connu n'est plus sûr avant le premier rapport, qui donne le nouveau.
+pub(super) fn after_welcome(a: &mut App) {
+    a.after_boot = true;
+    a.limit_alarm = false;
+    (a.grbl_inches, a.grbl_relative) = (false, false);
+    a.has_wco = false;
+    remember_lost_wcs(a);
+    autolevel::on_reset(a);
+}
+
+/// Réglage `$n` passé de `before` à `after` : côté d'origine ($23), sens d'un axe ($3), pas par mm ($100 à $102) ou
+/// course ($130 à $132 : GRBL standard, origine côté négatif, place le contact à -course). La position machine reste
+/// celle de l'ancienne prise d'origine : il faut la refaire.
+pub(super) fn drops_origin(n: u32, before: Option<&str>, after: &str) -> bool {
+    let num = |v: &str| v.trim().parse::<f64>().ok();
+    matches!(n, 3 | 23 | 100..=102 | 130..=132) && before.is_some_and(|b| num(b) != num(after))
+}
+
+/// Fin d'un PALPER Z sans `[PRB]` : un reset (STOP) sort GRBL du palpage sans rien rapporter, et une ligne refusée,
+/// une alarme ou une déconnexion empêchent le G10. Le prochain `[PRB]` ne vient alors pas du bouton.
+pub(super) fn ends_probe(ev: &Ev) -> bool {
+    matches!(
+        ev,
+        Ev::Welcome | Ev::Disconnected(_) | Ev::LineRefused(_) | Ev::Error(_) | Ev::Alarm(_)
+    )
+}
+
 fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
+    // Après le traitement : ALARM:4/5 lit encore la descente du bouton.
+    let ends = ends_probe(&ev);
+    on_event_inner(ui, a, ev);
+    if ends {
+        a.probe_zero = None;
+    }
+}
+
+fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
     match ev {
         Ev::Connected(p) => {
             a.connected = true;
@@ -99,6 +136,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             set_msg(ui, &text, error);
         }
         Ev::Homing(h) => a.homing = h,
+        Ev::JogQueued(q) => jog_queued(a, q, Instant::now()),
         Ev::Options(o) => {
             a.build_opts = Some(o);
             ui.set_home_z(a.build_opt('H'));
@@ -117,6 +155,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.wcs.clear();
             a.job_starting = false;
             a.jog_guard.stop();
+            a.jog_in_link = false;
             a.jog_cancel = None;
             a.wpos = None;
             a.has_wco = false;
@@ -135,6 +174,9 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             if let Some(w) = st.wco {
                 a.wco = w;
                 a.has_wco = true;
+                if let Some(msg) = autolevel::on_wco(a, w.z) {
+                    set_msg(ui, &msg, true);
+                }
             }
             let (m, w) = match (st.mpos, st.wpos) {
                 (Some(m), _) => (m, m.sub(a.wco)),
@@ -175,12 +217,9 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             jog_report(a, &st.state, Instant::now());
             a.state = st.state;
         }
-        Ev::Welcome => {
-            a.after_boot = true;
-            a.limit_alarm = false;
-            remember_lost_wcs(a);
-        }
+        Ev::Welcome => after_welcome(a),
         Ev::Modal(words) => {
+            grbl_modes(a, &words);
             if let Some(w) = words.iter().find(|w| gcode::WCS.contains(&w.as_str())) {
                 if *w == a.wcs_lost {
                     a.wcs_lost.clear();
@@ -191,6 +230,10 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_spindle_running(words.iter().any(|w| w == "M3" || w == "M4"));
         }
         Ev::Setting(n, v) => {
+            if a.homed != [false; 3] && drops_origin(n, a.grbl_settings.get(&n).map(String::as_str), &v) {
+                a.homed = [false; 3];
+                set_msg(ui, &format!("${n} changé : refais la prise d'origine"), true);
+            }
             let num = v.trim().parse::<f32>().ok();
             match (n, num) {
                 (23, Some(d)) => {
@@ -220,17 +263,8 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_soft_limits_warning(soft_limits_text(&a.grbl_settings).into());
         }
         Ev::Probe(p, touched) => {
-            // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
-            if !autolevel::on_probe(a, p, touched) {
-                a.probe = Some((
-                    Instant::now(),
-                    if touched { Ok(p[2]) } else { Err("aucun contact".into()) },
-                ));
-                if touched {
-                    set_msg(ui, "Palpage réussi : zéro Z réglé sur le dessus de la plaque", false);
-                } else {
-                    set_msg(ui, "Palpage : aucun contact", true);
-                }
+            if let Some((text, err)) = probe_result(a, p, touched) {
+                set_msg(ui, &text, err);
             }
         }
         Ev::Console { text, out } => {
@@ -264,11 +298,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
             // 4 et 5 : échecs de palpage (sonde déjà en contact, ou rien touché sur la descente).
             if (n == 4 || n == 5) && a.probe_run.is_none() {
-                let why = if n == 4 {
-                    "la sonde touchait déjà au départ".to_string()
-                } else {
-                    format!("aucun contact sur {} mm de descente", fmt_num(a.settings.depth))
-                };
+                let why = probe_alarm(a, n);
                 a.probe = Some((Instant::now(), Err(why)));
             }
             set_msg(ui, &grbl::alarm_text(n), true);
@@ -287,6 +317,8 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.job_running = true;
             a.job_starting = false;
             a.stop_requested = false;
+            a.tool_change_line = None;
+            a.tool_change_z = None;
             a.job_started_at = unix_now();
             a.job_id += 1;
             a.job_start = Some(Instant::now());
@@ -322,12 +354,22 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
         }
         Ev::ToolChange { tool, line } => {
             let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
+            // Un arrêt pendant le changement reprend au M6, pas à la dernière coupe vue.
+            let at = line.saturating_sub(1);
+            a.tool_change_line = Some(at);
+            a.tool_change_z = Some(a.mpos[2]);
+            if let Some(p) = a.job_path.clone() {
+                save_resume(&p, at, a.job_hash);
+            }
+            a.last_resume_save = (Instant::now(), at);
             ui.set_job_suspended(true);
             ui.set_tool_change_text(tool_change_text(tool, line).into());
             ui.set_page(2);
             set_msg(ui, &format!("Changement d'outil : installez l'outil {t}"), false);
         }
         Ev::JobResumed => {
+            a.tool_change_line = None;
+            a.tool_change_z = None;
             ui.set_job_suspended(false);
             set_msg(ui, "Usinage repris", false);
         }
@@ -367,15 +409,14 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
         Ev::JobAborted(why) => {
             a.job_running = false;
             ui.set_locked(false);
-            let line =
-                a.tp.segs
-                    .get(a.exec_seg)
-                    .map(|s| s.line as usize)
-                    .unwrap_or(a.job_first);
+            let line = resume_line(a);
+            a.tool_change_line = None;
+            a.tool_change_z = None;
             a.resume_hint = Some(line);
             if let Some(p) = a.job_path.clone() {
-                save_resume(&p, line);
+                save_resume(&p, line, a.job_hash);
                 a.pending_resume = Some((p, line));
+                a.resume_hash = Some(a.job_hash);
             }
             ui.set_job_suspended(false);
             a.job_end = Some(Instant::now());
@@ -391,11 +432,64 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
     }
 }
 
+/// Résultat d'un `[PRB]` hors palpage de grille (dont les contacts vont dans la carte) : message et erreur. « Zéro Z
+/// réglé » seulement pour PALPER Z, qui seul envoie le G10 L20.
+pub(super) fn probe_result(a: &mut App, p: [f64; 3], touched: bool) -> Option<(String, bool)> {
+    if autolevel::on_probe(a, p, touched) {
+        return None;
+    }
+    let zero = a.probe_zero.take();
+    a.probe = Some((
+        Instant::now(),
+        if touched {
+            Ok((p[2], zero.is_some()))
+        } else {
+            Err("aucun contact".into())
+        },
+    ));
+    Some(match (touched, zero) {
+        (true, Some((_, surface))) => {
+            let note = autolevel::map_note(a, surface);
+            (
+                format!(
+                    "Palpage réussi : zéro Z réglé sur le dessus de la plaque{}{note}",
+                    if note.is_empty() { "" } else { " ; " }
+                ),
+                false,
+            )
+        }
+        (true, None) => (
+            format!("Palpage : contact à Z machine {:.3}, zéro Z inchangé", p[2]),
+            false,
+        ),
+        (false, _) => ("Palpage : aucun contact".into(), true),
+    })
+}
+
+/// Raison d'un ALARM:4/5 hors grille ; la descente n'est connue que pour PALPER Z.
+pub(super) fn probe_alarm(a: &mut App, n: u32) -> String {
+    match (n, a.probe_zero.take()) {
+        (4, _) => "la sonde touchait déjà au départ".into(),
+        (_, Some((d, _))) => format!("aucun contact sur {} mm de descente", fmt_num(d)),
+        _ => "aucun contact sur la descente".into(),
+    }
+}
+
 /// GRBL redémarre en G54 : le repère d'avant est gardé pour l'avertissement (`wcs_reset_text`).
 fn remember_lost_wcs(a: &mut App) {
     if !a.wcs.is_empty() && a.wcs != "G54" {
         a.wcs_lost = a.wcs.clone();
     }
+}
+
+/// Ligne de reprise (index à partir de 0) si l'usinage s'arrête maintenant.
+pub(super) fn resume_line(a: &App) -> usize {
+    a.tool_change_line.unwrap_or_else(|| {
+        a.tp.segs
+            .get(a.exec_seg)
+            .map(|s| s.line as usize)
+            .unwrap_or(a.job_first)
+    })
 }
 
 /// Où en est la fraise sur le parcours (GRBL accepte les lignes en avance), point de reprise et avancement affiché.
@@ -408,10 +502,10 @@ fn track_job(ui: &AppWindow, a: &mut App) {
             a.exec_seg = i;
         }
         // Mémorise régulièrement où on en est, pour reprendre après une coupure.
-        let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(0);
+        let line = resume_line(a);
         if a.last_resume_save.0.elapsed() > Duration::from_secs(2) && a.last_resume_save.1 != line {
             if let Some(p) = a.job_path.clone() {
-                save_resume(&p, line);
+                save_resume(&p, line, a.job_hash);
             }
             a.last_resume_save = (Instant::now(), line);
         }
@@ -461,11 +555,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
 }
 
 fn refresh_panels(ui: &AppWindow, a: &mut App) {
-    let warn = if a.job_running {
-        String::new()
-    } else {
-        limits_problem(a)
-    };
+    let warn = travel_warning(a, ui.get_job_suspended());
     if warn != a.job_warning {
         ui.set_job_warning(warn.clone().into());
         a.job_warning = warn;

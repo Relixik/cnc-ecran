@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::job::gcode::{Modal, code, raw_words, words};
+use crate::job::gcode::{self, Modal, code, raw_words, words};
 use crate::machine::grbl::{self, Line, Status};
 use crate::machine::sim::Sim;
 
@@ -88,6 +88,9 @@ pub enum Ev {
     /// Un `$H` est en file ou en cours. Aussi envoyé après chaque ligne manuelle reçue, pour corriger l'écran
     /// quand la ligne a été écartée.
     Homing(bool),
+    /// Un `$J=` attend son envoi ou sa réponse (derrière un `G4`, un `$$`…) : GRBL l'ajoutera aux jogs en cours,
+    /// même si le dernier rapport dit Idle.
+    JogQueued(bool),
     /// Réglage `$n=v` lu avec `$$`.
     Setting(u32, String),
     /// Fin d'un palpage : contact en coordonnées machine, et s'il a touché.
@@ -245,10 +248,15 @@ struct Worker {
     eeprom_wait: bool,
     /// Dernière valeur de `Ev::Homing` envoyée.
     homing_shown: bool,
+    /// Dernière valeur de `Ev::JogQueued` envoyée.
+    jog_shown: bool,
     /// ALARM:1/2 : GRBL boucle sans répondre jusqu'au reset (`protocol.c`), son silence n'est pas une panne.
     limit_lock: bool,
     /// Réponses encore attendues pour les lignes en vol lors de la dernière alarme.
     stale: usize,
+    /// ALARM:4/5 : GRBL garde G38.x et le G91 de la séquence abandonnée (`gcode.c`) ; le `$X` ou `$H` suivant (qui
+    /// lèvent l'alarme sans toucher à l'état modal) remet G90 G80.
+    probe_modal: bool,
     /// Dernier rapport d'état : republié en « Alarm » sur une alarme, faute de rapport après ALARM:1/2.
     last_status: Option<Status>,
     /// Un reset est parti : GRBL vide son tampon au début du reset puis exécute ce qui suit, alors qu'on oublie
@@ -324,8 +332,10 @@ impl Worker {
             silence_limit: SILENCE_LIMIT,
             eeprom_wait: false,
             homing_shown: false,
+            jog_shown: false,
             limit_lock: false,
             stale: 0,
+            probe_modal: false,
             last_status: None,
             welcome_wait: false,
             reset_at: None,
@@ -352,6 +362,14 @@ impl Worker {
         if always || h != self.homing_shown {
             self.homing_shown = h;
             self.emit(Ev::Homing(h));
+        }
+    }
+
+    fn publish_jog(&mut self) {
+        let j = self.user_q.iter().chain(&self.user_sent).any(|l| is_jog(l));
+        if j != self.jog_shown {
+            self.jog_shown = j;
+            self.emit(Ev::JogQueued(j));
         }
     }
 
@@ -415,7 +433,13 @@ impl Worker {
                 } else {
                     // Nettoyée comme GRBL le fait (espaces, commentaires, majuscules) : un long commentaire
                     // déborderait son tampon de réception quand il ne lit pas (Hold). Un commentaire seul n'envoie rien.
-                    self.user_q.extend(grbl::clean_gcode_line(&line));
+                    let clean = grbl::clean_gcode_line(&line);
+                    let unlock = clean.as_deref().is_some_and(|l| l == "$X" || l.starts_with("$H"));
+                    self.user_q.extend(clean);
+                    if unlock && std::mem::take(&mut self.probe_modal) {
+                        // `$G` relu après : celui de l'alarme a montré le G91 que G90G80 efface.
+                        self.user_q.extend(["G90G80".into(), "$G".into()]);
+                    }
                 }
                 self.publish_homing(true);
             }
@@ -424,9 +448,14 @@ impl Worker {
                     j.suspended = false;
                     self.user_q.push_back(raise);
                     // Le palpage ou une commande manuelle a pu changer l'état modal (G0, F, G91…) : on remet
-                    // celui du programme, puis la broche coupée pour le changement.
-                    let modal = Modal::after(&j.lines[..j.next]);
-                    self.user_q.push_back(modal.restore_line());
+                    // celui du programme, puis la broche coupée pour le changement. La machine a été déplacée
+                    // pendant le changement : retour au X/Y du M6, en haut, avant la suite.
+                    let before = &j.lines[..j.next];
+                    let modal = Modal::after(before);
+                    self.user_q
+                        .extend(gcode::xy_return_line(&modal, gcode::xy_after(before)));
+                    let next = j.lines.get(j.next).map_or("", |l| l.as_str());
+                    self.user_q.push_back(modal.restore_line(next));
                     self.user_q.extend(modal.spindle_lines());
                     self.emit(Ev::JobResumed);
                 }
@@ -506,6 +535,9 @@ impl Worker {
         self.welcome_wait = true;
         self.last_rx = Instant::now();
         self.opened = Instant::now();
+        // La pause de `close` s'est perdue si le port est mort : une carte qui n'a pas redémarré finirait sa file
+        // (ou un jog) sans surveillance. Sans effet en Alarm, en mode test et pendant `$H` ; au repos, Hold:0.
+        self.write_rt(rt::HOLD);
         self.write_rt(rt::STATUS);
         self.request_config();
     }
@@ -551,6 +583,7 @@ impl Worker {
         self.homing_shown = false;
         self.limit_lock = false;
         self.stale = 0;
+        self.probe_modal = false;
         self.last_status = None;
         self.welcome_wait = false;
         self.reset_at = None;
@@ -628,10 +661,11 @@ impl Worker {
         let Some(t) = self.stopping else { return };
         // Un rapport parti avant notre `!` dit l'état d'avant (une reprise a pu suivre) : seul un plus récent compte.
         let fresh = t.elapsed() >= Duration::from_millis(150);
-        // En mode test, rien ne bouge.
+        // En mode test et en Sleep (où `!` est ignoré), rien ne bouge.
         let safe = fresh
             && (state == "Hold:0"
                 || state == "Check"
+                || state == "Sleep"
                 || state.starts_with("Alarm")
                 || (state == "Idle" && self.pending.is_empty()));
         if safe {
@@ -709,6 +743,7 @@ impl Worker {
             self.stop_done();
         }
 
+        self.publish_jog();
         self.fill()
     }
 
@@ -782,7 +817,7 @@ impl Worker {
             return;
         };
         self.inflight = self.inflight.saturating_sub(len);
-        // GRBL répond aussi `ok` à un `$H` raté ou arrêté, après son alarme (8, 9 ou 6).
+        // GRBL répond aussi `ok` à un `$H` raté ou arrêté, après son alarme (6 à 10).
         let after_alarm = self.stale > 0;
         self.stale = self.stale.saturating_sub(1);
         // Envoyée seule, la ligne EEPROM est la seule en vol : cette réponse est la sienne.
@@ -800,6 +835,8 @@ impl Worker {
                 && let Some(t @ ("$H" | "$HZ")) = text.as_deref()
             {
                 self.emit(Ev::Homed { z_only: t == "$HZ" });
+                // GRBL lance les lignes de démarrage ($N) après un `$H` complet : elles peuvent changer l'état modal.
+                self.request_config();
             }
             // Course, vitesses, `$22`… : les gardes jugent sur les réglages lus, à relire après une écriture.
             if err.is_none() && text.as_deref().is_some_and(writes_setting) {
@@ -870,12 +907,20 @@ impl Worker {
                 }
             }
             Line::Error(n) => {
+                let manual = matches!(self.pending.front(), Some((_, Origin::User, ..)));
+                let head = self.user_sent.front().filter(|_| manual).map(String::as_str);
+                // Relecture refusée par une carte occupée : redemandée au repos (`refused`), rien à signaler.
+                let busy_read = n == 8 && head.is_some_and(is_report_query);
                 // Les lignes en vol au moment d'une alarme sont refusées (error:9) : l'alarme reste le message.
                 // L'erreur d'abord : l'abandon ou l'annulation qui la suit reste le message affiché.
-                if self.stale == 0 {
+                if self.stale == 0 && !busy_read {
                     self.emit(Ev::Error(n));
                 }
-                self.ack(Some(n));
+                // Lecture EEPROM ratée dans `$N` ou `$#` : GRBL répond ensuite `ok` à la même ligne.
+                let inside_report = n == 7 && matches!(head, Some("$N" | "$#"));
+                if !inside_report {
+                    self.ack(Some(n));
+                }
                 self.emit(Ev::Console {
                     text: grbl::error_text(n),
                     out: false,
@@ -883,8 +928,10 @@ impl Worker {
             }
             Line::Alarm(n) => {
                 self.limit_lock |= matches!(n, 1 | 2);
+                // Les autres alarmes passent par un reset, qui remet l'état modal par défaut.
+                self.probe_modal = matches!(n, 4 | 5);
                 // Prise d'origine ratée ou arrêtée : GRBL répond `ok` au `$H` puis redémarre (`limits.c`).
-                if (6..=9).contains(&n) {
+                if (6..=10).contains(&n) {
                     self.await_reboot();
                 }
                 self.stale = self.pending.len();
@@ -898,6 +945,10 @@ impl Worker {
                     let up = l.trim().to_ascii_uppercase();
                     up.starts_with('$') && !up.starts_with("$J=")
                 });
+                // Un palpage raté perd le G90 de fin de séquence, sans reset : GRBL reste en G91.
+                if matches!(n, 4 | 5) {
+                    self.request_config();
+                }
                 self.publish_homing(false);
                 if let Some(mut st) = self.last_status.clone() {
                     st.state = "Alarm".into();
@@ -943,12 +994,16 @@ impl Worker {
                     _ => None,
                 };
                 if let Some((tool, line)) = tool_change {
-                    self.user_q.push_back("M5".into());
+                    // Les commandes manuelles et macros du changement sont écrites en mm et en absolu ; la
+                    // reprise remet l'état modal du programme.
+                    self.user_q.push_back("M5 G21 G90 G94".into());
                     self.emit(Ev::ToolChange { tool, line });
                 }
                 if self.job.as_ref().is_some_and(|j| j.draining) && idle {
                     self.job = None;
                     self.emit(Ev::JobDone);
+                    // M2/M30 laissent G20 : le contrôle du programme suivant a besoin des unités réelles.
+                    self.request_config();
                 }
                 self.last_status = Some(st.clone());
                 self.emit(Ev::Status(st));
@@ -967,6 +1022,7 @@ impl Worker {
                 self.eeprom_wait = false;
                 self.limit_lock = false;
                 self.stale = 0;
+                self.probe_modal = false;
                 self.stopping = None;
                 self.welcome_wait = false;
                 self.watched = true;

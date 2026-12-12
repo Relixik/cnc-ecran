@@ -82,7 +82,7 @@ impl Surfacing {
                 n(self.feed)
             ),
             "(Origine : coin avant gauche, Z0 : point le plus haut de la piece)".into(),
-            "G21 G90 G17".into(),
+            "G21 G90 G94 G17".into(),
             format!("G0 Z{}", n(SAFE_Z)),
             format!("M3 S{}", n(self.spindle)),
             "G4 P3".into(),
@@ -167,6 +167,8 @@ mod tests {
     fn program_plunges_outside_and_sweeps_past_both_ends() {
         let s = job();
         let prog = s.program().unwrap();
+        // G94: a G93 left by a previous file would read every F as an inverse time.
+        assert!(prog.iter().any(|l| l.contains("G94")), "{prog:?}");
         let lines: Vec<String> = prog
             .iter()
             .filter_map(|l| crate::machine::grbl::clean_gcode_line(l))

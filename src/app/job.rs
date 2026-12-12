@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::AppWindow;
+use crate::actions;
 use crate::job::toolpath::{self, Toolpath};
 use crate::job::{files, gcode};
 use crate::machine::grbl;
@@ -152,6 +153,7 @@ pub(super) fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
 pub(super) fn toolpath_from_here(a: &mut App) {
     if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
         a.tp = toolpath::parse_from(lines, w);
+        a.cut_zone = gcode::cut_bounds(lines, w.map(f64::from));
         a.est = a.tp.remaining_times(a.rates, a.accel);
         a.renderer.invalidate();
         a.path_dirty = true;
@@ -164,25 +166,85 @@ pub(super) fn limits_problem(a: &App) -> String {
     if !a.connected {
         return String::new();
     }
+    [
+        inch_report_text(&a.grbl_settings),
+        modes_text(a.prog_open_modes, a.grbl_inches, a.grbl_relative),
+        wcs_text(&a.prog_wcs, &a.wcs),
+        wcs_reset_text(&a.wcs_lost, &a.wcs),
+        travel_problem(a),
+    ]
+    .into_iter()
+    .filter(|t| !t.is_empty())
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+/// La partie de `limits_problem` qui compare le programme à la course depuis le zéro actuel : la seule qui vaut encore
+/// en cours de programme (reprise après un changement d'outil, avec un nouveau zéro Z).
+pub(super) fn travel_problem(a: &App) -> String {
+    if !a.connected {
+        return String::new();
+    }
     let bounds = (!a.tp.is_empty()).then_some((a.tp.min, a.tp.max));
     let machine = match (travel(a), a.travel) {
         (Travel::Known(..), [Some(x), Some(y), Some(z)]) => {
             let (lo, hi) = machine_travel(a, [x, y, z]);
             machine_text(&a.prog_machine, lo, hi)
         }
+        // Même refus que pour une ligne saisie : sans prise d'origine possible, ces cibles ne correspondent à rien.
+        (Travel::NoHoming, _) => a
+            .prog_machine
+            .first()
+            .map(|m| format!("ligne {} : {}.", m.line + 1, actions::HOMING_OFF))
+            .unwrap_or_default(),
+        // Sans parcours pièce (que du G53/G28/G30), `limits_text` ne dit rien : ces lignes demandent la course aussi.
+        (t, _) if bounds.is_none() => match (a.prog_machine.first(), unchecked_text(&t)) {
+            (Some(m), Some(why)) => format!("ligne {} : {why}", m.line + 1),
+            _ => String::new(),
+        },
         _ => String::new(),
     };
-    [
-        inch_report_text(&a.grbl_settings),
-        wcs_text(&a.prog_wcs, &a.wcs),
-        wcs_reset_text(&a.wcs_lost, &a.wcs),
-        limits_text(&travel(a), bounds),
-        machine,
-    ]
-    .into_iter()
-    .filter(|t| !t.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n")
+    [limits_text(&travel(a), bounds), machine]
+        .into_iter()
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Unités et mode absolu/relatif de GRBL lus dans une réponse à `$G`.
+pub(super) fn grbl_modes(a: &mut App, words: &[String]) {
+    for w in words {
+        match w.as_str() {
+            "G20" => a.grbl_inches = true,
+            "G21" => a.grbl_inches = false,
+            "G90" => a.grbl_relative = false,
+            "G91" => a.grbl_relative = true,
+            _ => {}
+        }
+    }
+}
+
+/// Le contrôle de course suppose G21 et G90 au départ : un programme qui bouge avant de les choisir tournerait dans le
+/// mode laissé par le programme précédent (G20 reste après M30) ou par la console.
+pub(super) fn modes_text((units, distance): (bool, bool), inches: bool, relative: bool) -> String {
+    let mut out = Vec::new();
+    if units && inches {
+        out.push("Unités : GRBL est resté en pouces (G20) et le programme ne choisit pas ses unités avant de bouger. Tape G21 dans la console, ou ajoute G21 en tête du programme.");
+    }
+    if distance && relative {
+        out.push("Mode relatif : GRBL est resté en G91 et le programme ne choisit pas G90 avant de bouger. Tape G90 dans la console, ou ajoute G90 en tête du programme.");
+    }
+    out.join("\n")
+}
+
+/// Avertissement de course affiché et vérifié avant de lancer ou de reprendre. Pendant un changement d'outil aussi :
+/// le zéro Z du nouvel outil peut faire sortir le programme de la course.
+pub(super) fn travel_warning(a: &App, suspended: bool) -> String {
+    match (a.job_running, suspended) {
+        (true, true) => travel_problem(a),
+        (true, false) => String::new(),
+        (false, _) => limits_problem(a),
+    }
 }
 
 /// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
@@ -209,19 +271,28 @@ pub(super) fn wcs_reset_text(lost: &str, active: &str) -> String {
     )
 }
 
+/// Course pas encore lue, ou origine pas faite : le contrôle est impossible pour l'instant.
+fn unchecked_text(travel: &Travel) -> Option<&'static str> {
+    match travel {
+        Travel::Unknown => Some(
+            "Course machine pas encore lue ($130 à $132, $22) : contrôle des limites impossible. Attends quelques secondes après la connexion.",
+        ),
+        Travel::NotHomed => Some(
+            "Prise d'origine pas faite : impossible de vérifier que le programme reste dans la course. Fais l'origine (page Machine) avant de lancer.",
+        ),
+        Travel::NoHoming | Travel::Known(..) => None,
+    }
+}
+
 pub(super) fn limits_text(travel: &Travel, bounds: Option<([f32; 3], [f32; 3])>) -> String {
     let Some((min, max)) = bounds else {
         return String::new();
     };
-    let (lo, hi) = match travel {
-        Travel::Unknown => {
-            return "Course machine pas encore lue ($130 à $132, $22) : contrôle des limites impossible. Attends quelques secondes après la connexion.".into();
-        }
-        Travel::NotHomed => {
-            return "Prise d'origine pas faite : impossible de vérifier que le programme reste dans la course. Fais l'origine (page Machine) avant de lancer.".into();
-        }
-        Travel::NoHoming => return String::new(),
-        Travel::Known(lo, hi) => (lo, hi),
+    if let Some(why) = unchecked_text(travel) {
+        return why.into();
+    }
+    let Travel::Known(lo, hi) = travel else {
+        return String::new();
     };
     let mut out = Vec::new();
     let tol = 0.01;
@@ -281,19 +352,34 @@ pub(super) fn resume_file() -> PathBuf {
     settings::config_dir().join("reprise.txt")
 }
 
-pub(super) fn save_resume(path: &Path, line: usize) {
+/// Empreinte du contenu d'un programme (FNV-1a 64 bits) : stable d'une version du logiciel à l'autre, contrairement
+/// au hasher de la bibliothèque standard.
+pub(super) fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `hash` : empreinte du fichier, pour ne pas proposer la ligne dans un fichier régénéré sous le même nom.
+pub(super) fn save_resume(path: &Path, line: usize, hash: u64) {
     let _ = std::fs::create_dir_all(settings::config_dir());
-    let _ = std::fs::write(resume_file(), format!("fichier={}\nligne={}\n", path.display(), line));
+    let text = format!("fichier={}\nligne={line}\nempreinte={hash:016x}\n", path.display());
+    let _ = std::fs::write(resume_file(), text);
 }
 
 pub(super) fn clear_resume() {
     let _ = std::fs::remove_file(resume_file());
 }
 
-pub(super) fn load_resume() -> Option<(PathBuf, usize)> {
-    let text = std::fs::read_to_string(resume_file()).ok()?;
+pub(super) fn load_resume() -> Option<(PathBuf, usize, Option<u64>)> {
+    parse_resume(&std::fs::read_to_string(resume_file()).ok()?)
+}
+
+/// Fichier, ligne et empreinte ; un point enregistré avant l'empreinte n'en a pas.
+pub(super) fn parse_resume(text: &str) -> Option<(PathBuf, usize, Option<u64>)> {
     let mut file = None;
     let mut line = None;
+    let mut hash = None;
     for l in text.lines() {
         if let Some(v) = l.strip_prefix("fichier=") {
             file = Some(PathBuf::from(v));
@@ -301,8 +387,33 @@ pub(super) fn load_resume() -> Option<(PathBuf, usize)> {
         if let Some(v) = l.strip_prefix("ligne=") {
             line = v.trim().parse().ok();
         }
+        if let Some(v) = l.strip_prefix("empreinte=") {
+            hash = u64::from_str_radix(v.trim(), 16).ok();
+        }
     }
-    Some((file?, line?))
+    Some((file?, line?, hash))
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ResumeOffer {
+    None,
+    Line(usize),
+    /// Même chemin, contenu différent.
+    Changed,
+}
+
+/// Reprise proposée au chargement du fichier `path` d'empreinte `hash`.
+pub(super) fn resume_offer(
+    pending: Option<&(PathBuf, usize)>,
+    saved_hash: Option<u64>,
+    path: &Path,
+    hash: u64,
+) -> ResumeOffer {
+    match pending {
+        Some((p, _)) if p == path && saved_hash.is_some_and(|h| h != hash) => ResumeOffer::Changed,
+        Some((p, l)) if p == path => ResumeOffer::Line(*l),
+        _ => ResumeOffer::None,
+    }
 }
 
 pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
@@ -332,6 +443,11 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
                 gcode::g_word(g)
             ));
         }
+        if let Some(n) = gcode::relative_tool_change_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : changement d'outil (M6) dans un programme en relatif (G91), la reprise ne saurait pas où repartir. Régénère le fichier en absolu (G90) en FAO."
+            ));
+        }
         if let Some(s) = shared.as_mut() {
             s.job_file = Some(path.clone());
         }
@@ -350,14 +466,24 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(a.rates, a.accel);
     (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
-    a.cut_zone = gcode::cut_bounds(&lines);
+    a.cut_zone = gcode::cut_bounds(&lines, a.wpos.unwrap_or_default().map(f64::from));
     a.prog_wcs = gcode::wcs_used(&lines);
     a.prog_machine = gcode::machine_moves(&lines);
+    a.prog_open_modes = gcode::open_modes(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
-    a.resume_hint = match &a.pending_resume {
-        Some((p, l)) if *p == path => Some(*l),
-        _ => None,
+    a.job_hash = text_hash(&text);
+    a.resume_hint = match resume_offer(a.pending_resume.as_ref(), a.resume_hash, &path, a.job_hash) {
+        ResumeOffer::Line(l) => Some(l),
+        ResumeOffer::Changed => {
+            set_msg(
+                ui,
+                &format!("{name} a changé depuis l'interruption : choisis toi-même la ligne de reprise"),
+                true,
+            );
+            None
+        }
+        ResumeOffer::None => None,
     };
     a.job_path = Some(path);
     a.renderer.invalidate();

@@ -9,17 +9,26 @@ fn drain(s: &mut Sim) -> String {
     out
 }
 
+/// Simulator past its power-up alarm (`$X`), at rest.
+fn idle(opts: SimOptions) -> Sim {
+    let mut s = Sim::with(opts, None);
+    s.write_all(b"$X\n").unwrap();
+    drain(&mut s);
+    s
+}
+
 fn logged(opts: SimOptions) -> (Sim, SimLogRef) {
     let log = SimLogRef::default();
     let mut s = Sim::with(opts, Some(log.clone()));
+    s.write_all(b"$X\n").unwrap();
     drain(&mut s);
+    *log.lock().unwrap() = SimLog::default();
     (s, log)
 }
 
 #[test]
 fn jog_moves_and_zero() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"$J=G91G21X10F6000\n").unwrap();
     assert!(drain(&mut s).contains("ok"));
     std::thread::sleep(Duration::from_millis(150));
@@ -31,10 +40,23 @@ fn jog_moves_and_zero() {
     assert_eq!(s.wco[0], 10.0);
 }
 
+/// The pad aims at machine coordinates (`$J=G53 G90`) once the travel is known: the work offset must not apply.
+#[test]
+fn g53_jog_aims_at_machine_coordinates() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"G10L20P1X-30\n").unwrap();
+    drain(&mut s);
+    s.write_all(b"$J=G53 G90 G21 X10.000 F6000\n").unwrap();
+    assert!(drain(&mut s).contains("ok"));
+    std::thread::sleep(Duration::from_millis(150));
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("MPos:10.000"), "{st}");
+}
+
 #[test]
 fn probe_sets_z_zero_on_plate() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(
         b"G21G91G38.2Z-40F100
 G10L20P1Z20
@@ -79,6 +101,38 @@ fn homing_is_answered_when_the_cycle_ends() {
     assert_eq!(s.pos[0], 0.0, "ok while still homing");
 }
 
+/// With `$22=1`, grbl 1.1h (`HOMING_INIT_LOCK`, on by default) powers up in Alarm and refuses G-code until `$H` or
+/// `$X`. A soft reset keeps the state it had (`main.c`): unlocked, it comes back Idle.
+#[test]
+fn power_up_with_homing_enabled_is_locked() {
+    let mut s = Sim::new();
+    let out = drain(&mut s);
+    assert!(out.contains("[MSG:'$H'|'$X' to unlock]"), "{out}");
+    s.write_all(b"?").unwrap();
+    assert!(drain(&mut s).contains("<Alarm|"));
+    s.write_all(b"G0X1\n").unwrap();
+    assert!(drain(&mut s).contains("error:9"));
+    s.write_all(b"$X\n").unwrap();
+    drain(&mut s);
+    s.write_all(&[0x18]).unwrap();
+    let out = drain(&mut s);
+    assert!(!out.contains("unlock"), "{out}");
+    s.write_all(b"?").unwrap();
+    assert!(drain(&mut s).contains("<Idle|"));
+}
+
+/// M0 (`gcode.c`): GRBL ends the moves before it, holds (Hold:0) and answers the line only once `~` resumes.
+#[test]
+fn m0_holds_until_resume() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"M0\nG0X1\n").unwrap();
+    assert!(!drain(&mut s).contains("ok"), "M0 answered before the resume");
+    s.write_all(b"?").unwrap();
+    assert!(drain(&mut s).contains("<Hold:0|"));
+    s.write_all(b"~").unwrap();
+    assert_eq!(drain(&mut s).matches("ok").count(), 2);
+}
+
 /// Runs the simulator long enough for short moves to finish (time sped up).
 fn settle(s: &mut Sim) -> String {
     let t = Instant::now();
@@ -90,17 +144,12 @@ fn settle(s: &mut Sim) -> String {
 }
 
 fn fast(soft_limits: bool, hard_limits: bool) -> Sim {
-    let mut s = Sim::with(
-        SimOptions {
-            speed: 1000.0,
-            soft_limits,
-            hard_limits,
-            ..Default::default()
-        },
-        None,
-    );
-    drain(&mut s);
-    s
+    idle(SimOptions {
+        speed: 1000.0,
+        soft_limits,
+        hard_limits,
+        ..Default::default()
+    })
 }
 
 /// `$20=1`: a jog past the travel is refused (error:15); a G-code move raises ALARM:2, then GRBL answers
@@ -119,6 +168,90 @@ fn soft_limits_refuse_jogs_and_lock_on_gcode() {
     s.write_all(b"?").unwrap();
     let out = settle(&mut s);
     assert!(out.contains("Grbl 1.1h") && out.contains("<Alarm"), "{out}");
+}
+
+/// `$20=1` still holds in check mode and for a probe (`mc_line` checks the soft limits before leaving check mode,
+/// `mc_probe_cycle` goes through `mc_line`): a target past the travel raises ALARM:2 without moving. A probe in check
+/// mode returns before `mc_line`.
+#[test]
+fn soft_limits_hold_in_check_mode_and_for_a_probe() {
+    let mut s = fast(true, true);
+    s.write_all(b"$C\nG91G0X300\nG38.2Z-100F100\n").unwrap();
+    let out = settle(&mut s);
+    assert!(!out.contains("ALARM") && !out.contains("[PRB"), "{out}");
+    // Nothing moves in check mode, a probe included.
+    assert_eq!(s.pos, [0.0; 3]);
+    // X600 in program position: past the 400 mm travel.
+    s.write_all(b"G0X300\n").unwrap();
+    let out = settle(&mut s);
+    assert!(out.contains("ALARM:2") && out.contains("Reset to continue"), "{out}");
+
+    let mut s = fast(true, true);
+    s.write_all(b"G91G38.2Z-100F100\n").unwrap();
+    let out = settle(&mut s);
+    assert!(out.contains("ALARM:2") && !out.contains("[PRB"), "{out}");
+    assert_eq!(s.pos, [0.0; 3]);
+}
+
+/// G10 L2 sets the offset itself (`gcode.c`), L20 sets it so the current position reads the value; a set other
+/// than the active G54 leaves the work offset as it is.
+#[test]
+fn g10_l2_sets_the_offset_and_l20_the_position() {
+    let mut s = fast(false, true);
+    s.write_all(b"G53G0X100Z-10\n").unwrap();
+    settle(&mut s);
+    s.write_all(b"G10L2P1X20Z-40\n").unwrap();
+    settle(&mut s);
+    assert_eq!(s.wco, [20.0, 0.0, -40.0]);
+    s.write_all(b"G10L2P2X50\nG10L20P0X0\n").unwrap();
+    settle(&mut s);
+    assert_eq!(s.wco, [100.0, 0.0, -40.0]);
+}
+
+/// `$20`, `$21` and `$130`-`$132` written with `$n=` take effect and are read back by `$$`, like GRBL.
+#[test]
+fn settings_written_take_effect() {
+    let mut s = fast(false, true);
+    s.write_all(b"$20=1\n$130=300\n$$\n").unwrap();
+    let out = settle(&mut s);
+    assert!(out.contains("$20=1") && out.contains("$130=300.000"), "{out}");
+    s.write_all(b"G53G0X350\n").unwrap();
+    assert!(settle(&mut s).contains("ALARM:2"));
+}
+
+/// GRBL stores a startup line only in Idle (`$N…=`, error:8 in Alarm: « Prevents motion during ALARM »).
+#[test]
+fn startup_lines_are_stored_only_in_idle() {
+    let mut s = Sim::new();
+    drain(&mut s);
+    s.write_all(b"$N0=G0X1\n").unwrap();
+    assert!(drain(&mut s).contains("error:8"));
+    s.write_all(b"$X\n$N0=G0X1\n").unwrap();
+    assert!(!drain(&mut s).contains("error"));
+}
+
+/// The line waiting for planner space when a limit switch trips gets its `ok` once the reset ends the alarm loop
+/// (`mc_line` returns on abort), before the welcome.
+#[test]
+fn line_blocked_on_a_full_planner_is_answered_after_a_limit_alarm() {
+    let mut s = idle(SimOptions {
+        speed: 1000.0,
+        ..Default::default()
+    });
+    s.write_all(b"G53G0X100\n").unwrap();
+    settle(&mut s);
+    // A 100 mm move into the X switch, then enough short lines to fill the planner and leave one waiting.
+    let mut lines = b"G91G1X-150F100\n".to_vec();
+    for _ in 0..PLANNER {
+        lines.extend_from_slice(b"X1\n");
+    }
+    s.write_all(&lines).unwrap();
+    let out = settle(&mut s);
+    assert!(out.contains("ALARM:1"), "{out}");
+    s.write_all(&[0x18]).unwrap();
+    let out = drain(&mut s);
+    let ok = out.find("ok").expect("blocked line not answered");
+    assert!(ok < out.find("Grbl").unwrap(), "{out}");
 }
 
 /// `$20=0`, `$21=1` (4040-PRO factory settings): a move past the travel runs into the switch, ALARM:1.
@@ -152,8 +285,7 @@ fn settings_report_the_limit_switches() {
 /// The screen's spindle state comes from `$G`: always answering M5 hid it on the PC.
 #[test]
 fn modal_report_follows_the_spindle() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"M3S1000\n$G\n").unwrap();
     let on = drain(&mut s);
     assert!(on.contains(" M3 "), "{on}");
@@ -191,8 +323,7 @@ fn rx_buffer_overflow_is_detected() {
 
 #[test]
 fn grbl_limits_and_unsupported_codes() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     let long = format!("G1X1{}F100\n", "0".repeat(80));
     s.write_all(long.as_bytes()).unwrap();
     assert!(drain(&mut s).contains("error:11"));
@@ -202,6 +333,26 @@ fn grbl_limits_and_unsupported_codes() {
     }
     s.write_all(b"G0 Z-1 (commentaire) ; fin\n").unwrap();
     assert!(drain(&mut s).contains("ok"));
+}
+
+/// Like `gcode.c`: axis words under G80 are refused even on G28 (error:31), an explicit G2/G3 needs an axis word
+/// (error:26); G28 moves only the named axes to the stored position.
+#[test]
+fn motion_mode_errors_like_grbl() {
+    let (mut s, log) = logged(SimOptions::default());
+    for (line, answer) in [
+        ("G80\n", "ok"),
+        ("G91G28Z0\n", "error:31"),
+        ("G0\n", "ok"),
+        ("G2\n", "error:26"),
+        ("G0X10Y20Z-5\n", "ok"),
+        ("G91G28Z0\n", "ok"),
+    ] {
+        s.write_all(line.as_bytes()).unwrap();
+        assert!(drain(&mut s).contains(answer), "{line}");
+    }
+    let l = log.lock().unwrap();
+    assert_eq!(l.moves.last().map(|m| m.target), Some([10.0, 20.0, 0.0]));
 }
 
 /// Octets envoyés pendant le démarrage perdus, puis message d'accueil.
@@ -221,8 +372,7 @@ fn boot_drops_bytes_then_welcomes() {
 
 #[test]
 fn wco_and_ov_are_periodic() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     let reports: Vec<String> = (0..12)
         .map(|_| {
             s.write_all(b"?").unwrap();
@@ -245,8 +395,7 @@ fn order(out: &str, needles: &[&str]) -> Vec<usize> {
 /// In Hold GRBL reads no line (`protocol_exec_rt_suspend` blocks the main loop): the next line waits for `~`.
 #[test]
 fn hold_reads_no_line_until_resumed() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"G1X100F100\n").unwrap();
     assert!(drain(&mut s).contains("ok"));
     s.write_all(b"!G0X1\n").unwrap();
@@ -260,8 +409,7 @@ fn hold_reads_no_line_until_resumed() {
 /// comes once stopped (wiki « Hold:1 … Reset will throw an alarm », motion_control.c `mc_reset`).
 #[test]
 fn hold_brakes_before_hold_0() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"G1X100F600\n").unwrap();
     drain(&mut s);
     s.write_all(b"!?").unwrap();
@@ -269,8 +417,7 @@ fn hold_brakes_before_hold_0() {
     s.write_all(&[0x18]).unwrap();
     assert!(drain(&mut s).contains("ALARM:3"), "reset while braking raised no alarm");
 
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"G1X100F600\n").unwrap();
     drain(&mut s);
     s.write_all(b"!~").unwrap();
@@ -283,8 +430,7 @@ fn hold_brakes_before_hold_0() {
 /// `!` in Idle gives Hold:0 at once (protocol.c), and lines wait for `~` as in any hold.
 #[test]
 fn hold_in_idle_is_hold_0() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"!?").unwrap();
     assert!(drain(&mut s).contains("<Hold:0|"));
     s.write_all(b"G0X1\n").unwrap();
@@ -297,8 +443,7 @@ fn hold_in_idle_is_hold_0() {
 /// `!` during a jog cancels it, as 0x85 does: GRBL never puts a jog in Hold.
 #[test]
 fn hold_cancels_a_jog() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"$J=G91X100F100\n").unwrap();
     drain(&mut s);
     s.write_all(b"!?").unwrap();
@@ -319,16 +464,14 @@ fn overfill_planner(s: &mut Sim) -> usize {
 /// (`mc_line` returns on the abort, then `ok`). During `$H` the alarm is 6 and the `$H` gets its `ok`.
 #[test]
 fn reset_reports_the_alarm_then_reboots() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     assert_eq!(overfill_planner(&mut s), PLANNER);
     s.write_all(&[0x18]).unwrap();
     let out = drain(&mut s);
     let at = order(&out, &["ALARM:3", "ok", "Grbl 1.1h"]);
     assert!(at.is_sorted(), "{out:?}");
 
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.pos = [100.0, 0.0, 0.0];
     s.write_all(b"$H\n").unwrap();
     drain(&mut s);
@@ -341,8 +484,7 @@ fn reset_reports_the_alarm_then_reboots() {
 /// A reset in Hold:0 raises no alarm; the line stuck on a full planner still gets its `ok`.
 #[test]
 fn reset_in_hold_raises_no_alarm() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     overfill_planner(&mut s);
     s.write_all(b"!").unwrap();
     std::thread::sleep(BRAKE + Duration::from_millis(50));
@@ -355,8 +497,7 @@ fn reset_in_hold_raises_no_alarm() {
 /// `$` commands outside the states `system_execute_line` allows get error:8, and G-code during a jog error:9.
 #[test]
 fn dollar_commands_check_the_state() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"G1X100F100\n").unwrap();
     drain(&mut s);
     for cmd in ["$$", "$H", "$#", "$I", "$C", "$110=3000", "$J=G91X1F100"] {
@@ -367,13 +508,11 @@ fn dollar_commands_check_the_state() {
     s.write_all(b"$G\n").unwrap();
     assert!(drain(&mut s).contains("ok"), "$G is allowed in any state");
 
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"$J=G91X100F100\nG0X1\n").unwrap();
     assert!(drain(&mut s).contains("error:9"), "G-code accepted during a jog");
 
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.alarm = true;
     for (cmd, answer) in [
         ("$C", "error:8"),
@@ -409,15 +548,13 @@ fn failed_homing_alarms_then_reboots() {
 /// 100 / 50 / 25 %. The feed override leaves rapids alone.
 #[test]
 fn overrides_follow_grbl() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(&[0x91, 0x93, 0x93, 0x96, 0x9A, 0x9D]).unwrap();
     s.write_all(b"??").unwrap();
     let out = drain(&mut s);
     assert!(out.contains("|Ov:112,50,109"), "{out}");
 
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(&[0x92; 12]).unwrap();
     // 5 mm at 2000 mm/min: 150 ms; 1.5 s if the 10 % feed override slowed it.
     s.write_all(b"G0X5\n").unwrap();
@@ -448,8 +585,7 @@ fn reset_restores_the_power_up_state() {
 /// `$RST=` restores the defaults, then GRBL resets itself (`system.c`).
 #[test]
 fn restoring_defaults_resets_the_board() {
-    let mut s = Sim::new();
-    drain(&mut s);
+    let mut s = idle(SimOptions::default());
     s.write_all(b"$RST=$\n").unwrap();
     let out = drain(&mut s);
     assert!(

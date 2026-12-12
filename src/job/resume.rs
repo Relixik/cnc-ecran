@@ -4,7 +4,7 @@
 //! on remonte Z, on se place au-dessus du point de départ de la ligne choisie, on redescend
 //! doucement, puis on enchaîne la suite du programme.
 
-use crate::job::gcode::{Modal, Tracker, code, g_word, words};
+use crate::job::gcode::{Modal, Tracker, code, g_word, machine_moves, non_modal_axes, words};
 use crate::job::toolpath::Toolpath;
 
 pub struct Resume {
@@ -20,7 +20,7 @@ fn fmt(v: f32) -> String {
 /// Hauteur de remontée avant de rejoindre le point de reprise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Raise {
-    /// Z machine du haut de la course, sous le contact d'origine (prise d'origine faite).
+    /// Z machine : haut de la course sous le contact d'origine, ou, sans origine, hauteur déjà atteinte (M6).
     Machine(f32),
     /// Z pièce, sans prise d'origine.
     Work(f32),
@@ -36,14 +36,11 @@ impl Raise {
     }
 }
 
-/// Pourquoi le point de départ de la ligne `n` n'est pas sûr : G92 et les trajets en G91 dépendent de la position
-/// de la fraise au moment où GRBL les a lus, que ni le reset ni un rechargement ne redonnent.
+/// Pourquoi le point de départ de la ligne `n` n'est pas sûr : les trajets en G91 dépendent de la position de la
+/// fraise au moment où GRBL les a lus, que ni le reset ni un rechargement ne redonnent. G92 est refusé au chargement.
 fn unsafe_start(lines: &[String], n: usize) -> Option<String> {
     let mut t = Tracker::new([0.0; 3]);
     for l in &lines[..n] {
-        if words(l).iter().any(|&(c, v)| c == b'G' && code(v) == 920) {
-            return Some("le programme décale son origine (G92) avant cette ligne".into());
-        }
         if t.step(l).is_some() && !t.modal.absolute {
             return Some("le programme se déplace en relatif (G91) avant cette ligne".into());
         }
@@ -52,14 +49,15 @@ fn unsafe_start(lines: &[String], n: usize) -> Option<String> {
 }
 
 /// Mouvement en mode arc continué sans son G2/G3 : la ligne de remise en état laisse G80, qui refuserait ses axes
-/// (error:31). On lui rend son code ; sans mot d'axe, G2/G3 serait refusé (error:26).
+/// (error:31). On lui rend son code ; sans mot d'axe, G2/G3 serait refusé (error:26), et à côté de G10/G28/G30/G53/G92,
+/// dont les axes ne sont pas un mouvement d'arc, aussi (error:24).
 fn with_motion(line: &str, before: &Modal) -> String {
     let w = words(line);
     let has_motion = w
         .iter()
         .any(|&(c, v)| c == b'G' && matches!(code(v), 0 | 10 | 20 | 30 | 382..=385 | 800));
     let has_axis = w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z'));
-    if matches!(before.motion, 20 | 30) && !has_motion && has_axis {
+    if matches!(before.motion, 20 | 30) && !has_motion && has_axis && non_modal_axes(&w).is_none() {
         format!("{}{line}", g_word(before.motion))
     } else {
         line.to_string()
@@ -76,15 +74,27 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Result<
     }
     let modal = Modal::after(&lines[..n]);
     // Point de départ de la ligne n : fin du dernier trajet avant elle (en mm, repère pièce).
-    let start = tp
+    let last = tp
         .segs
         .iter()
         .take_while(|s| (s.line as usize) < n)
         .last()
-        .map(|s| s.b)
         .ok_or("aucun déplacement avant")?;
-    let scale = if modal.inches { 25.4 } else { 1.0 };
-    let plunge = modal.feed.map(|f| (f * scale).min(300.0)).unwrap_or(100.0);
+    let start = last.b;
+    // Le Z suivi ignore G53/G28/G30 : s'il y en a une sur Z depuis la dernière ligne qui a fixé Z en repère pièce
+    // (ou sur la ligne n), ce Z est périmé et on reste en haut.
+    let z_set = lines[..n].iter().rposition(|l| {
+        let w = words(l);
+        w.iter().any(|&(c, _)| c == b'Z') && !matches!(non_modal_axes(&w), Some(100 | 530 | 920..=923))
+    });
+    let retracted = machine_moves(&lines[..=n])
+        .iter()
+        .any(|m| m.target[2].is_some() && z_set.is_none_or(|z| m.line >= z));
+    let plunge = modal
+        .feed
+        .filter(|_| !modal.inverse_time)
+        .map(|f| f.min(300.0))
+        .unwrap_or(100.0);
 
     let mm = Modal {
         inches: false,
@@ -95,13 +105,13 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Result<
     let mut out = vec![mm.frame_line(), raise.line()];
     out.extend(modal.spindle_lines());
     out.push(format!("G0 X{} Y{}", fmt(start[0]), fmt(start[1])));
-    // Une ligne en rapide descend elle-même. Le Z suivi ignore G53/G28/G30 : redescendre avant un rapide le ferait
-    // passer à la hauteur de coupe.
-    if Modal::after(&lines[..=n]).motion != 0 {
+    // Une ligne en rapide descend elle-même. Après une remontée machine, redescendre ferait passer la ligne à la
+    // hauteur de coupe d'avant.
+    if Modal::after(&lines[..=n]).motion != 0 && !retracted {
         out.push(format!("G0 Z{}", fmt((start[2] + 2.0).min(tp.max[2]).max(start[2]))));
         out.push(format!("G1 Z{} F{}", fmt(start[2]), fmt(plunge as f32)));
     }
-    out.push(modal.restore_line());
+    out.push(modal.restore_line(&lines[n]));
     let preamble = out.len();
     out.push(with_motion(&lines[n], &modal));
     out.extend(lines[n + 1..].iter().cloned());
@@ -180,19 +190,35 @@ mod tests {
         );
     }
 
+    /// Same after a G53 retract, but the next line is a cut: it ran at the retract height, the approach must not
+    /// bring it back to the depth before the retract.
+    #[test]
+    fn a_cut_after_a_machine_retract_stays_up() {
+        for retract in ["G53G0Z-1", "G28G91Z0"] {
+            let (lines, tp) = prog(&[
+                "G21G90",
+                "G0Z5",
+                "G0X10Y0",
+                "G1Z-2F100",
+                "G1X20",
+                retract,
+                "G90",
+                "G1X50Y50F600",
+            ]);
+            let r = build(&lines, &tp, 7, Raise::Machine(-1.0)).unwrap();
+            let pre = &r.lines[..r.preamble];
+            assert!(
+                !pre.iter().any(|l| l.starts_with("G0 Z") || l.starts_with("G1 Z")),
+                "{retract} : {pre:?}"
+            );
+        }
+    }
+
     /// GRBL reads the raise in the units it is in: a program in inches turns Z-1 into Z-25.4.
     #[test]
     fn the_raise_is_in_millimetres() {
         assert_eq!(Raise::Machine(-1.0).line(), "G21 G53 G0 Z-1");
         assert_eq!(Raise::Work(5.0).line(), "G21 G90 G0 Z5");
-    }
-
-    /// G92 depends on where the tool was when it was read: it cannot be replayed after a reset.
-    #[test]
-    fn refuses_after_a_g92() {
-        let (lines, tp) = prog(&["G0X10Y10Z5", "G92X0Y0", "G0Z1", "G1Z-1F100", "G1X5"]);
-        let e = build(&lines, &tp, 4, Raise::Machine(-1.0)).err().unwrap();
-        assert!(e.contains("G92"), "{e}");
     }
 
     /// Relative moves start from the tool position at load time, which a reload after a power cut changes.
@@ -216,6 +242,49 @@ mod tests {
         // Without an axis word, G2 would be error:26.
         let r = build(&lines, &tp, 5, Raise::Machine(-1.0)).unwrap();
         assert_eq!(r.lines[r.preamble], "F200");
+    }
+
+    /// An X/Y move after the retract does not bring the bit back down: the tracked Z is still the one before the
+    /// retract, and plunging there would rapid into uncut stock.
+    #[test]
+    fn an_x_y_move_after_a_machine_retract_stays_up() {
+        for retract in ["G53G0Z-1", "G28"] {
+            let (lines, tp) = prog(&[
+                "G21G90",
+                "G0Z5",
+                "G0X10Y0",
+                "G1Z-20F100",
+                "G1X20",
+                retract,
+                "G0X50Y50",
+                "G1Z-3F100",
+            ]);
+            let r = build(&lines, &tp, 7, Raise::Machine(-1.0)).unwrap();
+            let pre = &r.lines[..r.preamble];
+            assert!(
+                !pre.iter().any(|l| l.starts_with("G0 Z") || l.starts_with("G1 Z")),
+                "{retract} : {pre:?}"
+            );
+        }
+    }
+
+    /// A G28/G30 line right after an arc has an axis word but is not an arc move: G2 in front of it is error:24
+    /// (gcode.c), with the bit already plunged. The retract it makes is on the chosen line itself.
+    #[test]
+    fn a_retract_after_an_arc_is_sent_as_written() {
+        let (lines, tp) = prog(&[
+            "G21G90",
+            "G0X0Y0Z1",
+            "G1Z-1F100",
+            "G2X10Y0I5J0",
+            "G91G28Z0",
+            "G90",
+            "G0X20Y20",
+        ]);
+        let r = build(&lines, &tp, 4, Raise::Machine(-1.0)).unwrap();
+        assert_eq!(r.lines[r.preamble], "G91G28Z0");
+        let pre = &r.lines[..r.preamble];
+        assert!(!pre.iter().any(|l| l.starts_with("G1 Z")), "{pre:?}");
     }
 
     /// The approach must not climb above the program's top, which the travel check accepted.

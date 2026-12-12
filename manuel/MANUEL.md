@@ -185,7 +185,8 @@ Page **Tableau** :
    sur **CONFIRMER LA SUPPRESSION** dans les 4 secondes ; le fichier chargé est protégé.
    Les badges signalent le fichier **chargé** et celui **interrompu** (avec sa ligne).
    Onglets : **Dossier gcodes**, **Clé USB** (si une clé est branchée) et **Historique**
-   (un usinage interrompu se recharge, la reprise à une ligne propose la ligne enregistrée).
+   (un usinage interrompu se recharge, la reprise à une ligne propose la ligne enregistrée,
+   sauf si le fichier a été modifié entre-temps : choisis alors la ligne toi-même).
 2. Regarde la **vue du parcours** :
    - bleu = coupes, pointillés gris = déplacements rapides ;
    - les axes X (rouge) / Y (vert) / Z (bleu) marquent **ton zéro** ;
@@ -232,13 +233,17 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 2. **Tableau** → **Z EN HAUT**, change la fraise.
 3. **Palpage** → refais le **zéro Z** avec la plaque (la nouvelle fraise n'a pas la même longueur).
    **Ne refais pas le zéro X/Y.** Avec l'autonivelage actif, pose la plaque n'importe où
-   sur le PCB : l'écran tient compte de la carte (voir section 9).
+   au-dessus de la zone gravée : l'écran tient compte de la carte (voir section 9).
 4. Retire la plaque, **rallume la défonceuse**, puis **Usinage** → **REPRENDRE** →
    **CONFIRMER** (second appui : il confirme que la fraise tourne ; sur le PC, une question
    le demande). L'écran remonte d'abord Z en haut de la course (sans prise d'origine : au
-   plus haut du programme), puis remet l'état du programme (G0/G1, avance, G90…) que le
-   palpage a modifié : le premier déplacement ne frôle pas les brides.
+   plus haut du programme, et jamais plus bas que la fraise au moment du M6), revient en X/Y là où le programme avait laissé la fraise (tu
+   as pu déplacer la machine pendant le changement), puis remet l'état du programme (G0/G1,
+   avance, G90…) que le palpage a modifié : le premier déplacement ne frôle pas les brides.
 
+> Si la nouvelle fraise est bien plus longue, son zéro Z peut faire sortir le programme de la
+> course : l'avertissement orange réapparaît et **REPRENDRE** est refusé.
+>
 > Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y, le
 > changement de repère (G54 à G59) et les commandes `$` : ils décaleraient la suite de
 > l'usinage.
@@ -257,9 +262,9 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 |---|---|---|
 | ZÉRO XY | `G10 L20 P0 X0 Y0` | Position actuelle = X0 Y0 de la pièce |
 | ZÉRO XYZ | `G10 L20 P0 X0 Y0 Z0` | Idem pour les 3 axes |
-| ALLER À X0 Y0 | `G90 G0 X0 Y0` | Revient au-dessus du zéro pièce (**remonte Z avant !**) |
-| ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro |
-| Z EN HAUT | `G53 G0 Z-1` | Remonte Z en haut de la machine, juste sous le contact d'origine (après la prise d'origine seulement). L'écart vaut le dégagement `$27` (1 mm au moins) : `G53 G0 Z0` presserait à nouveau le contact |
+| ALLER À X0 Y0 | `G90 G0 X0 Y0` | Revient au-dessus du zéro pièce (**remonte Z avant !**). Après la prise d'origine seulement : à la mise sous tension, GRBL reprend le zéro de la dernière fois depuis un point quelconque |
+| ALLER À Z0 | `G90 G0 Z0` | Descend jusqu'au dessus de la pièce (Z0) : pratique pour vérifier le zéro. Après la prise d'origine seulement |
+| Z EN HAUT | `G21 G53 G0 Z…` | Remonte Z en haut de la course, sous le contact d'origine (après la prise d'origine seulement). Carte GRBL standard : `Z-1` (le dégagement `$27`, 1 mm au moins), car `G53 G0 Z0` presserait à nouveau le contact. Origine forcée à 0 (option `Z` de `$I`) : `Z0`, le contact est déjà au-dessus |
 | PRISE D'ORIGINE Z (page Machine) | `$HZ` | Prise d'origine de Z seul. Le bouton n'apparaît que si le firmware la propose (option `H` de `$I`) : GRBL 1.1h d'origine ne l'a pas et resterait bloqué |
 | MARCHE / ARRÊT | `M3` / `M5` | Broche, avec un relais seulement (`broche_relais = 1`, voir 2.4) |
 
@@ -279,10 +284,18 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 | « Ligne N du fichier trop longue pour GRBL » | Une ligne dépasse 79 caractères utiles : régénère le fichier en FAO (moins de décimales). |
 | « Ligne N du fichier : commande $ … interdite » | Le fichier contient une commande GRBL (`$H`, `$X`…), souvent ajoutée par le post-processeur. Retire-la (ou change de post-processeur) et fais la prise d'origine depuis l'écran. |
 | « Ligne N du fichier : G92 (ou G10, G43.1) déplace l'origine pièce » | Le fichier refait ses zéros en cours de route : le contrôle de course ne peut pas le suivre. Retire la ligne en FAO et fais les zéros depuis l'écran. |
-| « Prise d'origine désactivée ($22=0) » | Z EN HAUT, `G53`, `G28` et `G30` demandent la prise d'origine. Active-la (console : `$22=1`), puis **PRISE D'ORIGINE**. |
+| « G92 et G43.1 sont refusés » (console, macro) | GRBL efface ces décalages à chaque redémarrage (STOP, reconnexion) sans prévenir : l'usinage suivant partirait d'un autre zéro. Un `G49`, que beaucoup de post-processeurs écrivent en tête de fichier, annulerait aussi `G43.1` sans que le contrôle de course le voie. Fais tes zéros avec **ZÉRO XY** / **ZÉRO XYZ** (`G10 L20`, gardé en mémoire), et le zéro Z de chaque outil avec **ZÉRO Z** ou **PALPER Z**. |
+| « Prise d'origine désactivée ($22=0) » | Z EN HAUT, `G53`, `G28` et `G30` demandent la prise d'origine, dans la console comme dans un programme. Active-la (console : `$22=1`), puis **PRISE D'ORIGINE**. |
+| Avertissement orange « Unités : GRBL est resté en pouces » ou « Mode relatif » | Le programme précédent (pouces) ou une ligne tapée en console a laissé GRBL en `G20` ou `G91`, et le fichier ne choisit pas son mode avant de bouger. Tape `G21` (ou `G90`) dans la console, ou ajoute-le en tête du fichier. |
+| « $23 changé (ou $3, $100…, $130…) : refais la prise d'origine » | Le côté d'origine, le sens d'un axe, les pas par mm ou la course ont changé : la position machine ne correspond plus. **PRISE D'ORIGINE**. |
+| « Reprise impossible : depuis ce zéro Z, le programme sort de la course » (changement d'outil) | Le nouvel outil est plus long : avec ce zéro Z, le programme monterait au-dessus du haut de la machine. Refais le zéro Z sur la pièce (**ZÉRO Z** ou **PALPER Z**), ou sors moins l'outil de la pince. |
+| « Zéro ou commande tout juste envoyé : relance dans un instant » | Le contrôle de course attend le rapport de GRBL avec le nouveau zéro (moins d'une seconde). Rappuie sur **LANCER**. |
+| « Ligne N du fichier : changement d'outil (M6) dans un programme en relatif (G91) » | Après un changement d'outil, l'écran repart du point du programme, qu'il ne peut pas retrouver dans un programme en relatif. Régénère le fichier en absolu (G90) en FAO. |
+| « Reprise impossible … se dégage en cotes machine » | Sans prise d'origine, l'écran ne sait pas à quelle hauteur le programme passait au-dessus des brides (`G53`, `G28`, `G30`). Active la prise d'origine (`$22=1`) et fais-la avant de reprendre. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
 | « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |
+| « Carte d'autonivelage effacée : au redémarrage de GRBL, le zéro Z a bougé » | Un G92 ou G43.1 tapé avant la grille a été perdu au redémarrage (STOP, RESET, reconnexion) : refais le zéro Z puis la grille. |
 | « Autonivelage impossible, ligne N … arc (G2/G3) » | Le programme contient des arcs : exporte-le en lignes droites (FlatCAM le fait par défaut). |
 | L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER**. |
 | Le dessin sort du cadre gris | Mauvais zéro, ou origine du programme différente de celle prévue en FAO. |
@@ -301,7 +314,9 @@ page web (panneau Macros → **Modifier les macros…**) ou dans
 `~/.config/cnc-ecran/macros.txt` sur le CB1, une par ligne : `Nom | commande ; commande`.
 Exemple fourni : *Au-dessus du zéro*. Six macros au plus. Les macros ne sont pas
 contrôlées par rapport à la course : n'y mets pas `G53 G0 X0 Y0` ni `G28`, qui vont sur
-les contacts d'origine avec une carte GRBL standard.
+les contacts d'origine avec une carte GRBL standard. Commence une macro qui bouge par
+`G21 G90` : après un programme en pouces ou un `G91` tapé en console, GRBL reste en pouces
+ou en relatif (pendant un changement d'outil, l'écran les remet déjà).
 
 ---
 
@@ -340,7 +355,8 @@ Ouvre `http://adresse-du-cb1/` dans le navigateur du PC (même réseau). Rien à
   Au clavier, souris posée sur le pavé de déplacement : flèches pour X et Y, Page↑ /
   Page↓ pour Z. Ailleurs dans la page, ces touches font seulement défiler.
   Partout dans la page : **Espace** = pause / reprise, **Échap** = STOP (pendant un
-  usinage ou un déplacement ; sinon Échap ferme seulement un menu ouvert).
+  usinage ou un déplacement ; sinon Échap ferme seulement un menu ouvert). Un
+  déplacement au pavé ne se met pas en pause : PAUSE ou Espace l'arrête.
 - **Macros** : **Modifier les macros…** ouvre l'éditeur (nom, puis les commandes
   séparées par « ; », sans accent ni `! ~ ?`). **Enregistrer** les met à jour sur
   l'écran aussi.
@@ -373,8 +389,10 @@ directement, sans plaque. Pour le bois ou le plastique, on surface la pièce à 
 1. PCB bridé à plat, programme d'isolation chargé (**Fichiers → CHARGER**).
 2. **PRISE D'ORIGINE**, **ZÉRO XY** au coin du PCB, puis **zéro Z approximatif** à la plaque
    comme d'habitude.
-3. Pince sur le **cuivre** du PCB. Page **Palpage → AUTONIVELAGE PCB ›** : le voyant
-   **CONTACT** doit s'allumer quand tu touches le cuivre avec la fraise.
+3. Pince sur le **cuivre** du PCB, **hors du rectangle de la zone affichée** : entre deux
+   points, la fraise passe à 1 mm au-dessus du cuivre et arracherait une pince posée dedans.
+   Page **Palpage → AUTONIVELAGE PCB ›** : le voyant **CONTACT** doit s'allumer quand tu
+   touches le cuivre avec la fraise.
 
 ### Palper la grille
 
@@ -384,7 +402,8 @@ directement, sans plaque. Pour le bois ou le plastique, on surface la pièce à 
    - monte à Z5 au moins (ou reste plus haut), va au-dessus du premier point (coin avant
      gauche de la zone), y **descend en palpant** jusqu'au cuivre et refait le **zéro Z sur
      le cuivre**. Le trajet se fait à Z5 de l'ancien zéro : vérifie qu'aucune bride ne
-     dépasse cette hauteur ;
+     dépasse cette hauteur. Fraise à moins de 5 mm du haut de la course : la grille est
+     refusée, descends-la d'abord ;
    - palpe chaque point deux fois (rapide puis lent), en serpentin ;
    - remonte à Z5 à la fin.
 3. Message « Carte prête » : la carte affiche ses hauteurs et l'écart. Au-delà de
@@ -404,12 +423,13 @@ réactive à la main après un redémarrage.
 
 ### Changement d'outil
 
-Ne refais **pas** la grille : **Palpage** → plaque posée **n'importe où sur le PCB** →
-**LANCER LE PALPAGE Z**. L'écran règle le zéro en tenant compte de la hauteur du cuivre
-sous la plaque. Même chose pour **ZÉRO Z** au Tableau, et pour **ZÉRO XYZ** fait en X0 Y0.
-Hors du PCB, ces boutons sont refusés tant qu'une carte existe. En console et dans les
-macros, un zéro Z tapé à la main (G10 ou G92 avec Z, G92.1, G43.1) est refusé tant que la
-carte est valable : il ne tiendrait pas compte de la carte.
+Ne refais **pas** la grille : **Palpage** → plaque posée **au-dessus de la zone gravée**
+(la zone palpée par la grille) → **LANCER LE PALPAGE Z**. L'écran règle le zéro en tenant
+compte de la hauteur du cuivre sous la plaque, et l'affiche dans le message. Même chose pour
+**ZÉRO Z** au Tableau, et pour **ZÉRO XYZ** fait en X0 Y0. Hors de cette zone, ces boutons
+sont refusés tant qu'une carte existe. En console et dans les
+macros, un zéro Z tapé à la main (G10 avec Z, G92.1) est refusé tant que la carte est
+valable : il ne tiendrait pas compte de la carte. `G92` et `G43.1` sont toujours refusés.
 
 ### Contrôle de planéité
 

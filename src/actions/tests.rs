@@ -61,7 +61,13 @@ fn check_jog_refuses_values_the_screen_cannot_send() {
     ] {
         assert!(check(&bad, &idle()).is_err(), "{bad:?}");
     }
-    let start = |dz: i8, feed: f64| Action::JogStart { dx: 0, dy: 0, dz, feed };
+    let start = |dz: i8, feed: f64| Action::JogStart {
+        dx: 0,
+        dy: 0,
+        dz,
+        feed,
+        hold: 0,
+    };
     assert!(check(&start(-1, 300.0), &idle()).is_ok());
     assert!(check(&start(-1, -300.0), &idle()).is_err());
     assert!(check(&start(-2, 300.0), &idle()).is_err());
@@ -194,6 +200,26 @@ fn check_out_of_limits_blocks_start() {
     assert_eq!(e, OUT_OF_LIMITS);
 }
 
+/// A new tool gets a new Z zero: the rest of the program may now leave the travel.
+#[test]
+fn check_out_of_limits_blocks_the_tool_change_resume() {
+    let suspended = Gate {
+        state: Kind::Idle,
+        job_suspended: true,
+        ..running()
+    };
+    assert!(check(&Action::ResumeToolChange, &suspended).is_ok());
+    let e = check(
+        &Action::ResumeToolChange,
+        &Gate {
+            out_of_limits: true,
+            ..suspended
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e, RESUME_OUT_OF_LIMITS);
+}
+
 #[test]
 fn check_disconnected_refuses_motion() {
     assert!(
@@ -254,7 +280,7 @@ fn check_z_homing_needs_the_firmware_option() {
 fn jog_guard_expires_after_500ms() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.start(t0);
+    g.start(t0, 1);
     assert!(!g.expired(t0 + Duration::from_millis(400)));
     assert!(g.expired(t0 + Duration::from_millis(501)));
     assert!(!g.expired(t0 + Duration::from_millis(600)));
@@ -264,8 +290,8 @@ fn jog_guard_expires_after_500ms() {
 fn jog_guard_keep_extends() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.start(t0);
-    g.keep(t0 + Duration::from_millis(400));
+    g.start(t0, 1);
+    g.keep(t0 + Duration::from_millis(400), 1);
     assert!(!g.expired(t0 + Duration::from_millis(800)));
     assert!(g.expired(t0 + Duration::from_millis(901)));
 }
@@ -274,7 +300,7 @@ fn jog_guard_keep_extends() {
 fn jog_guard_stop_disarms() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.start(t0);
+    g.start(t0, 1);
     g.stop();
     assert!(!g.expired(t0 + Duration::from_secs(5)));
 }
@@ -283,8 +309,32 @@ fn jog_guard_stop_disarms() {
 fn jog_guard_keep_without_start_does_nothing() {
     let t0 = Instant::now();
     let mut g = JogGuard::default();
-    g.keep(t0);
+    g.keep(t0, 1);
     assert!(!g.expired(t0 + Duration::from_secs(5)));
+}
+
+/// Browser A still holds a finished jog and renews it; browser B starts another one, then loses the Wi-Fi. A's
+/// renewals must not keep B's jog alive.
+#[test]
+fn jog_guard_ignores_the_renewals_of_another_hold() {
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+    let mut g = JogGuard::default();
+    g.start(t0, 1);
+    g.start(t0 + ms(1000), 2);
+    g.keep(t0 + ms(1400), 1);
+    assert!(g.expired(t0 + ms(1600)));
+}
+
+/// The hold id comes with the start and every renewal; a page cached before it sends none (0).
+#[test]
+fn jog_hold_id_parses_from_json() {
+    let a: Action = serde_json::from_str(r#"{"action":"jog_keep","hold":7}"#).unwrap();
+    assert_eq!(a, Action::JogKeep { hold: 7 });
+    let a: Action = serde_json::from_str(r#"{"action":"jog_keep"}"#).unwrap();
+    assert_eq!(a, Action::JogKeep { hold: 0 });
+    let a: Action = serde_json::from_str(r#"{"action":"jog_start","dx":1,"dy":0,"dz":0,"feed":500,"hold":7}"#).unwrap();
+    assert!(matches!(a, Action::JogStart { hold: 7, .. }), "{a:?}");
 }
 
 #[test]
@@ -320,6 +370,56 @@ fn action_parses_from_json() {
     );
 }
 
+/// The jog line writes F as a whole number: a speed under 1 mm/min from the web would become `F0` (error:22).
+#[test]
+fn jog_speed_under_1_mm_min_is_refused() {
+    let jog = |feed| Action::Jog {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        step: 1.0,
+        feed,
+    };
+    let start = |feed| Action::JogStart {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        feed,
+        hold: 0,
+    };
+    for a in [jog(0.4), jog(0.99), start(0.4)] {
+        assert!(check(&a, &idle()).is_err(), "{a:?}");
+    }
+    assert!(check(&jog(1.0), &idle()).is_ok());
+}
+
+/// The web dead-man is one for all browsers: a second continuous jog queued behind the first one would let its
+/// renewals keep the first alive after that browser lost the Wi-Fi. A step jog may still queue up.
+#[test]
+fn a_continuous_jog_starts_at_rest_only() {
+    let moving = Gate {
+        state: Kind::Moving,
+        ..idle()
+    };
+    let start = Action::JogStart {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        feed: 1000.0,
+        hold: 0,
+    };
+    assert!(check(&start, &idle()).is_ok());
+    assert!(check(&start, &moving).is_err());
+    let step = Action::Jog {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        step: 1.0,
+        feed: 1000.0,
+    };
+    assert!(check(&step, &moving).is_ok());
+}
+
 /// GRBL answers no `?` while homing, so the state stays the last Idle: a jog queued then would start on its own
 /// when homing ends, and its 0x85 cancel is ignored outside the Jog state.
 #[test]
@@ -338,6 +438,7 @@ fn check_homing_in_progress_refuses_every_line_but_stop_works() {
             dy: 0,
             dz: 0,
             feed: 500.0,
+            hold: 0,
         },
         Action::Home,
         Action::HomeZ,
@@ -513,6 +614,29 @@ fn check_machine_coordinates_need_homing() {
     assert!(mdi("G0 X0 Y0", &idle()).is_ok());
 }
 
+/// At power-up GRBL sets machine 0 where the machine stands but reloads G54 from its EEPROM: before homing, the work
+/// zero is yesterday's offset applied to that point. Going to it waits for the homing of the axes it moves. With
+/// `$22=0` homing cannot be done: left to the user (start notice, decision of 2026-12-10).
+#[test]
+fn going_to_the_work_zero_needs_homing() {
+    let xy0 = Action::Goto { to: Goto::Xy0 };
+    let z0 = Action::Goto { to: Goto::Z0 };
+    assert_eq!(check(&xy0, &idle()).unwrap_err(), GOTO_NOT_HOMED);
+    assert_eq!(check(&z0, &idle()).unwrap_err(), GOTO_NOT_HOMED);
+    let xy_homed = Gate {
+        homed: [true, true, false],
+        ..idle()
+    };
+    assert!(check(&xy0, &xy_homed).is_ok());
+    assert_eq!(check(&z0, &xy_homed).unwrap_err(), GOTO_NOT_HOMED);
+    let off = Gate {
+        homing_off: true,
+        ..idle()
+    };
+    assert!(check(&xy0, &off).is_ok());
+    assert!(check(&z0, &off).is_ok());
+}
+
 /// G28 and G30 go to a position stored in machine coordinates: the named axes, or all three without an axis word.
 #[test]
 fn check_g28_g30_need_homing_like_g53() {
@@ -646,9 +770,49 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
         assert!(check(&mdi(l), &idle()).is_ok(), "{l} hors mode test");
     }
     assert!(check(&mdi("G38.2 Z-10 F20"), &test).is_ok());
+    // « Machine occupée » would make the user wait for nothing: the state stays Check.
+    assert!(check(&Action::Probe, &test).is_err_and(|e| e.contains("mode test")));
     let job = ["G21", "G0 X10", "G28.1"].map(String::from);
     assert!(check_mode_job_refusal(&job).is_some());
     assert!(check_mode_job_refusal(&job[..2]).is_none());
+}
+
+/// A GRBL reset (STOP, reconnection) clears G92 and G43.1 without a word, and the next job would run from the G54
+/// zero: the console and macros refuse them. G10 L20 (kept in EEPROM), G92.1 and G49 (clearing) stay allowed.
+#[test]
+fn offsets_a_reset_clears_are_refused_by_hand() {
+    let mdi = |l: &str| check(&Action::Mdi { line: l.into() }, &idle());
+    for bad in ["G92 X0 Y0 Z0", "g92z0", "G43.1 Z0.1"] {
+        assert_eq!(mdi(bad).unwrap_err(), VOLATILE_OFFSET, "{bad}");
+    }
+    for good in ["G10 L20 P0 X0 Y0 Z0", "G92.1", "G49"] {
+        assert!(mdi(good).is_ok(), "{good}");
+    }
+    let macros = vec![MacroDef {
+        name: "Zero".into(),
+        commands: vec!["G0 Z5".into(), "G92 X0 Y0".into()],
+    }];
+    let err = check(&Action::SetMacros { macros }, &idle()).unwrap_err();
+    assert!(err.contains(VOLATILE_OFFSET), "{err}");
+}
+
+/// GRBL clears G92 and G43.1 on every reset (STOP, reconnect): a zero typed that way vanishes before a resume and
+/// the rest cuts as deep as the tool length difference. The persistent G10 L20 stays allowed.
+#[test]
+fn offsets_lost_on_reset_are_refused_by_hand() {
+    let suspended = Gate {
+        state: Kind::Idle,
+        job_suspended: true,
+        ..running()
+    };
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G92 Z0", "g92x0y0z0", "G43.1 Z5", "G0 G43.1 Z-8"] {
+        assert_eq!(check(&mdi(l), &idle()).unwrap_err(), VOLATILE_OFFSET, "{l}");
+        assert!(check(&mdi(l), &suspended).is_err(), "{l} pendant M6");
+    }
+    for l in ["G10 L20 P0 Z0", "G92.1", "G49", "G0 Z5"] {
+        assert!(check(&mdi(l), &idle()).is_ok(), "{l}");
+    }
 }
 
 /// A height map is relative to the Z0 the grid set on its reference point. ZÉRO Z and PALPER Z add the map height
@@ -661,10 +825,46 @@ fn a_valid_map_refuses_z_origin_lines_typed_by_hand() {
     };
     let mdi = |l: &str| Action::Mdi { line: l.into() };
     for l in ["G10 L20 P0 Z0", "G10L2P1Z-40", "G92 Z0", "G92.1", "G43.1 Z0.1"] {
-        assert!(check(&mdi(l), &mapped).is_err(), "{l}");
+        assert_eq!(check(&mdi(l), &mapped).unwrap_err(), MAP_Z_ORIGIN, "{l}");
+    }
+    for l in ["G10 L20 P0 Z0", "G10L2P1Z-40", "G92.1"] {
         assert!(check(&mdi(l), &idle()).is_ok(), "{l} sans carte");
     }
     for l in ["G10 L20 P0 X0 Y0", "G0 Z5", "G38.2 Z-2 F20"] {
         assert!(check(&mdi(l), &mapped).is_ok(), "{l}");
     }
+}
+
+/// Loading a file parses it on the UI thread, which also handles the jog release and the web dead-man: a big file
+/// loaded while the machine moves would delay the stop by the length of the load.
+#[test]
+fn no_load_while_the_machine_moves() {
+    let load = Action::LoadFile { path: "a.nc".into() };
+    for state in [Kind::Moving, Kind::Run] {
+        let g = Gate { state, ..idle() };
+        for a in [&load, &Action::ReloadResume, &Action::Surfacing] {
+            assert!(check(a, &g).is_err(), "{a:?} en {state:?}");
+        }
+    }
+    for state in [Kind::Idle, Kind::Hold, Kind::Alarm] {
+        assert!(check(&load, &Gate { state, ..idle() }).is_ok(), "{state:?}");
+    }
+    let off = Gate {
+        connected: false,
+        state: Kind::Disconnected,
+        ..idle()
+    };
+    assert!(check(&load, &off).is_ok());
+}
+
+/// The work offset GRBL reports includes the tool offset: a G43.1 typed by hand, then a G49 in the safety line of
+/// a program (allowed in files), would cut lower than the travel check saw. No screen button uses G43.1.
+#[test]
+fn a_tool_offset_typed_by_hand_is_refused() {
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G43.1 Z5", "G43.1Z-0.2", "G90 G43.1 Z1"] {
+        let e = check(&mdi(l), &idle()).unwrap_err();
+        assert!(e.contains("G43.1"), "{l}: {e}");
+    }
+    assert!(check(&mdi("G49"), &idle()).is_ok());
 }

@@ -168,7 +168,17 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
         // G10/G28/G30/G53/G92 et G80 ne font pas de trajet pièce (voir `Tracker::step`).
         let Some(m) = t.step(l) else { continue };
         if (382..=385).contains(&m.motion) {
-            // Palpage : la fraise s'arrête au contact, inconnu ici.
+            // Palpage : la fraise s'arrête au contact, inconnu ici. Sans contact, elle va jusqu'à la cible : les
+            // bornes (contrôle de course) la comptent.
+            for (c, _) in words(l) {
+                if matches!(c, b'X' | b'Y' | b'Z') {
+                    known[(c - b'X') as usize] = true;
+                }
+            }
+            for k in (0..3).filter(|&k| known[k]) {
+                min[k] = min[k].min(m.to[k] as f32);
+                max[k] = max[k].max(m.to[k] as f32);
+            }
             t.pos = before;
             continue;
         }
@@ -183,7 +193,7 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
                 _ => {}
             }
         }
-        let feed = (t.modal.feed.unwrap_or(0.0) * scale) as f32;
+        let feed = t.modal.feed.unwrap_or(0.0) as f32;
         // Plan d'arc (G17/G18/G19) : axes du plan puis axe linéaire, comme GRBL.
         let plane = match t.modal.plane {
             180 => (2, 0, 1),
@@ -667,6 +677,15 @@ mod tests {
         assert_eq!(t.segs[4].b, [25.4, 0.0, -1.0]);
         assert_eq!(t.segs[2].line, 3);
         assert_eq!(t.min, [10.0, 0.0, -1.0]);
+    }
+
+    /// The contact point of a probe is unknown, but without a contact the bit goes all the way to the target: the
+    /// bounds the travel check reads include it. The path itself goes on from where the probe started.
+    #[test]
+    fn a_probe_target_counts_in_the_bounds() {
+        let t = tp(&["G21G90", "G0X10Z5", "G38.2Z-90F100", "G0Z5"]);
+        assert_eq!(t.min[2], -90.0);
+        assert_eq!(t.segs.last().map(|s| s.a), Some([10.0, 0.0, 5.0]));
     }
 
     #[test]

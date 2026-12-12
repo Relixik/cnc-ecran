@@ -327,11 +327,13 @@ fn jog(ui: &AppWindow, app: &AppRef) {
         move |dx, dy, dz| {
             let Some(ui) = weak.upgrade() else { return };
             let (_, feed) = jog_params(&ui, dz != 0);
+            // L'écran n'arme pas l'homme mort du web.
             act(Action::JogStart {
                 dx: dx as i8,
                 dy: dy as i8,
                 dz: dz as i8,
                 feed,
+                hold: 0,
             });
         }
     });

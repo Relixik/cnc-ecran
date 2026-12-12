@@ -10,12 +10,13 @@ use crate::job::toolpath;
 
 use super::format::fmt_ago;
 use super::job::{
-    axis_range, inch_report_text, job_summary, limits_text, machine_text, soft_limits_text, tool_change_text,
-    wcs_reset_text, wcs_text,
+    ResumeOffer, axis_range, inch_report_text, job_summary, limits_text, machine_text, resume_offer, soft_limits_text,
+    text_hash, tool_change_text, travel_warning, wcs_reset_text, wcs_text,
 };
 use super::perform::{
-    cancel_jog, capped_feed, cont_dist, free_step, gate_state, goto_line, jog_from, jog_line, jog_report, jog_stop,
-    screen_command, set_origin_line, zero_line,
+    JOG_SETTLING, cancel_jog, capped_feed, cont_dist, forget_pad_jog, free_step, gate_state, goto_line, jog_from,
+    jog_line, jog_queued, jog_report, jog_stop, pause, probe_depth, probe_retract, resume_raise, screen_command,
+    set_origin_line, tool_change_raise, zero_line,
 };
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
@@ -88,11 +89,47 @@ fn jog_feed_is_capped_by_the_slowest_moving_axis() {
     );
 }
 
+/// Only PALPER Z sets a zero: a G38.2 typed in the console or in a macro just touches. Telling « zéro Z réglé »
+/// there would start the job on the old Z0.
+#[test]
+fn only_the_probe_button_reports_a_zero() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let (text, err) = super::events::probe_result(&mut a, [100.0, 100.0, -15.0], true).unwrap();
+    assert!(!text.contains("zéro Z réglé") && !err, "{text}");
+    assert!(!probe_summary(a.probe.as_ref()).0.contains("Z0 réglé"));
+    a.probe_zero = Some((6.0, 0.0));
+    let (text, _) = super::events::probe_result(&mut a, [100.0, 100.0, -15.0], true).unwrap();
+    assert!(text.contains("zéro Z réglé"), "{text}");
+    assert!(probe_summary(a.probe.as_ref()).0.contains("Z0 réglé"));
+    // The descent of the miss message is the button's, and only for the button.
+    a.probe_zero = Some((6.0, 0.0));
+    assert!(super::events::probe_alarm(&mut a, 5).contains("6 mm"));
+    assert!(!super::events::probe_alarm(&mut a, 5).contains("mm"));
+}
+
+/// A STOP during the descent resets GRBL out of the probe without `[PRB]`: the button's run must end there too, or
+/// a later G38.2 typed in the console would report « zéro Z réglé » with no G10 sent.
+#[test]
+fn a_probe_run_ends_on_reset_alarm_refusal_or_disconnect() {
+    use crate::machine::link::Ev;
+    for ev in [
+        Ev::Welcome,
+        Ev::Disconnected(None),
+        Ev::LineRefused(String::new()),
+        Ev::Error(9),
+        Ev::Alarm(3),
+    ] {
+        assert!(super::events::ends_probe(&ev));
+    }
+    assert!(!super::events::ends_probe(&Ev::Probe([0.0; 3], true)));
+    assert!(!super::events::ends_probe(&Ev::Homing(false)));
+}
+
 #[test]
 fn probe_summary_tells_contact_from_miss() {
     let at = Instant::now();
     assert_eq!(probe_summary(None).1, 0);
-    assert_eq!(probe_summary(Some(&(at, Ok(-42.135)))).1, 1);
+    assert_eq!(probe_summary(Some(&(at, Ok((-42.135, true))))).1, 1);
     let (text, kind) = probe_summary(Some(&(at, Err("aucun contact sur 10 mm de descente".into()))));
     assert_eq!(kind, 2);
     assert!(
@@ -224,6 +261,64 @@ fn a_jog_queued_behind_another_starts_at_its_target() {
     assert_eq!(jog_from(pos, None, true, now), pos);
 }
 
+/// A jog held in the link (behind a `G4 P2`, a long `$$`) runs later, after the 500 ms window and with the reports
+/// still saying Idle: the next jog starts from its target too, or both would add up 100 mm past the travel.
+#[test]
+fn a_jog_held_in_the_link_is_the_start_of_the_next() {
+    let mut a = homed_app("VZH", 3, [300.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_ok());
+    let t = Instant::now();
+    jog_queued(&mut a, true, t);
+    // 0.6 s later, still in the link, still Idle.
+    a.jog_target = a.jog_target.map(|(sent, p)| (sent - Duration::from_millis(600), p));
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_err());
+    // Its `ok` comes 2 s late: GRBL now runs it, the reports take up to 230 ms to show it.
+    jog_queued(&mut a, false, Instant::now());
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_err());
+}
+
+/// GRBL adds a G91 jog to where its own parser stands, which the app only guesses. With the travel known, the pad
+/// aims at a machine point inside it (G53): wherever GRBL starts from inside the travel, the move stays inside.
+#[test]
+fn pad_jogs_aim_at_a_machine_point_inside_the_travel() {
+    use crate::machine::grbl::Pos;
+    let mut a = homed_app("VZH", 3, [250.0, 200.0, -10.0]);
+    a.wco = Pos {
+        x: 100.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    a.wpos = Some([150.0, 200.0, -10.0]);
+    let line = jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).unwrap();
+    assert_eq!(line, "$J=G53 G90 G21 X350.000 F2000");
+    // A ghost target (a pad jog GRBL refused) 50 mm ahead: the cut from it stays inside the machine travel.
+    let mut a = homed_app("VZH", 3, [250.0, 200.0, -10.0]);
+    a.jog_target = Some((Instant::now(), [399.99, 200.0, -10.0]));
+    let line = jog_line(&mut a, [-1, 0, 0], 400.0, 2000.0).unwrap();
+    assert_eq!(line, "$J=G53 G90 G21 X0.010 F2000");
+    // Travel unknown: nothing to aim at, the jog stays relative.
+    a.homed = [false; 3];
+    a.jog_target = None;
+    let line = jog_line(&mut a, [-1, 0, 0], 5.0, 2000.0).unwrap();
+    assert_eq!(line, "$J=G91 G21 X-5.000 F2000");
+}
+
+/// A `$J=` typed in the console or run by a macro has a target the pad does not know: a pad press meanwhile could
+/// turn back from where GRBL will be. It waits for the end of that jog.
+#[test]
+fn a_pad_jog_waits_for_a_jog_it_did_not_send() {
+    let mut a = homed_app("VZH", 3, [250.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 1.0, 2000.0).is_ok());
+    forget_pad_jog(&mut a, "G0 X10");
+    assert!(a.jog_target.is_some());
+    forget_pad_jog(&mut a, "$J=G91X100F500");
+    assert!(a.jog_target.is_none());
+    a.state = "Jog".into();
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_err());
+    a.state = "Idle".into();
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_ok());
+}
+
 /// MDI lines and macros are not checked against the travel: only GRBL's soft limits stop them, and the 4040-PRO
 /// ships with `$20=0`. The console says so while they are off.
 #[test]
@@ -308,6 +403,128 @@ fn travel_side_before_build_options_ignores_the_position() {
     assert_eq!((lo[0], hi[0]), (-399.0, 0.0));
 }
 
+/// During an M6 the resume point is the M6 line: the last segment seen is often a cut before a G53 retract (no
+/// segment), and resuming there would cut it again with the new tool.
+#[test]
+fn the_resume_point_is_the_m6_line_during_a_tool_change() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -10.0]);
+    let lines: Vec<String> = [
+        "G21G90",
+        "G0X0Y0Z5",
+        "G1Z-1F100",
+        "G1X10",
+        "G53G0Z-1",
+        "M5",
+        "T2M6",
+        "G0X20",
+    ]
+    .map(String::from)
+    .to_vec();
+    a.tp = toolpath::parse_from(&lines, [0.0; 3]);
+    a.exec_seg = a.tp.segs.iter().position(|s| s.line == 3).unwrap();
+    assert_eq!(super::events::resume_line(&a), 3);
+    a.tool_change_line = Some(6);
+    assert_eq!(super::events::resume_line(&a), 6);
+}
+
+/// The travel check runs again during an M6: the new tool's Z zero can push the program's top past the travel.
+/// While the job runs it stays quiet (the zero cannot change then).
+#[test]
+fn the_travel_is_checked_again_during_a_tool_change() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -10.0]);
+    let lines: Vec<String> = ["G21G90", "G0Z15", "G1Z-1F100"].map(String::from).to_vec();
+    a.tp = toolpath::parse_from(&lines, [0.0, 0.0, -10.0]);
+    a.job = Some(("t.nc".into(), lines));
+    a.job_running = true;
+    a.wco.z = -40.0;
+    assert_eq!(travel_warning(&a, true), "");
+    // Longer tool: the zero set by the probe is 30 mm higher, Z15 is now past the top of the travel.
+    a.wco.z = -10.0;
+    assert!(
+        travel_warning(&a, true).starts_with("Z :"),
+        "{}",
+        travel_warning(&a, true)
+    );
+    assert_eq!(travel_warning(&a, false), "", "running, not suspended");
+}
+
+/// A file regenerated in CAM under the same name: the saved line now points into another part of the program, and
+/// offering it would skip part of the job without a word.
+#[test]
+fn the_resume_line_is_offered_only_for_the_same_content() {
+    let saved = super::job::parse_resume(&format!(
+        "fichier=/g/plaque.nc\nligne=5000\nempreinte={:016x}\n",
+        text_hash("G0X1\nG1Z-1\n")
+    ));
+    let (path, line, hash) = saved.clone().unwrap();
+    assert_eq!((path.to_str(), line), (Some("/g/plaque.nc"), 5000));
+    let pending = Some((path.clone(), line));
+    let offer = |p: &str, text: &str| resume_offer(pending.as_ref(), hash, std::path::Path::new(p), text_hash(text));
+    assert_eq!(offer("/g/plaque.nc", "G0X1\nG1Z-1\n"), ResumeOffer::Line(5000));
+    assert_eq!(offer("/g/plaque.nc", "G0X2\nG1Z-1\n"), ResumeOffer::Changed);
+    assert_eq!(offer("/g/autre.nc", "G0X1\nG1Z-1\n"), ResumeOffer::None);
+    // A point saved before the fingerprint existed keeps the old behaviour.
+    let old = super::job::parse_resume("fichier=/g/plaque.nc\nligne=7\n").unwrap();
+    assert_eq!(old.2, None);
+    assert_eq!(
+        resume_offer(Some(&(old.0, old.1)), None, std::path::Path::new("/g/plaque.nc"), 1),
+        ResumeOffer::Line(7)
+    );
+}
+
+/// Without homing (`$22=0`) the resume raises to the program's top in work Z. A program that clears its clamps with
+/// G53/G28/G30 never climbs that high in work Z: the approach would skim the clamps.
+#[test]
+fn resume_without_homing_refuses_a_program_that_clears_in_machine_z() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -1.0]);
+    a.grbl_settings.insert(22, "0".into());
+    a.homed = [false; 3];
+    let prog: Vec<String> = [
+        "G21G90",
+        "G0X0Y0Z1",
+        "G1Z-1F100",
+        "G1X10",
+        "G53G0Z0",
+        "G0X100Y0",
+        "G0Z1",
+    ]
+    .map(String::from)
+    .to_vec();
+    let e = resume_raise(&a, &prog, 1.0).unwrap_err();
+    assert!(e.contains("ligne 5"), "{e}");
+    assert_eq!(
+        resume_raise(&a, &prog[..4], 1.0).map(|r| r.line()).as_deref(),
+        Ok("G21 G90 G0 Z1")
+    );
+    a.homed = [true; 3];
+    assert!(resume_raise(&a, &prog, 1.0).is_ok(), "homed: G53 to the top");
+}
+
+/// Without Z homing, REPRENDRE after an M6 goes back over the clamps at least as high as the program had cleared in
+/// machine Z before the M6, not at the work height left by the probe of the new tool.
+#[test]
+fn tool_change_resume_without_homing_stays_as_high_as_the_m6() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -2.0]);
+    a.grbl_settings.insert(22, "0".into());
+    a.homed = [false; 3];
+    let lines: Vec<String> = ["G21G90", "G0Z1", "G1Z-1F100", "G1X10", "G53G0Z-2", "T2M6", "G0X20"]
+        .map(String::from)
+        .to_vec();
+    a.tp = toolpath::parse_from(&lines, [0.0; 3]);
+    a.tool_change_z = Some(-2.0);
+    // New tool probed lower down: work Z 10 is machine Z -30.
+    a.mpos = [0.0, 0.0, -30.0];
+    a.wpos = Some([0.0, 0.0, 10.0]);
+    assert_eq!(tool_change_raise(&a).line(), "G21 G53 G0 Z-2");
+    // The program's top is higher than the M6 point: that one wins, in machine Z.
+    a.wpos = Some([0.0, 0.0, -10.0]);
+    a.tp = toolpath::parse_from(&["G0Z45".to_string()], [0.0; 3]);
+    assert_eq!(tool_change_raise(&a).line(), "G21 G53 G0 Z25");
+    a.homed = [true; 3];
+    let top = resume_raise(&a, &[], a.tp.max[2]).map(|r| r.line());
+    assert_eq!(Ok(tool_change_raise(&a).line()), top, "homed: top of the travel");
+}
+
 /// A relative program (G91) moves from where the bit is at start, not where it was at load.
 #[test]
 fn a_relative_program_is_checked_from_the_position_at_start() {
@@ -324,6 +541,69 @@ fn a_relative_program_is_checked_from_the_position_at_start() {
         "{}",
         super::job::limits_problem(&a)
     );
+}
+
+/// A program in inches ends with M30: GRBL stays in G20. A hand-written file without G21 is then run in inches, 25.4
+/// times larger than checked. Same with a G91 typed in the console. The start is blocked until the mode is set.
+#[test]
+fn a_program_that_relies_on_the_units_left_by_grbl_is_blocked() {
+    let mut a = homed_app("VZH", 3, [200.0, 200.0, -10.0]);
+    let load = |a: &mut App, l: &[&str]| {
+        let lines: Vec<String> = l.iter().map(|s| s.to_string()).collect();
+        a.tp = toolpath::parse_from(&lines, [200.0, 200.0, -10.0]);
+        a.prog_open_modes = crate::job::gcode::open_modes(&lines);
+        a.job = Some(("main.nc".into(), lines));
+    };
+    load(&mut a, &["G0X10Y10", "G1Z-1F100"]);
+    assert_eq!(super::job::limits_problem(&a), "", "GRBL en mm et en absolu");
+    super::job::grbl_modes(&mut a, &["G0", "G54", "G20", "G90"].map(String::from));
+    assert!(
+        super::job::limits_problem(&a).contains("G21"),
+        "{}",
+        super::job::limits_problem(&a)
+    );
+    load(&mut a, &["G21", "G0X10Y10"]);
+    assert_eq!(super::job::limits_problem(&a), "", "le programme choisit ses unités");
+    super::job::grbl_modes(&mut a, &["G21", "G91"].map(String::from));
+    load(&mut a, &["G0X10Y10"]);
+    assert!(
+        super::job::limits_problem(&a).contains("G90"),
+        "{}",
+        super::job::limits_problem(&a)
+    );
+}
+
+/// The modal state is read again after any G-code typed or sent by a macro: a G20 or G91 there changes how the next
+/// program runs.
+#[test]
+fn typed_g_code_reads_the_modal_state_again() {
+    use super::perform::rereads_modal;
+    for l in ["G91", "G20 G0 X1", "G55", "M3 S1000"] {
+        assert!(rereads_modal(l), "{l}");
+    }
+    for l in ["$H", "$J=G91X1F100", "$X"] {
+        assert!(!rereads_modal(l), "{l}");
+    }
+}
+
+/// « Aller à », « Z en haut » and the zeros send G90 or G21: a G91 or G20 the screen still believed in would
+/// refuse the next start for nothing. The modal state is read again after them.
+#[test]
+fn screen_moves_and_zeros_read_the_modal_state_again() {
+    use super::perform::action_rereads_modal;
+    for act in [
+        Action::Goto { to: Goto::Xy0 },
+        Action::Goto { to: Goto::ZTop },
+        Action::Zero {
+            x: false,
+            y: false,
+            z: true,
+        },
+        Action::SetWork { axis: 'Z', value: 1.0 },
+    ] {
+        assert!(action_rereads_modal(&act), "{act:?}");
+    }
+    assert!(!action_rereads_modal(&Action::Home));
 }
 
 /// With `$13=1` the work zero check would compare inches with mm: going to it is refused, « Z en haut » (G53 in mm,
@@ -351,6 +631,26 @@ fn a_restart_that_zeroes_the_position_loses_the_origin() {
     assert!(!super::events::lost_at_boot("Idle", [0.0; 3], [0.0; 3]));
 }
 
+/// The machine position comes from the last homing: changing the homing side ($23), an axis direction ($3), the
+/// steps per mm ($100 to $102) or the travel ($130 to $132: stock GRBL homed to the negative side puts the switch at
+/// -travel) leaves it on the old frame. The origin has to be done again.
+#[test]
+fn a_setting_that_moves_the_frame_drops_the_origin() {
+    use super::events::drops_origin;
+    assert!(drops_origin(23, Some("0"), "3"));
+    assert!(drops_origin(3, Some("0"), "1"));
+    assert!(drops_origin(100, Some("800.000"), "400"));
+    assert!(drops_origin(130, Some("400"), "420"));
+    // Read again after any `$n=`: same value.
+    assert!(!drops_origin(23, Some("3"), "3"));
+    assert!(!drops_origin(100, Some("800.000"), "800"));
+    // First read at connection.
+    assert!(!drops_origin(23, None, "3"));
+    // Pull-off, speeds: the position stays right.
+    assert!(!drops_origin(27, Some("1"), "2"));
+    assert!(!drops_origin(110, Some("3000"), "2000"));
+}
+
 /// After a cancel the last report was taken in motion, up to 230 ms before: the machine is further on. A jog is cut
 /// from a known position only, a report at rest taken after GRBL stopped (the wiki's advice after a cancel).
 #[test]
@@ -363,7 +663,9 @@ fn a_jog_right_after_a_cancel_waits_for_a_report_at_rest() {
     jog_report(&mut a, "Jog", t + Duration::from_millis(40));
     jog_report(&mut a, "Idle", t + Duration::from_millis(100));
     assert!(jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).is_err());
+    // `events` sets the state from the same report.
     jog_report(&mut a, "Idle", t + Duration::from_millis(200));
+    a.state = "Idle".into();
     assert!(jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).is_ok());
 }
 
@@ -399,6 +701,52 @@ fn pad_stop_also_stops_a_go_to() {
     assert_eq!(sent(&mut a, "Run", true), 0);
 }
 
+/// GRBL takes `!` during a jog as a cancel, not a hold: the next jog must not start from the target the cancelled
+/// one never reached. Here X stops near 40 on the way to 130; a jog back 100 mm cut from 130 would aim at X -60.
+#[test]
+fn a_pause_during_a_jog_is_a_cancel() {
+    use crate::machine::link::{Cmd, rt};
+    let paused = |a: &mut App, t: Instant| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.tx = tx;
+        pause(a, t);
+        rx.try_iter()
+            .map(|c| match c {
+                Cmd::Realtime(rt::JOG_CANCEL) => "0x85",
+                Cmd::Pause => "!",
+                _ => "other",
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut a = homed_app("VZH", 3, [30.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 100.0, 2000.0).is_ok());
+    a.state = "Jog".into();
+    let t = Instant::now();
+    assert_eq!(paused(&mut a, t), ["0x85"]);
+    assert_eq!(jog_line(&mut a, [-1, 0, 0], 100.0, 2000.0), Err(JOG_SETTLING.into()));
+    a.state = "Idle".into();
+    a.wpos = Some([40.0, 200.0, -10.0]);
+    jog_report(&mut a, "Idle", t + Duration::from_millis(200));
+    let line = jog_line(&mut a, [-1, 0, 0], 100.0, 2000.0).unwrap();
+    // 39.99 mm back from 40, at machine X 0.01 (work offset 0).
+    assert!(line.contains("X0.010"), "{line}");
+
+    // Just sent, the last report still says Idle: the jog may run, or be over with a G0 typed in the console
+    // running after it (GRBL ignores 0x85 outside a jog). Both bytes go.
+    assert!(jog_line(&mut a, [1, 0, 0], 5.0, 2000.0).is_ok());
+    assert_eq!(paused(&mut a, Instant::now()), ["0x85", "!"]);
+    // A fresh report shows that G0.
+    let mut a = homed_app("VZH", 3, [30.0, 200.0, -10.0]);
+    assert!(jog_line(&mut a, [1, 0, 0], 0.1, 2000.0).is_ok());
+    a.state = "Run".into();
+    assert_eq!(paused(&mut a, Instant::now()), ["0x85", "!"]);
+
+    // No jog: a « ALLER À… » (Run) or a job is held as before.
+    let mut a = homed_app("VZH", 3, [30.0, 200.0, -10.0]);
+    a.state = "Run".into();
+    assert_eq!(paused(&mut a, Instant::now()), ["!"]);
+}
+
 /// With `$13=1` the positions come in inches: the travel cut would read 300 mm as 11.8 and allow 388 mm.
 #[test]
 fn jogs_are_refused_while_positions_come_in_inches() {
@@ -407,6 +755,42 @@ fn jogs_are_refused_while_positions_come_in_inches() {
     a.grbl_settings.insert(13, "1".into());
     let e = jog_line(&mut a, [1, 0, 0], 5.0, 1000.0).unwrap_err();
     assert!(e.contains("$13=0"), "{e}");
+}
+
+/// GRBL checks the G38.2 target against the soft limits before moving: past the bottom of the travel it raises
+/// ALARM:2 (reset, homing again) even with the plate 5 mm under the bit. The descent stops at the travel.
+#[test]
+fn probe_descent_stops_at_the_bottom_of_the_travel() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(probe_depth(&a), Ok(a.settings.depth));
+    let Travel::Known(lo, _) = super::job::travel(&a) else {
+        panic!("travel unknown");
+    };
+    a.wpos = Some([100.0, 100.0, lo[2] + 6.0]);
+    let d = probe_depth(&a).unwrap();
+    assert!(d < 6.0 && d > 5.9, "{d}");
+    a.wpos = Some([100.0, 100.0, lo[2]]);
+    assert!(probe_depth(&a).is_err());
+    // The cut reads the position: in inches it would be wrong.
+    a.wpos = Some([100.0, 100.0, -10.0]);
+    a.grbl_settings.insert(13, "1".into());
+    assert!(probe_depth(&a).is_err_and(|e| e.contains("$13=0")));
+}
+
+/// The retract after the contact goes up from a point under the start: capped so that even a contact right at the
+/// start stays under the top of the travel (ALARM:2, or the Z motor against its stop).
+#[test]
+fn probe_retract_stays_under_the_top_of_the_travel() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(probe_retract(&a), a.settings.retract);
+    let Travel::Known(_, hi) = super::job::travel(&a) else {
+        panic!("travel unknown");
+    };
+    a.wpos = Some([100.0, 100.0, hi[2] - 1.0]);
+    let r = probe_retract(&a);
+    assert!(r < 1.0 && r > 0.9, "{r}");
+    a.wpos = Some([100.0, 100.0, hi[2]]);
+    assert_eq!(probe_retract(&a), 0.0);
 }
 
 /// The last report can still say Idle up to 230 ms after a jog left: an action that needs the machine at rest
@@ -432,6 +816,28 @@ fn a_jog_just_sent_counts_as_moving() {
     // Cancelled and not yet seen at rest.
     cancel_jog(&mut a, now);
     assert_eq!(gate_state(&a, now + Duration::from_secs(1)), Kind::Moving);
+}
+
+/// A zero (here from the web) changes the work offset GRBL reports in the next status, up to 200 ms later: a START
+/// right after would check the program against the old zero, and run it on the new one. It waits for that report.
+#[test]
+fn a_start_right_after_a_zero_waits_for_the_new_offset() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let now = Instant::now();
+    assert!(!super::perform::origin_settling(&a, now));
+    a.origin_sent = Some(now - Duration::from_millis(100));
+    assert!(super::perform::origin_settling(&a, now));
+    let g = actions::Gate {
+        connected: true,
+        job_loaded: true,
+        state: crate::machine::grbl::Kind::Idle,
+        homed: [true; 3],
+        origin_settling: super::perform::origin_settling(&a, now),
+        ..Default::default()
+    };
+    assert!(actions::check(&Action::StartJob { load: 0 }, &g).is_err());
+    assert!(actions::check(&Action::ResumeAt { line: 5, load: 0 }, &g).is_err());
+    assert!(!super::perform::origin_settling(&a, now + Duration::from_secs(1)));
 }
 
 /// The limits check blocks a start when it cannot be done, except when homing is off ($22=0), where it is
@@ -468,6 +874,113 @@ fn machine_moves_outside_the_travel_are_flagged() {
     assert_eq!(machine_text(&[mv(41, 280, 0.0)], [0.0; 3], [400.0, 400.0, 78.0]), "");
 }
 
+/// With `$22=0` GRBL sets machine 0 where the bit was at power-up: G53, G28 and G30 go to a point that means
+/// nothing. The console refuses these lines; a program that holds one is refused too.
+#[test]
+fn machine_moves_block_the_start_when_homing_is_off() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.grbl_settings.insert(22, "0".into());
+    let lines: Vec<String> = ["G21 G90", "G0X10", "G28G91Z0"].iter().map(|s| s.to_string()).collect();
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, -10.0]);
+    a.prog_machine = crate::job::gcode::machine_moves(&lines);
+    a.job = Some(("fin.nc".into(), lines));
+    let t = super::job::limits_problem(&a);
+    assert!(t.contains("$22=0") && t.contains("ligne 3"), "{t}");
+    a.prog_machine.clear();
+    assert_eq!(
+        super::job::limits_problem(&a),
+        "",
+        "sans G53/G28/G30 : avertissement au lancement seulement"
+    );
+}
+
+/// A program made of G53/G28/G30 only has no work path to check: before homing it would still start, while the
+/// same line typed in the console is refused.
+#[test]
+fn a_machine_moves_only_program_needs_homing() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.homed = [false; 3];
+    let lines: Vec<String> = ["G21 G90", "G53G0Z-5", "G53G0X380Y380"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, -10.0]);
+    a.prog_machine = crate::job::gcode::machine_moves(&lines);
+    a.job = Some(("parking.nc".into(), lines));
+    assert!(a.tp.is_empty());
+    let t = super::job::limits_problem(&a);
+    assert!(t.contains("ligne 2") && t.contains("Prise d'origine pas faite"), "{t}");
+    // Travel not read yet.
+    a.homed = [true; 3];
+    a.has_wco = false;
+    assert!(super::job::limits_problem(&a).contains("pas encore lue"));
+}
+
+/// A reset clears G92 and the tool offset: the work offset known before it is stale until the first report after
+/// the welcome, which carries the new one. A START in between would be checked against the old zero.
+#[test]
+fn a_reset_forgets_the_work_offset_until_the_next_report() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let lines: Vec<String> = ["G21 G90", "G0X10Y10"].iter().map(|s| s.to_string()).collect();
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, -10.0]);
+    a.job = Some(("main.nc".into(), lines));
+    assert_eq!(super::job::limits_problem(&a), "");
+    super::events::after_welcome(&mut a);
+    assert!(
+        super::job::limits_problem(&a).contains("pas encore lue"),
+        "{}",
+        super::job::limits_problem(&a)
+    );
+}
+
+/// During an M6 the new tool gets a new Z zero: a longer tool puts the program's top above the Z switch. REPRENDRE
+/// checks the program against the travel from that zero (only the travel: the start-time checks of work system
+/// and modes no longer apply mid-program).
+#[test]
+fn resume_after_a_tool_change_checks_the_new_z_zero() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -20.0]);
+    let lines: Vec<String> = ["G21 G90", "G0Z15", "G1Z-1F100", "M6 T2", "G0Z15"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    a.wco = crate::machine::grbl::Pos {
+        x: 0.0,
+        y: 0.0,
+        z: -20.0,
+    };
+    a.tp = toolpath::parse_from(&lines, [100.0, 100.0, 0.0]);
+    a.job = Some(("outils.nc".into(), lines));
+    a.job_running = true;
+    assert!(!super::perform::out_of_limits(&a, true), "outil 1 : Z15 = machine -5");
+    // Tool 2 sticks out 12 mm more: Z0 is now at machine -8, Z15 at +7.
+    a.wco.z = -8.0;
+    assert!(super::perform::out_of_limits(&a, true));
+    assert!(
+        !super::perform::out_of_limits(&a, false),
+        "en cours d'usinage : rien à décider"
+    );
+    let g = actions::Gate {
+        connected: true,
+        job_running: true,
+        job_suspended: true,
+        state: crate::machine::grbl::Kind::Idle,
+        homed: [true; 3],
+        out_of_limits: super::perform::out_of_limits(&a, true),
+        ..Default::default()
+    };
+    assert_eq!(
+        actions::check(&Action::ResumeToolChange, &g).unwrap_err(),
+        actions::RESUME_OUT_OF_LIMITS
+    );
+    // A Z zero just sent: the offset read may still be the old one.
+    let settling = actions::Gate {
+        out_of_limits: false,
+        origin_settling: true,
+        ..g
+    };
+    assert!(actions::check(&Action::ResumeToolChange, &settling).is_err());
+}
+
 /// A height map measured under the work offset (100, 50), its reference point at X-1 Y-1 (the grid margin), the
 /// surface rising 0.01 mm per mm along X: h(0, 0) = 0.01, h(6, 0) = 0.07.
 fn mapped_app(wpos: [f32; 3]) -> App {
@@ -492,6 +1005,127 @@ fn mapped_app(wpos: [f32; 3]) -> App {
         time: 0,
     });
     a
+}
+
+/// A Z zero under a map adds h: the message says so, with the map's age, or an old map of another PCB clamped at
+/// the same place shifts the zero unseen.
+#[test]
+fn a_z_zero_under_a_map_shows_the_height_added() {
+    let a = mapped_app([6.0, 0.0, 0.0]);
+    let note = super::autolevel::map_note(&a, 0.07);
+    assert!(note.contains("+0.070 mm") && note.contains("carte"), "{note}");
+    assert_eq!(super::autolevel::map_note(&a, 0.0), "");
+    // PALPER Z: the result replaces the « en cours » message, so it says it too.
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    a.probe_zero = Some((6.0, 0.07));
+    let (text, _) = super::events::probe_result(&mut a, [106.0, 50.0, -30.0], true).unwrap();
+    assert!(text.contains("+0.070 mm"), "{text}");
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    a.map = None;
+    assert_eq!(super::autolevel::map_note(&a, 0.07), "");
+}
+
+/// A reset clears G92 and G43.1: a grid zeroed under them leaves Z0 off the map's frame by their value, with the
+/// X/Y origin unchanged. A work offset Z that moved across a reset drops the map.
+#[test]
+fn a_z_offset_lost_in_a_reset_drops_the_map() {
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    assert!(super::autolevel::on_wco(&mut a, -40.0).is_none());
+    super::autolevel::on_reset(&mut a);
+    assert!(super::autolevel::on_wco(&mut a, -40.0).is_none(), "same offset");
+    assert!(a.map.is_some());
+    super::autolevel::on_reset(&mut a);
+    let msg = super::autolevel::on_wco(&mut a, -25.0).unwrap();
+    assert!(msg.contains("15.000"), "{msg}");
+    assert!(a.map.is_none() && !a.level_on);
+    // Only right after a reset: a Z zero moves the offset on purpose.
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    super::autolevel::on_wco(&mut a, -40.0);
+    assert!(super::autolevel::on_wco(&mut a, -25.0).is_none());
+    assert!(a.map.is_some());
+}
+
+/// Off the map, h is unknown: a Z zero there would put Z0 off the map's frame by h, so it is refused.
+#[test]
+fn a_z_zero_off_the_map_is_refused() {
+    let a = mapped_app([50.0, 50.0, 0.0]);
+    assert!(super::autolevel::surface_offset(&a).is_err_and(|e| e.contains("hors de la carte")));
+    assert!(zero_line(&a, false, false, true).is_err());
+    // A zero of X/Y moves the origin: the map no longer holds, nothing to refuse.
+    assert!(zero_line(&a, true, true, true).is_ok());
+}
+
+/// A PCB program loaded, its work zero at machine X100 Y100 Z-60, the bit at work X0 Y0 Z10.
+fn pcb_app(lines: &[&str]) -> App {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -50.0]);
+    a.wco = crate::machine::grbl::Pos {
+        x: 100.0,
+        y: 100.0,
+        z: -60.0,
+    };
+    a.wpos = Some([0.0, 0.0, 10.0]);
+    let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    a.cut_zone = crate::job::gcode::cut_bounds(&lines, [0.0, 0.0, 10.0]);
+    a.job = Some(("pcb.nc".into(), lines));
+    a
+}
+
+const PCB: [&str; 4] = ["G21G90", "G0Z1", "G1Z-0.1F50", "G1X10Y10"];
+
+/// With `$13=1` the bit height comes in inches: 50 mm reads 1.97, under the safe height, and the program would
+/// start with a rapid down to Z5.
+#[test]
+fn probing_is_refused_while_grbl_reports_inches() {
+    let mut a = pcb_app(&PCB);
+    assert!(super::autolevel::start_grid(&mut a).is_ok());
+    a.grbl_settings.insert(13, "1".into());
+    assert!(super::autolevel::start_grid(&mut a).is_err_and(|e| e.contains("$13=0")));
+    assert!(super::autolevel::start_flatness(&mut a).is_err_and(|e| e.contains("$13=0")));
+}
+
+/// A relative program cuts from where the bit is, like the leveling reads it: the grid must cover that zone, not
+/// the one it would cut from X0 Y0.
+#[test]
+fn grid_of_a_relative_program_starts_at_the_bit() {
+    let mut a = pcb_app(&["G21G91", "G0Z-4", "G1Z-1.1F50", "G1X30"]);
+    a.wpos = Some([20.0, 20.0, 5.0]);
+    super::autolevel::start_grid(&mut a).unwrap();
+    let Some(super::autolevel::RunKind::Grid(g)) = a.probe_run.as_ref().map(|r| &r.kind) else {
+        panic!("no grid");
+    };
+    let m = a.settings.grid_margin;
+    assert!((g.origin[0] - (20.0 - m)).abs() < 1e-9, "{:?}", g.origin);
+    assert!(g.origin[1] < 20.0 && g.origin[1] > 19.0, "{:?}", g.origin);
+}
+
+/// The grid zero moves the frame by the first contact, which can be anywhere on the first descent: the end
+/// (`G0Z5` in the new frame) can go 5 mm over the start height, and the points 1.2 mm under the old -2. GRBL checks
+/// each target (ALARM:2), so the whole range is checked before the probing.
+#[test]
+fn grid_travel_check_covers_the_new_zero() {
+    // Work Z travel -18 .. 60.
+    let mut a = pcb_app(&PCB);
+    a.wpos = Some([0.0, 0.0, 57.0]);
+    let e = super::autolevel::start_grid(&mut a).unwrap_err();
+    assert!(e.contains("trop haute") && e.contains("Z55.0"), "{e}");
+    // Work Z travel -2.5 .. 75.5.
+    let mut a = pcb_app(&PCB);
+    a.wco.z = -75.5;
+    a.mpos = [100.0, 100.0, -65.5];
+    let e = super::autolevel::start_grid(&mut a).unwrap_err();
+    assert!(e.contains("Z"), "{e}");
+    // The flatness check sets no zero: its points stay above -2.
+    assert!(super::autolevel::start_flatness(&mut a).is_ok());
+}
+
+/// A program the leveling refuses (an arc) is refused before the probing: 10 minutes of grid, Z0 moved, then
+/// « Autonivelage impossible » at start.
+#[test]
+fn grid_is_refused_for_a_program_the_leveling_refuses() {
+    let mut a = pcb_app(&["G21G90", "G0Z1", "G1Z-0.1F50", "G2X10Y0I5J0"]);
+    let e = super::autolevel::start_grid(&mut a).unwrap_err();
+    assert!(e.contains("arc"), "{e}");
+    assert!(a.probe_run.is_none());
 }
 
 /// The map holds while the X/Y origin stays: a Z zero made with it must put Z0 at the reference surface, not on

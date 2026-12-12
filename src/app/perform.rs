@@ -15,7 +15,7 @@ use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
 
 use super::file_list::refresh_files;
-use super::job::{inch_report_text, limits_problem, load_file, toolpath_from_here, travel, z_top};
+use super::job::{inch_report_text, load_file, toolpath_from_here, travel, travel_warning, z_top};
 use super::publish::set_msg;
 use super::settings_view::{apply_settings, show_macros};
 use super::{App, Travel};
@@ -50,13 +50,14 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         check_mode: ui.get_check_mode(),
         probe_contact: ui.get_probe_contact(),
         // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
-        out_of_limits: !a.job_running && !limits_problem(a).is_empty(),
+        out_of_limits: out_of_limits(a, ui.get_job_suspended()),
         homed: a.homed,
         homing: a.homing,
         limit_alarm: a.limit_alarm,
         home_z: a.build_opt('H'),
         homing_off: a.grbl_settings.get(&22).is_some_and(|v| v.trim() == "0"),
         map_valid: autolevel::valid_map(a).is_some(),
+        origin_settling: origin_settling(a, Instant::now()),
     }
 }
 
@@ -75,6 +76,21 @@ pub(super) fn free_step(text: &str) -> Result<f64, String> {
         Ok(v) if actions::JOG_STEPS.contains(&v) => Ok(v),
         _ => Err(format!("Pas invalide : « {text} » (0.001 à 400 mm)")),
     }
+}
+
+/// Une ligne G-code saisie peut changer le repère, la broche, les unités (G20) ou le mode relatif (G91) : l'état
+/// modal est relu après, pour l'affichage et le contrôle du programme chargé.
+pub(super) fn rereads_modal(line: &str) -> bool {
+    !line.trim_start().starts_with('$')
+}
+
+/// « Aller à », « Z en haut » et les zéros envoient G90 ou G21 : l'état modal est relu après, sinon un G91 ou un G20
+/// cru à tort refuserait le lancement suivant.
+pub(super) fn action_rereads_modal(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Goto { .. } | Action::Zero { .. } | Action::SetWork { .. }
+    )
 }
 
 /// Un rapport d'état a jusqu'à 200 ms de retard : un jog envoyé depuis moins longtemps peut ne pas y paraître.
@@ -111,6 +127,41 @@ pub(super) fn jog_stop(a: &mut App, now: Instant) {
     }
 }
 
+/// Bouton PAUSE, touche Espace du web. GRBL prend `!` pendant un jog pour une annulation : 0x85 garde la position
+/// suivie et retire les jogs en file. Hors d'un jog sûr, `!` part aussi : un rapport d'état a jusqu'à 200 ms de
+/// retard, et un G0 parti après un jog court ignorerait 0x85. Au pire, un Hold:0 à reprendre.
+pub(super) fn pause(a: &mut App, now: Instant) {
+    if a.state == "Jog" || jog_recent(a, now) {
+        cancel_jog(a, now);
+    }
+    if a.state != "Jog" {
+        let _ = a.tx.send(Cmd::Pause);
+    }
+}
+
+/// Ligne de la console ou d'une macro : un `$J=` vise une cible que le pavé ne connaît pas (voir `jog_line`).
+pub(super) fn forget_pad_jog(a: &mut App, line: &str) {
+    if line.trim().to_ascii_uppercase().starts_with("$J=") {
+        a.jog_target = None;
+    }
+}
+
+/// `Ev::JogQueued` reçu à `now`. Un jog retenu dans la liaison part quand elle le lâche : le retard des rapports
+/// compte à partir de là.
+pub(super) fn jog_queued(a: &mut App, queued: bool, now: Instant) {
+    a.jog_in_link = queued;
+    if !queued && let Some((_, target)) = a.jog_target {
+        a.jog_target = Some((now, target));
+    }
+}
+
+/// Jog en attente dans la liaison, ou envoyé depuis trop peu de temps pour paraître dans le dernier rapport.
+fn jog_recent(a: &App, now: Instant) -> bool {
+    a.jog_in_link
+        || a.jog_target
+            .is_some_and(|(sent, _)| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
+}
+
 /// Rapport d'état `state` reçu à `now` : Idle, assez longtemps après une annulation, la position est de nouveau sûre.
 pub(super) fn jog_report(a: &mut App, state: &str, now: Instant) {
     let late = a
@@ -121,13 +172,24 @@ pub(super) fn jog_report(a: &mut App, state: &str, now: Instant) {
     }
 }
 
+/// Le programme sort de la course depuis le zéro actuel. Recalculé ici : l'avertissement affiché n'est rafraîchi
+/// qu'en fin de tick, après les demandes du web. En cours d'usinage, seule la reprise après un changement d'outil
+/// (`suspended`, nouveau zéro Z possible) en dépend, et seulement par la course.
+pub(super) fn out_of_limits(a: &App, suspended: bool) -> bool {
+    !travel_warning(a, suspended).is_empty()
+}
+
+/// Une ligne qui peut déplacer l'origine pièce (zéro, repère, console, macro) est partie il y a moins d'un rapport :
+/// le décalage (WCO) lu est peut-être encore l'ancien.
+pub(super) fn origin_settling(a: &App, now: Instant) -> bool {
+    a.origin_sent
+        .is_some_and(|sent| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
+}
+
 /// État vu par les garde-fous : un jog parti ou annulé depuis le dernier rapport compte comme un mouvement.
 pub(super) fn gate_state(a: &App, now: Instant) -> Kind {
     let kind = grbl::state_kind(&a.state);
-    let recent = a
-        .jog_target
-        .is_some_and(|(sent, _)| now.saturating_duration_since(sent) < JOG_REPORT_LAG);
-    if kind == Kind::Idle && (recent || a.jog_cancel.is_some()) {
+    if kind == Kind::Idle && (jog_recent(a, now) || a.jog_cancel.is_some()) {
         Kind::Moving
     } else {
         kind
@@ -141,6 +203,32 @@ fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
         resume::Raise::Machine(z_top(a))
     } else {
         resume::Raise::Work(prog_top.max(a.wpos.map_or(f32::MIN, |w| w[2])))
+    }
+}
+
+/// Remontée de la reprise à une ligne du programme `prog`. Sans origine Z, le plus haut du programme n'est pas sûr
+/// s'il se dégage en cotes machine : il passait au-dessus des brides à une hauteur que l'écran ne connaît pas.
+pub(super) fn resume_raise(a: &App, prog: &[String], prog_top: f32) -> Result<resume::Raise, String> {
+    if !a.homed[2]
+        && let Some(m) = gcode::machine_moves(prog).iter().find(|m| m.target[2].is_some())
+    {
+        return Err(format!(
+            "ligne {} : le programme se dégage en cotes machine ({}), hauteur sûre inconnue sans prise d'origine. Active et fais la prise d'origine.",
+            m.line + 1,
+            gcode::g_word(m.code)
+        ));
+    }
+    Ok(raise_z(a, prog_top))
+}
+
+/// Remontée de REPRENDRE après un changement d'outil. Sans origine Z, jamais sous la hauteur machine du M6 : le
+/// programme a pu s'y dégager en G53/G28, au-dessus du plus haut du programme. Le palpage du nouvel outil a pu
+/// déplacer le zéro pièce : les deux hauteurs se comparent en cotes machine, valables tant que GRBL n'a pas perdu sa
+/// position.
+pub(super) fn tool_change_raise(a: &App) -> resume::Raise {
+    match (raise_z(a, a.tp.max[2]), a.tool_change_z, a.wpos) {
+        (resume::Raise::Work(z), Some(m6_z), Some(w)) => resume::Raise::Machine((z + a.mpos[2] - w[2]).max(m6_z)),
+        (r, ..) => r,
     }
 }
 
@@ -170,22 +258,73 @@ pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Resul
     if !inch_report_text(&a.grbl_settings).is_empty() {
         return Err(INCH_MOVE.into());
     }
+    let jogging = a.state == "Jog" || a.jog_in_link;
+    if jogging && a.jog_target.is_none() {
+        return Err(OTHER_JOG.into());
+    }
     let now = Instant::now();
-    let from = a
-        .wpos
-        .map(|w| jog_from(w.map(f64::from), a.jog_target, a.state == "Jog", now));
-    let delta = match (travel(a), from) {
-        (Travel::Known(lo, hi), Some(f)) => actions::jog_deltas(dir, dist, f, lo, hi)?,
-        _ => dir.map(|d| f64::from(d) * dist),
+    let from = a.wpos.map(|w| jog_from(w.map(f64::from), a.jog_target, jogging, now));
+    let (delta, absolute) = match (travel(a), from) {
+        (Travel::Known(lo, hi), Some(f)) => (actions::jog_deltas(dir, dist, f, lo, hi)?, true),
+        _ => (dir.map(|d| f64::from(d) * dist), false),
     };
     a.jog_target = from.map(|f| (now, [0, 1, 2].map(|k| f[k] + delta[k])));
-    let mut s = String::from("$J=G91 G21");
-    for (name, d) in ["X", "Y", "Z"].iter().zip(delta) {
-        if d != 0.0 {
-            s += &format!(" {name}{d:.3}");
+    // Course connue : cible machine dans la course (G53), juste quel que soit le point d'où GRBL part. La course en
+    // repère pièce vient du même décalage : il s'annule.
+    let target = match (absolute, a.jog_target) {
+        (true, Some((_, t))) => Some([t[0] + a.wco.x, t[1] + a.wco.y, t[2] + a.wco.z]),
+        _ => None,
+    };
+    let mut s = String::from(if target.is_some() {
+        "$J=G53 G90 G21"
+    } else {
+        "$J=G91 G21"
+    });
+    for (k, name) in ["X", "Y", "Z"].iter().enumerate() {
+        if delta[k] != 0.0 {
+            let v = target.map_or(delta[k], |t| t[k]);
+            s += &format!(" {name}{v:.3}");
         }
     }
     Ok(s + &format!(" F{feed:.0}"))
+}
+
+const OTHER_JOG: &str = "Déplacement lancé depuis la console ou une macro en cours : attends sa fin";
+
+/// Un zéro Z qui ajoute la hauteur de la carte le dit.
+fn zero_note(ui: &AppWindow, a: &App, surface: f64) {
+    let note = autolevel::map_note(a, surface);
+    if !note.is_empty() {
+        set_msg(ui, &format!("Zéro Z réglé avec la {note}"), false);
+    }
+}
+
+/// Descente de PALPER Z, coupée au bas de la course : GRBL vérifie la cible du G38.2 avant de bouger, et une cible
+/// hors course donne ALARM:2 (reset et nouvelle prise d'origine).
+pub(super) fn probe_depth(a: &App) -> Result<f64, String> {
+    let depth = a.settings.depth;
+    let (Travel::Known(lo, _), Some(w)) = (travel(a), a.wpos) else {
+        return Ok(depth);
+    };
+    if !inch_report_text(&a.grbl_settings).is_empty() {
+        return Err(INCH_MOVE.into());
+    }
+    let room = (f64::from(w[2] - lo[2]) * 100.0).floor() / 100.0 - 0.01;
+    if room < 0.1 {
+        return Err("Fraise au bas de la course Z : remonte-la avant de palper".into());
+    }
+    Ok(depth.min(room))
+}
+
+/// Dégagement de PALPER Z, sous le haut de la course même si le contact a lieu dès le départ (le point de contact
+/// n'est connu qu'après l'envoi). Les pouces de `$13` sont refusés par `probe_depth`.
+pub(super) fn probe_retract(a: &App) -> f64 {
+    let retract = a.settings.retract;
+    let (Travel::Known(_, hi), Some(w)) = (travel(a), a.wpos) else {
+        return retract;
+    };
+    let room = (f64::from(hi[2] - w[2]) * 100.0).floor() / 100.0 - 0.01;
+    retract.min(room).max(0.0)
 }
 
 const INCH_MOVE: &str = "Positions rapportées en pouces ($13=1) : déplacement refusé. Remets $13=0 (console : $13=0).";
@@ -275,6 +414,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
     }
     actions::check(&action, &gate(ui, a))?;
     let label = actions::label(&action);
+    let moves_origin = matches!(
+        action,
+        Action::Zero { .. } | Action::SetWork { .. } | Action::Wcs { .. } | Action::Mdi { .. } | Action::Macro { .. }
+    );
+    let rereads = action_rereads_modal(&action);
     let tx = a.tx.clone();
     let send = |s: &str| {
         let _ = tx.send(Cmd::Send(s.to_string()));
@@ -296,16 +440,16 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 capped_feed(dx, dy, dz, feed, a.rates),
             )?);
         }
-        Action::JogStart { dx, dy, dz, feed } => {
+        Action::JogStart { dx, dy, dz, feed, hold } => {
             let feed = capped_feed(dx, dy, dz, feed, a.rates);
             let dist = cont_dist([dx, dy, dz], feed);
             send(&jog_line(a, [dx, dy, dz], dist, feed)?);
             if origin == Origin::Web {
-                a.jog_guard.start(Instant::now());
+                a.jog_guard.start(Instant::now(), hold);
             }
         }
-        Action::JogKeep => {
-            a.jog_guard.keep(Instant::now());
+        Action::JogKeep { hold } => {
+            a.jog_guard.keep(Instant::now(), hold);
             return Ok(());
         }
         Action::JogStop => jog_stop(a, Instant::now()),
@@ -315,7 +459,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send(if matches!(action, Action::Home) { "$H" } else { "$HZ" });
         }
         Action::Unlock => send("$X"),
-        Action::Zero { x, y, z } => send(&zero_line(a, x, y, z)?),
+        Action::Zero { x, y, z } => {
+            send(&zero_line(a, x, y, z)?);
+            if z {
+                zero_note(ui, a, autolevel::zero_surface(a, x, y)?);
+            }
+        }
         Action::SetWork { axis, value } => {
             let axis = axis.to_ascii_uppercase();
             if !matches!(axis, 'X' | 'Y' | 'Z') || !(-10000.0..=10000.0).contains(&value) {
@@ -327,6 +476,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 0.0
             };
             send(&set_origin_line(&format!("{axis}{}", fmt_num(value + surface))));
+            zero_note(ui, a, surface);
         }
         Action::Goto { to } => send(&goto_line(a, to)?),
         Action::Wcs { name } => {
@@ -351,12 +501,27 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send("$G");
         }
         Action::Probe => {
-            for l in a.settings.probe_lines_at(autolevel::surface_offset(a)?) {
+            if !inch_report_text(&a.grbl_settings).is_empty() {
+                return Err(INCH_MOVE.into());
+            }
+            let z = a.wpos.ok_or("Position de la fraise inconnue")?[2];
+            let depth = probe_depth(a)?;
+            let surface = autolevel::surface_offset(a)?;
+            a.probe_zero = Some((depth, surface));
+            for l in a
+                .settings
+                .probe_lines_at(surface, f64::from(z), depth, probe_retract(a))
+            {
                 send(&l);
             }
+            let note = autolevel::map_note(a, surface);
             set_msg(
                 ui,
-                &format!("Palpage Z en cours (plaque {} mm)…", fmt_num(a.settings.plate)),
+                &format!(
+                    "Palpage Z en cours (plaque {} mm{}{note})…",
+                    fmt_num(a.settings.plate),
+                    if note.is_empty() { "" } else { " ; " }
+                ),
                 false,
             );
         }
@@ -367,9 +532,9 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             }
             // Comme le bouton : sans attendre `Ev::Homing`.
             a.homing |= actions::starts_homing(&line);
+            forget_pad_jog(a, &line);
             send(&line);
-            // Repère changé ou broche : relire l'état modal ($G) pour l'affichage.
-            if ["G5", "M3", "M4", "M5"].iter().any(|p| line.starts_with(p)) {
+            if rereads_modal(&line) {
                 send("$G");
             }
         }
@@ -385,17 +550,20 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err(format!("Macro {known} : {e}"));
             }
             let homes = cmds.iter().any(|c| actions::starts_homing(c));
-            for c in cmds {
+            let cmds = cmds.clone();
+            for c in &cmds {
+                forget_pad_jog(a, c);
                 send(c);
+            }
+            if cmds.iter().any(|c| rereads_modal(c)) {
+                send("$G");
             }
             a.homing |= homes;
         }
         Action::Override { byte } => {
             let _ = tx.send(Cmd::Realtime(byte));
         }
-        Action::Pause => {
-            let _ = tx.send(Cmd::Pause);
-        }
+        Action::Pause => pause(a, Instant::now()),
         Action::Resume => {
             let _ = tx.send(Cmd::Resume);
         }
@@ -477,10 +645,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 Some(l) => l.source.iter().position(|&s| s as usize >= line),
                 None => Some(line),
             };
-            let raise = raise_z(a, tp.max[2]);
-            let (at, r) = at
-                .ok_or_else(|| "aucun déplacement avant".to_string())
-                .and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r)))
+            let (at, r) = resume_raise(a, prog, tp.max[2])
+                .and_then(|raise| {
+                    at.ok_or_else(|| "aucun déplacement avant".to_string())
+                        .map(|at| (at, raise))
+                })
+                .and_then(|(at, raise)| resume::build(prog, tp, at, raise).map(|r| (at, r)))
                 .map_err(|e| format!("Reprise impossible à la ligne {n} : {e}"))?;
             let after: Vec<u32> = match &lv {
                 Some(l) => l.source[at..].to_vec(),
@@ -497,7 +667,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             }
         }
         Action::ResumeToolChange => {
-            let raise = raise_z(a, a.tp.max[2]).line();
+            let raise = tool_change_raise(a).line();
             let _ = tx.send(Cmd::ResumeJob { raise });
         }
         Action::ProbeGrid { .. } | Action::CheckFlatness { .. } => {
@@ -583,6 +753,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             a.macros = macros;
             show_macros(ui, &a.macros);
         }
+    }
+    if moves_origin {
+        a.origin_sent = Some(Instant::now());
+    }
+    if rereads {
+        let _ = a.tx.send(Cmd::Send("$G".into()));
     }
     if origin == Origin::Web {
         set_msg(ui, &format!("Depuis le PC : {label}"), false);

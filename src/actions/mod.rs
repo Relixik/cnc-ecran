@@ -60,13 +60,19 @@ pub enum Action {
         step: f64,
         feed: f64,
     },
+    /// `hold`: drawn by the web page for each press, sent again with every renewal (see `JogGuard`).
     JogStart {
         dx: i8,
         dy: i8,
         dz: i8,
         feed: f64,
+        #[serde(default)]
+        hold: u64,
     },
-    JogKeep,
+    JogKeep {
+        #[serde(default)]
+        hold: u64,
+    },
     JogStop,
     Home,
     HomeZ,
@@ -177,6 +183,12 @@ fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
         if m.commands.iter().any(|c| c.trim().len() > LINE_MAX) {
             return Some(format!("{name} : commande de plus de {LINE_MAX} caractères"));
         }
+        if m.commands
+            .iter()
+            .any(|c| sets_volatile_offset(&clean_gcode_line(c).unwrap_or_default()))
+        {
+            return Some(format!("{name} : {VOLATILE_OFFSET}"));
+        }
     }
     None
 }
@@ -206,6 +218,8 @@ pub struct Gate {
     pub homing_off: bool,
     /// A height map holds for the current X/Y origin.
     pub map_valid: bool,
+    /// A line that may move the work origin left less than a report ago: the offset checked is maybe the old one.
+    pub origin_settling: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -215,17 +229,22 @@ pub const JOG_KEEP_TIMEOUT: Duration = Duration::from_millis(500);
 /// stops the machine instead of letting it run to the 8 s cap.
 #[derive(Default)]
 pub struct JogGuard {
-    last: Option<Instant>,
+    /// Last renewal, and the press (`hold`) it belongs to.
+    last: Option<(Instant, u64)>,
 }
 
 impl JogGuard {
-    pub fn start(&mut self, now: Instant) {
-        self.last = Some(now);
+    pub fn start(&mut self, now: Instant, hold: u64) {
+        self.last = Some((now, hold));
     }
 
-    pub fn keep(&mut self, now: Instant) {
-        if self.last.is_some() {
-            self.last = Some(now);
+    /// Only the press that armed the guard renews it: another browser still holding a finished jog would keep this
+    /// one alive.
+    pub fn keep(&mut self, now: Instant, hold: u64) {
+        if let Some((_, h)) = self.last
+            && h == hold
+        {
+            self.last = Some((now, h));
         }
     }
 
@@ -237,7 +256,7 @@ impl JogGuard {
     pub fn expired(&mut self, now: Instant) -> bool {
         let late = self
             .last
-            .is_some_and(|t| now.saturating_duration_since(t) > JOG_KEEP_TIMEOUT);
+            .is_some_and(|(t, _)| now.saturating_duration_since(t) > JOG_KEEP_TIMEOUT);
         if late {
             self.last = None;
         }
@@ -245,9 +264,13 @@ impl JogGuard {
     }
 }
 
+pub const ORIGIN_SETTLING: &str =
+    "Zéro ou commande tout juste envoyé : relance dans un instant, le contrôle de course attend le nouveau zéro";
+pub const RESUME_OUT_OF_LIMITS: &str = "Reprise impossible : depuis ce zéro Z, le programme sort de la course machine (outil plus long ?). Refais le zéro Z plus bas, sur la pièce";
 pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
 pub const DURING_TOOL_CHANGE: &str = "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y, ni changement de repère)";
 pub const NOT_HOMED: &str = "Prise d'origine pas faite : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Fais l'origine d'abord";
+pub const GOTO_NOT_HOMED: &str = "Prise d'origine pas faite : à la mise sous tension, GRBL reprend le zéro pièce de la dernière fois depuis un point quelconque. Fais l'origine d'abord";
 pub const HOMING_OFF: &str = "Prise d'origine désactivée ($22=0) : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Active-la ($22=1) et fais l'origine";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
@@ -268,7 +291,8 @@ fn jog_refusal(dir: [i8; 3], step: Option<f64>, feed: f64) -> Option<String> {
     if step.is_some_and(|s| !JOG_STEPS.contains(&s)) {
         return Some("Pas de déplacement invalide (0.001 à 400 mm)".into());
     }
-    (!(feed.is_finite() && feed > 0.0)).then(|| "Vitesse de déplacement invalide".into())
+    // La ligne de jog écrit F en entier : sous 1 mm/min, elle deviendrait F0 (error:22).
+    (!(feed.is_finite() && feed >= 1.0)).then(|| "Vitesse de déplacement invalide (1 mm/min au moins)".into())
 }
 
 /// Stays this far inside the travel: GRBL rounds the jog target and refuses (error:15) one a hair outside.
@@ -328,6 +352,16 @@ fn sets_z_origin(w: &[(u8, f64)]) -> bool {
     let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
     g(921) || g(431) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| c == b'Z'))
 }
+
+/// Sets an offset a GRBL reset clears (G92, G43.1); `$` lines are left to their own checks.
+fn sets_volatile_offset(clean: &str) -> bool {
+    !clean.starts_with('$')
+        && words(clean)
+            .iter()
+            .any(|&(c, v)| c == b'G' && matches!(code(v), 920 | 431))
+}
+
+pub const VOLATILE_OFFSET: &str = "G92 et G43.1 sont refusés : GRBL les efface sans prévenir à chaque redémarrage (STOP, reconnexion) et l'usinage suivant partirait d'un autre zéro ; un G49 dans un programme annulerait aussi G43.1 sans que le contrôle de course le voie. Fais tes zéros avec les boutons ZÉRO (G10 L20), gardés en mémoire.";
 
 pub const MAP_Z_ORIGIN: &str = "Carte de hauteurs active : fais le zéro Z avec ZÉRO Z ou PALPER Z, qui tiennent compte de la carte, ou efface la carte (Palpage › Autonivelage)";
 
@@ -415,6 +449,9 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
     if g.check_mode && writes_eeprom_in_check(&clean) {
         return Some(CHECK_MODE_EEPROM.into());
     }
+    if sets_volatile_offset(&clean) {
+        return Some(VOLATILE_OFFSET.into());
+    }
     None
 }
 
@@ -460,9 +497,11 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         Disconnect | Reset => ok(g.connected && !g.job_running),
         Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),
-        JogStart { dx, dy, dz, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
-        Jog { .. } | JogStart { .. } => ok(manual && matches!(g.state, Kind::Idle | Kind::Moving)),
-        JogKeep | JogStop | Stop => ok(g.connected),
+        JogStart { dx, dy, dz, feed, .. } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
+        Jog { .. } => ok(manual && matches!(g.state, Kind::Idle | Kind::Moving)),
+        // Un seul homme mort pour tous les navigateurs : un 2e jog continu en file prolongerait le 1er.
+        JogStart { .. } => ok(manual && idle),
+        JogKeep { .. } | JogStop | Stop => ok(g.connected),
         Override { byte } if !(0x90..=0x9D).contains(byte) => Err("Commande temps réel refusée".into()),
         Override { .. } => ok(g.connected),
         // GRBL accepts homing in alarm; the screen offers $HZ in that state.
@@ -474,22 +513,31 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
         Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
         Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(not_homed(g).into()),
+        Goto { to: self::Goto::Xy0 } if !g.homing_off && !(g.homed[0] && g.homed[1]) => Err(GOTO_NOT_HOMED.into()),
+        Goto { to: self::Goto::Z0 } if !g.homing_off && !g.homed[2] => Err(GOTO_NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
+        Probe if g.check_mode => Err("Impossible en mode test : GRBL ne palpe pas".into()),
         Probe => ok(manual && idle),
         Mdi { line } if let Some(e) = line_refusal(line, g) => Err(e),
         SpindleOff | Mdi { .. } => ok(manual),
         Pause | Resume => ok(g.connected),
         CheckMode => ok(g.connected && !g.job_running && (idle || g.check_mode)),
-        LoadFile { .. } | ReloadResume => ok(!g.job_running),
+        // Le chargement bloque le thread qui traite le relâchement d'un jog et l'homme mort du web.
+        LoadFile { .. } | ReloadResume | Surfacing => {
+            ok(!g.job_running && !matches!(g.state, Kind::Run | Kind::Moving))
+        }
         StartJob { .. } | ResumeAt { .. } if !g.job_loaded => Err("Aucun programme chargé".into()),
         StartJob { load } | ResumeAt { load, .. } if *load != g.load_id => {
             Err("Le programme chargé a changé : vérifie-le avant de lancer".into())
         }
+        StartJob { .. } | ResumeAt { .. } if g.origin_settling => Err(ORIGIN_SETTLING.into()),
         StartJob { .. } | ResumeAt { .. } if g.out_of_limits => Err(OUT_OF_LIMITS.into()),
         StartJob { .. } | ResumeAt { .. } if g.job_running => Err("Impossible pendant un usinage".into()),
         StartJob { .. } => ok(g.connected && (idle || g.check_mode) && !g.job_running),
         ResumeAt { .. } => ok(g.connected && idle && !g.job_running && !g.check_mode),
+        ResumeToolChange if g.origin_settling => Err(ORIGIN_SETTLING.into()),
+        ResumeToolChange if g.out_of_limits => Err(RESUME_OUT_OF_LIMITS.into()),
         ResumeToolChange => ok(g.job_suspended && idle),
         ProbeGrid { .. } | CheckFlatness { .. } if !g.job_loaded => Err(NO_PCB.into()),
         ProbeGrid { load } | CheckFlatness { load } if *load != g.load_id => {
@@ -502,7 +550,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
             Err("Impossible en mode test : GRBL ne palpe pas".into())
         }
         ProbeGrid { .. } | CheckFlatness { .. } => ok(g.connected && idle && !g.job_running),
-        SetLeveling { .. } | ClearMap | Surfacing => ok(!g.job_running),
+        SetLeveling { .. } | ClearMap => ok(!g.job_running),
         SetSetting { .. } => Ok(()),
         SetMacros { macros } => macros_refusal(macros).map_or(Ok(()), Err),
     }
@@ -524,7 +572,7 @@ pub fn label(action: &Action) -> String {
         Disconnect => "déconnexion".into(),
         Jog { dx, dy, dz, step, .. } => format!("déplacement {} de {step} mm", axes(*dx, *dy, *dz)),
         JogStart { dx, dy, dz, .. } => format!("déplacement continu {}", axes(*dx, *dy, *dz)),
-        JogKeep | JogStop => "fin du déplacement".into(),
+        JogKeep { .. } | JogStop => "fin du déplacement".into(),
         Home => "origine machine".into(),
         HomeZ => "origine Z".into(),
         Unlock => "déverrouillage".into(),

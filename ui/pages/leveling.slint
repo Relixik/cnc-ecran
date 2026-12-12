@@ -61,9 +61,9 @@ export component LevelingPage inherits HorizontalLayout {
             if root.level-run != "": Text { text: root.level-run; color: Pal.info; font-size: 18px; font-weight: 500; }
             Rectangle { }
             Caption { text: "1. PCB fixé, programme d'isolation chargé, zéros X/Y faits, zéro Z approximatif à la plaque"; wrap: word-wrap; }
-            Caption { text: "2. Pince sur le cuivre : CONTACT doit s'allumer quand la fraise touche le PCB"; wrap: word-wrap; }
+            Caption { text: "2. Pince sur le cuivre, hors de la zone palpée : CONTACT doit s'allumer quand la fraise touche le PCB"; wrap: word-wrap; }
             Caption { text: "3. La grille refait le zéro Z sur le cuivre au premier point (coin avant gauche), puis palpe le reste"; wrap: word-wrap; }
-            Caption { text: "4. Active l'autonivelage. Après un changement d'outil, palpe Z à la plaque n'importe où sur le PCB"; wrap: word-wrap; }
+            Caption { text: "4. Active l'autonivelage. Après un changement d'outil, palpe Z à la plaque au-dessus de la zone gravée"; wrap: word-wrap; }
         }
     }
     VerticalLayout {

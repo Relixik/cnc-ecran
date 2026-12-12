@@ -42,6 +42,9 @@ use job::load_resume;
 use publish::set_msg;
 use settings_view::{apply_settings, show_macros};
 
+/// Dernier palpage : quand, et Z machine du contact avec « zéro réglé », ou la raison de l'échec.
+type ProbeOutcome = (Instant, Result<(f64, bool), String>);
+
 pub(super) struct App {
     tx: Sender<Cmd>,
     connected: bool,
@@ -101,6 +104,13 @@ pub(super) struct App {
     prog_wcs: Vec<String>,
     /// Déplacements en cotes machine (G53, G28, G30) du programme chargé.
     prog_machine: Vec<gcode::MachineMove>,
+    /// Le programme chargé bouge avant de choisir ses unités, son mode absolu/relatif (`gcode::open_modes`).
+    prog_open_modes: (bool, bool),
+    /// GRBL en G20, en G91, lu avec `$G` (G21 et G90 tant qu'il n'est pas lu, comme après un reset).
+    grbl_inches: bool,
+    grbl_relative: bool,
+    /// Envoi de la dernière ligne qui peut déplacer l'origine pièce (voir `perform::origin_settling`).
+    origin_sent: Option<Instant>,
     /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
     wcs: String,
     /// Repère actif avant un redémarrage de GRBL, quand ce n'était pas G54 ; vidé quand l'utilisateur choisit un repère.
@@ -109,7 +119,15 @@ pub(super) struct App {
     resume_hint: Option<usize>,
     /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
     pending_resume: Option<(PathBuf, usize)>,
+    /// Empreinte du fichier de `pending_resume` ; `None` pour un point enregistré avant l'empreinte.
+    resume_hash: Option<u64>,
+    /// Empreinte du programme chargé (`job::text_hash`).
+    job_hash: u64,
     last_resume_save: (Instant, usize),
+    /// Ligne du M6 en attente (index à partir de 0) : point de reprise tant que l'usinage est suspendu.
+    tool_change_line: Option<usize>,
+    /// Z machine de la fraise quand le M6 a suspendu l'usinage : le programme était dégagé à cette hauteur.
+    tool_change_z: Option<f32>,
     /// Avertissement « hors limites » affiché sur la page Usinage.
     job_warning: String,
     /// Segment du parcours où se trouve la fraise pendant l'usinage.
@@ -139,6 +157,8 @@ pub(super) struct App {
     jog_guard: JogGuard,
     /// Dernier jog envoyé : quand, et sa cible en repère pièce (un jog suivant part de là, voir `jog_from`).
     jog_target: Option<(Instant, [f64; 3])>,
+    /// Un `$J=` attend dans la liaison (`Ev::JogQueued`).
+    jog_in_link: bool,
     /// Jog annulé, pas encore vu à l'arrêt : la position lue est périmée (voir `jog_report`).
     jog_cancel: Option<Instant>,
     /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
@@ -150,8 +170,14 @@ pub(super) struct App {
     pins: String,
     /// Historique affiché sur l'écran, le plus récent d'abord.
     history: Vec<history::Record>,
-    /// Dernier palpage : quand, et Z machine du contact ou la raison de l'échec.
-    probe: Option<(Instant, Result<f64, String>)>,
+    probe: Option<ProbeOutcome>,
+    /// PALPER Z envoyé et pas encore conclu : sa descente (coupée au bas de la course) et la hauteur de carte ajoutée
+    /// au zéro. Seul lui règle un zéro ; un G38 tapé en console ou dans une macro ne fait que toucher.
+    probe_zero: Option<(f64, f64)>,
+    /// Dernier décalage Z du repère rapporté, et sa valeur avant le dernier redémarrage de GRBL, jusqu'au premier
+    /// rapport qui suit (`autolevel::on_wco`).
+    last_wco_z: Option<f64>,
+    wco_z_at_reset: Option<f64>,
     /// Réglages GRBL lus avec `$$` (numéro → valeur), affichés en lecture sur la page Machine.
     grbl_settings: std::collections::BTreeMap<u32, String>,
     /// Axes dont la prise d'origine a été faite depuis la connexion : sans elle, les cotes machine (G53, course)
@@ -181,6 +207,7 @@ pub(super) enum Travel {
 
 impl App {
     pub fn new(tx: Sender<Cmd>, console: Rc<VecModel<ConsoleLine>>) -> Self {
+        let saved = load_resume();
         App {
             tx,
             connected: false,
@@ -228,11 +255,19 @@ impl App {
             cut_zone: None,
             prog_wcs: Vec::new(),
             prog_machine: Vec::new(),
+            prog_open_modes: (false, false),
+            grbl_inches: false,
+            grbl_relative: false,
+            origin_sent: None,
             wcs: String::new(),
             wcs_lost: String::new(),
             resume_hint: None,
-            pending_resume: load_resume(),
+            pending_resume: saved.as_ref().map(|(p, l, _)| (p.clone(), *l)),
+            resume_hash: saved.and_then(|(_, _, h)| h),
+            job_hash: 0,
             last_resume_save: (Instant::now(), usize::MAX),
+            tool_change_line: None,
+            tool_change_z: None,
             wpos: None,
             has_wco: false,
             travel: [None; 3],
@@ -247,6 +282,7 @@ impl App {
             history_rev: 0,
             jog_guard: JogGuard::default(),
             jog_target: None,
+            jog_in_link: false,
             jog_cancel: None,
             job_started_at: 0,
             stop_requested: false,
@@ -254,6 +290,9 @@ impl App {
             pins: String::new(),
             history: Vec::new(),
             probe: None,
+            probe_zero: None,
+            last_wco_z: None,
+            wco_z_at_reset: None,
             grbl_settings: std::collections::BTreeMap::new(),
             homed: [false; 3],
             homing: false,
