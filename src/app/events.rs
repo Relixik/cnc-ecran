@@ -99,6 +99,7 @@ pub(super) fn after_welcome(a: &mut App) {
     (a.grbl_inches, a.grbl_relative) = (false, false);
     a.has_wco = false;
     remember_lost_wcs(a);
+    autolevel::on_reset(a);
 }
 
 /// Réglage `$n` passé de `before` à `after` : côté d'origine ($23), sens d'un axe ($3), pas par mm ($100 à $102) ou
@@ -109,7 +110,25 @@ pub(super) fn drops_origin(n: u32, before: Option<&str>, after: &str) -> bool {
     matches!(n, 3 | 23 | 100..=102 | 130..=132) && before.is_some_and(|b| num(b) != num(after))
 }
 
+/// Fin d'un PALPER Z sans `[PRB]` : un reset (STOP) sort GRBL du palpage sans rien rapporter, et une ligne refusée,
+/// une alarme ou une déconnexion empêchent le G10. Le prochain `[PRB]` ne vient alors pas du bouton.
+pub(super) fn ends_probe(ev: &Ev) -> bool {
+    matches!(
+        ev,
+        Ev::Welcome | Ev::Disconnected(_) | Ev::LineRefused(_) | Ev::Error(_) | Ev::Alarm(_)
+    )
+}
+
 fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
+    // Après le traitement : ALARM:4/5 lit encore la descente du bouton.
+    let ends = ends_probe(&ev);
+    on_event_inner(ui, a, ev);
+    if ends {
+        a.probe_zero = None;
+    }
+}
+
+fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
     match ev {
         Ev::Connected(p) => {
             a.connected = true;
@@ -157,6 +176,9 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             if let Some(w) = st.wco {
                 a.wco = w;
                 a.has_wco = true;
+                if let Some(msg) = autolevel::on_wco(a, w.z) {
+                    set_msg(ui, &msg, true);
+                }
             }
             let (m, w) = match (st.mpos, st.wpos) {
                 (Some(m), _) => (m, m.sub(a.wco)),
@@ -243,17 +265,8 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_soft_limits_warning(soft_limits_text(&a.grbl_settings).into());
         }
         Ev::Probe(p, touched) => {
-            // Palpage de grille : les contacts vont dans la carte, pas dans « Dernier palpage ».
-            if !autolevel::on_probe(a, p, touched) {
-                a.probe = Some((
-                    Instant::now(),
-                    if touched { Ok(p[2]) } else { Err("aucun contact".into()) },
-                ));
-                if touched {
-                    set_msg(ui, "Palpage réussi : zéro Z réglé sur le dessus de la plaque", false);
-                } else {
-                    set_msg(ui, "Palpage : aucun contact", true);
-                }
+            if let Some((text, err)) = probe_result(a, p, touched) {
+                set_msg(ui, &text, err);
             }
         }
         Ev::Console { text, out } => {
@@ -287,11 +300,7 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
             // 4 et 5 : échecs de palpage (sonde déjà en contact, ou rien touché sur la descente).
             if (n == 4 || n == 5) && a.probe_run.is_none() {
-                let why = if n == 4 {
-                    "la sonde touchait déjà au départ".to_string()
-                } else {
-                    format!("aucun contact sur {} mm de descente", fmt_num(a.settings.depth))
-                };
+                let why = probe_alarm(a, n);
                 a.probe = Some((Instant::now(), Err(why)));
             }
             set_msg(ui, &grbl::alarm_text(n), true);
@@ -411,6 +420,49 @@ fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
             let result = if a.stop_requested { "arrêté" } else { "interrompu" };
             record_history(a, result, &why, Some(line + 1));
         }
+    }
+}
+
+/// Résultat d'un `[PRB]` hors palpage de grille (dont les contacts vont dans la carte) : message et erreur. « Zéro Z
+/// réglé » seulement pour PALPER Z, qui seul envoie le G10 L20.
+pub(super) fn probe_result(a: &mut App, p: [f64; 3], touched: bool) -> Option<(String, bool)> {
+    if autolevel::on_probe(a, p, touched) {
+        return None;
+    }
+    let zero = a.probe_zero.take();
+    a.probe = Some((
+        Instant::now(),
+        if touched {
+            Ok((p[2], zero.is_some()))
+        } else {
+            Err("aucun contact".into())
+        },
+    ));
+    Some(match (touched, zero) {
+        (true, Some((_, surface))) => {
+            let note = autolevel::map_note(a, surface);
+            (
+                format!(
+                    "Palpage réussi : zéro Z réglé sur le dessus de la plaque{}{note}",
+                    if note.is_empty() { "" } else { " ; " }
+                ),
+                false,
+            )
+        }
+        (true, None) => (
+            format!("Palpage : contact à Z machine {:.3}, zéro Z inchangé", p[2]),
+            false,
+        ),
+        (false, _) => ("Palpage : aucun contact".into(), true),
+    })
+}
+
+/// Raison d'un ALARM:4/5 hors grille ; la descente n'est connue que pour PALPER Z.
+pub(super) fn probe_alarm(a: &mut App, n: u32) -> String {
+    match (n, a.probe_zero.take()) {
+        (4, _) => "la sonde touchait déjà au départ".into(),
+        (_, Some((d, _))) => format!("aucun contact sur {} mm de descente", fmt_num(d)),
+        _ => "aucun contact sur la descente".into(),
     }
 }
 

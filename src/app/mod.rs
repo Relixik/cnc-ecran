@@ -42,6 +42,9 @@ use job::load_resume;
 use publish::set_msg;
 use settings_view::{apply_settings, show_macros};
 
+/// Dernier palpage : quand, et Z machine du contact avec « zéro réglé », ou la raison de l'échec.
+type ProbeOutcome = (Instant, Result<(f64, bool), String>);
+
 pub(super) struct App {
     tx: Sender<Cmd>,
     connected: bool,
@@ -159,8 +162,14 @@ pub(super) struct App {
     pins: String,
     /// Historique affiché sur l'écran, le plus récent d'abord.
     history: Vec<history::Record>,
-    /// Dernier palpage : quand, et Z machine du contact ou la raison de l'échec.
-    probe: Option<(Instant, Result<f64, String>)>,
+    probe: Option<ProbeOutcome>,
+    /// PALPER Z envoyé et pas encore conclu : sa descente (coupée au bas de la course) et la hauteur de carte ajoutée
+    /// au zéro. Seul lui règle un zéro ; un G38 tapé en console ou dans une macro ne fait que toucher.
+    probe_zero: Option<(f64, f64)>,
+    /// Dernier décalage Z du repère rapporté, et sa valeur avant le dernier redémarrage de GRBL, jusqu'au premier
+    /// rapport qui suit (`autolevel::on_wco`).
+    last_wco_z: Option<f64>,
+    wco_z_at_reset: Option<f64>,
     /// Réglages GRBL lus avec `$$` (numéro → valeur), affichés en lecture sur la page Machine.
     grbl_settings: std::collections::BTreeMap<u32, String>,
     /// Axes dont la prise d'origine a été faite depuis la connexion : sans elle, les cotes machine (G53, course)
@@ -268,6 +277,9 @@ impl App {
             pins: String::new(),
             history: Vec::new(),
             probe: None,
+            probe_zero: None,
+            last_wco_z: None,
+            wco_z_at_reset: None,
             grbl_settings: std::collections::BTreeMap::new(),
             homed: [false; 3],
             homing: false,

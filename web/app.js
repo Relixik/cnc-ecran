@@ -879,7 +879,7 @@ function levelPanel() {
     map,
     rowOf(toggle, button("Effacer la carte", confirmed("Effacer la carte de hauteurs ?", { action: "clear_map" }), (s) => !s.job_running && s.level.map_kind !== 0)),
     flat,
-    textOf("hint", "Pince sur le cuivre. La grille refait le zéro Z au premier point (coin avant gauche de la zone). Après un changement d'outil, palpe Z à la plaque n'importe où sur le PCB."),
+    textOf("hint", "Pince sur le cuivre, hors de la zone palpée. La grille refait le zéro Z au premier point (coin avant gauche de la zone). Après un changement d'outil, palpe Z à la plaque au-dessus de la zone gravée."),
   );
 }
 

@@ -15,7 +15,8 @@ use super::job::{
 };
 use super::perform::{
     JOG_SETTLING, cancel_jog, capped_feed, cont_dist, forget_pad_jog, free_step, gate_state, goto_line, jog_from,
-    jog_line, jog_queued, jog_report, jog_stop, pause, screen_command, set_origin_line, zero_line,
+    jog_line, jog_queued, jog_report, jog_stop, pause, probe_depth, probe_retract, screen_command, set_origin_line,
+    zero_line,
 };
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
@@ -88,11 +89,47 @@ fn jog_feed_is_capped_by_the_slowest_moving_axis() {
     );
 }
 
+/// Only PALPER Z sets a zero: a G38.2 typed in the console or in a macro just touches. Telling « zéro Z réglé »
+/// there would start the job on the old Z0.
+#[test]
+fn only_the_probe_button_reports_a_zero() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let (text, err) = super::events::probe_result(&mut a, [100.0, 100.0, -15.0], true).unwrap();
+    assert!(!text.contains("zéro Z réglé") && !err, "{text}");
+    assert!(!probe_summary(a.probe.as_ref()).0.contains("Z0 réglé"));
+    a.probe_zero = Some((6.0, 0.0));
+    let (text, _) = super::events::probe_result(&mut a, [100.0, 100.0, -15.0], true).unwrap();
+    assert!(text.contains("zéro Z réglé"), "{text}");
+    assert!(probe_summary(a.probe.as_ref()).0.contains("Z0 réglé"));
+    // The descent of the miss message is the button's, and only for the button.
+    a.probe_zero = Some((6.0, 0.0));
+    assert!(super::events::probe_alarm(&mut a, 5).contains("6 mm"));
+    assert!(!super::events::probe_alarm(&mut a, 5).contains("mm"));
+}
+
+/// A STOP during the descent resets GRBL out of the probe without `[PRB]`: the button's run must end there too, or
+/// a later G38.2 typed in the console would report « zéro Z réglé » with no G10 sent.
+#[test]
+fn a_probe_run_ends_on_reset_alarm_refusal_or_disconnect() {
+    use crate::machine::link::Ev;
+    for ev in [
+        Ev::Welcome,
+        Ev::Disconnected(None),
+        Ev::LineRefused(String::new()),
+        Ev::Error(9),
+        Ev::Alarm(3),
+    ] {
+        assert!(super::events::ends_probe(&ev));
+    }
+    assert!(!super::events::ends_probe(&Ev::Probe([0.0; 3], true)));
+    assert!(!super::events::ends_probe(&Ev::Homing(false)));
+}
+
 #[test]
 fn probe_summary_tells_contact_from_miss() {
     let at = Instant::now();
     assert_eq!(probe_summary(None).1, 0);
-    assert_eq!(probe_summary(Some(&(at, Ok(-42.135)))).1, 1);
+    assert_eq!(probe_summary(Some(&(at, Ok((-42.135, true))))).1, 1);
     let (text, kind) = probe_summary(Some(&(at, Err("aucun contact sur 10 mm de descente".into()))));
     assert_eq!(kind, 2);
     assert!(
@@ -598,6 +635,42 @@ fn jogs_are_refused_while_positions_come_in_inches() {
     assert!(e.contains("$13=0"), "{e}");
 }
 
+/// GRBL checks the G38.2 target against the soft limits before moving: past the bottom of the travel it raises
+/// ALARM:2 (reset, homing again) even with the plate 5 mm under the bit. The descent stops at the travel.
+#[test]
+fn probe_descent_stops_at_the_bottom_of_the_travel() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(probe_depth(&a), Ok(a.settings.depth));
+    let Travel::Known(lo, _) = super::job::travel(&a) else {
+        panic!("travel unknown");
+    };
+    a.wpos = Some([100.0, 100.0, lo[2] + 6.0]);
+    let d = probe_depth(&a).unwrap();
+    assert!(d < 6.0 && d > 5.9, "{d}");
+    a.wpos = Some([100.0, 100.0, lo[2]]);
+    assert!(probe_depth(&a).is_err());
+    // The cut reads the position: in inches it would be wrong.
+    a.wpos = Some([100.0, 100.0, -10.0]);
+    a.grbl_settings.insert(13, "1".into());
+    assert!(probe_depth(&a).is_err_and(|e| e.contains("$13=0")));
+}
+
+/// The retract after the contact goes up from a point under the start: capped so that even a contact right at the
+/// start stays under the top of the travel (ALARM:2, or the Z motor against its stop).
+#[test]
+fn probe_retract_stays_under_the_top_of_the_travel() {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(probe_retract(&a), a.settings.retract);
+    let Travel::Known(_, hi) = super::job::travel(&a) else {
+        panic!("travel unknown");
+    };
+    a.wpos = Some([100.0, 100.0, hi[2] - 1.0]);
+    let r = probe_retract(&a);
+    assert!(r < 1.0 && r > 0.9, "{r}");
+    a.wpos = Some([100.0, 100.0, hi[2]]);
+    assert_eq!(probe_retract(&a), 0.0);
+}
+
 /// The last report can still say Idle up to 230 ms after a jog left: an action that needs the machine at rest
 /// (a tool-change resume, a zero) waits for it.
 #[test]
@@ -810,6 +883,127 @@ fn mapped_app(wpos: [f32; 3]) -> App {
         time: 0,
     });
     a
+}
+
+/// A Z zero under a map adds h: the message says so, with the map's age, or an old map of another PCB clamped at
+/// the same place shifts the zero unseen.
+#[test]
+fn a_z_zero_under_a_map_shows_the_height_added() {
+    let a = mapped_app([6.0, 0.0, 0.0]);
+    let note = super::autolevel::map_note(&a, 0.07);
+    assert!(note.contains("+0.070 mm") && note.contains("carte"), "{note}");
+    assert_eq!(super::autolevel::map_note(&a, 0.0), "");
+    // PALPER Z: the result replaces the « en cours » message, so it says it too.
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    a.probe_zero = Some((6.0, 0.07));
+    let (text, _) = super::events::probe_result(&mut a, [106.0, 50.0, -30.0], true).unwrap();
+    assert!(text.contains("+0.070 mm"), "{text}");
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    a.map = None;
+    assert_eq!(super::autolevel::map_note(&a, 0.07), "");
+}
+
+/// A reset clears G92 and G43.1: a grid zeroed under them leaves Z0 off the map's frame by their value, with the
+/// X/Y origin unchanged. A work offset Z that moved across a reset drops the map.
+#[test]
+fn a_z_offset_lost_in_a_reset_drops_the_map() {
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    assert!(super::autolevel::on_wco(&mut a, -40.0).is_none());
+    super::autolevel::on_reset(&mut a);
+    assert!(super::autolevel::on_wco(&mut a, -40.0).is_none(), "same offset");
+    assert!(a.map.is_some());
+    super::autolevel::on_reset(&mut a);
+    let msg = super::autolevel::on_wco(&mut a, -25.0).unwrap();
+    assert!(msg.contains("15.000"), "{msg}");
+    assert!(a.map.is_none() && !a.level_on);
+    // Only right after a reset: a Z zero moves the offset on purpose.
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    super::autolevel::on_wco(&mut a, -40.0);
+    assert!(super::autolevel::on_wco(&mut a, -25.0).is_none());
+    assert!(a.map.is_some());
+}
+
+/// Off the map, h is unknown: a Z zero there would put Z0 off the map's frame by h, so it is refused.
+#[test]
+fn a_z_zero_off_the_map_is_refused() {
+    let a = mapped_app([50.0, 50.0, 0.0]);
+    assert!(super::autolevel::surface_offset(&a).is_err_and(|e| e.contains("hors de la carte")));
+    assert!(zero_line(&a, false, false, true).is_err());
+    // A zero of X/Y moves the origin: the map no longer holds, nothing to refuse.
+    assert!(zero_line(&a, true, true, true).is_ok());
+}
+
+/// A PCB program loaded, its work zero at machine X100 Y100 Z-60, the bit at work X0 Y0 Z10.
+fn pcb_app(lines: &[&str]) -> App {
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -50.0]);
+    a.wco = crate::machine::grbl::Pos {
+        x: 100.0,
+        y: 100.0,
+        z: -60.0,
+    };
+    a.wpos = Some([0.0, 0.0, 10.0]);
+    let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    a.cut_zone = crate::job::gcode::cut_bounds(&lines, [0.0, 0.0, 10.0]);
+    a.job = Some(("pcb.nc".into(), lines));
+    a
+}
+
+const PCB: [&str; 4] = ["G21G90", "G0Z1", "G1Z-0.1F50", "G1X10Y10"];
+
+/// With `$13=1` the bit height comes in inches: 50 mm reads 1.97, under the safe height, and the program would
+/// start with a rapid down to Z5.
+#[test]
+fn probing_is_refused_while_grbl_reports_inches() {
+    let mut a = pcb_app(&PCB);
+    assert!(super::autolevel::start_grid(&mut a).is_ok());
+    a.grbl_settings.insert(13, "1".into());
+    assert!(super::autolevel::start_grid(&mut a).is_err_and(|e| e.contains("$13=0")));
+    assert!(super::autolevel::start_flatness(&mut a).is_err_and(|e| e.contains("$13=0")));
+}
+
+/// A relative program cuts from where the bit is, like the leveling reads it: the grid must cover that zone, not
+/// the one it would cut from X0 Y0.
+#[test]
+fn grid_of_a_relative_program_starts_at_the_bit() {
+    let mut a = pcb_app(&["G21G91", "G0Z-4", "G1Z-1.1F50", "G1X30"]);
+    a.wpos = Some([20.0, 20.0, 5.0]);
+    super::autolevel::start_grid(&mut a).unwrap();
+    let Some(super::autolevel::RunKind::Grid(g)) = a.probe_run.as_ref().map(|r| &r.kind) else {
+        panic!("no grid");
+    };
+    let m = a.settings.grid_margin;
+    assert!((g.origin[0] - (20.0 - m)).abs() < 1e-9, "{:?}", g.origin);
+    assert!(g.origin[1] < 20.0 && g.origin[1] > 19.0, "{:?}", g.origin);
+}
+
+/// The grid zero moves the frame by the first contact, which can be anywhere on the first descent: the end
+/// (`G0Z5` in the new frame) can go 5 mm over the start height, and the points 1.2 mm under the old -2. GRBL checks
+/// each target (ALARM:2), so the whole range is checked before the probing.
+#[test]
+fn grid_travel_check_covers_the_new_zero() {
+    // Work Z travel -18 .. 60.
+    let mut a = pcb_app(&PCB);
+    a.wpos = Some([0.0, 0.0, 57.0]);
+    let e = super::autolevel::start_grid(&mut a).unwrap_err();
+    assert!(e.contains("trop haute") && e.contains("Z55.0"), "{e}");
+    // Work Z travel -2.5 .. 75.5.
+    let mut a = pcb_app(&PCB);
+    a.wco.z = -75.5;
+    a.mpos = [100.0, 100.0, -65.5];
+    let e = super::autolevel::start_grid(&mut a).unwrap_err();
+    assert!(e.contains("Z"), "{e}");
+    // The flatness check sets no zero: its points stay above -2.
+    assert!(super::autolevel::start_flatness(&mut a).is_ok());
+}
+
+/// A program the leveling refuses (an arc) is refused before the probing: 10 minutes of grid, Z0 moved, then
+/// « Autonivelage impossible » at start.
+#[test]
+fn grid_is_refused_for_a_program_the_leveling_refuses() {
+    let mut a = pcb_app(&["G21G90", "G0Z1", "G1Z-0.1F50", "G2X10Y0I5J0"]);
+    let e = super::autolevel::start_grid(&mut a).unwrap_err();
+    assert!(e.contains("arc"), "{e}");
+    assert!(a.probe_run.is_none());
 }
 
 /// The map holds while the X/Y origin stays: a Z zero made with it must put Z0 at the reference surface, not on

@@ -339,9 +339,10 @@ pub fn wcs_used(lines: &[String]) -> Vec<String> {
     used
 }
 
-/// X/Y bounds (min, max) of the cutting moves (below Z0) of a program, in mm.
-pub fn cut_bounds(lines: &[String]) -> Option<([f64; 2], [f64; 2])> {
-    let mut t = Tracker::new([0.0; 3]);
+/// X/Y bounds (min, max) of the cutting moves (below Z0) of a program started from `start` (work, mm): a G91
+/// program cuts from where the bit is.
+pub fn cut_bounds(lines: &[String], start: [f64; 3]) -> Option<([f64; 2], [f64; 2])> {
+    let mut t = Tracker::new(start);
     let mut b: Option<([f64; 2], [f64; 2])> = None;
     for l in lines {
         let Some(m) = t.step(l) else { continue };
@@ -437,8 +438,8 @@ mod tests {
             "G0Z5",
             "X90Y90",
         ]);
-        assert_eq!(cut_bounds(&l), Some(([10.0, 10.0], [30.0, 20.0])));
-        assert_eq!(cut_bounds(&lines(&["G0Z5", "X10"])), None);
+        assert_eq!(cut_bounds(&l, [0.0; 3]), Some(([10.0, 10.0], [30.0, 20.0])));
+        assert_eq!(cut_bounds(&lines(&["G0Z5", "X10"]), [0.0; 3]), None);
     }
 
     #[test]

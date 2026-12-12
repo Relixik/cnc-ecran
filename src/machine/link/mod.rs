@@ -254,6 +254,9 @@ struct Worker {
     limit_lock: bool,
     /// Réponses encore attendues pour les lignes en vol lors de la dernière alarme.
     stale: usize,
+    /// ALARM:4/5 : GRBL garde G38.x et le G91 de la séquence abandonnée (`gcode.c`) ; le `$X` ou `$H` suivant (qui
+    /// lèvent l'alarme sans toucher à l'état modal) remet G90 G80.
+    probe_modal: bool,
     /// Dernier rapport d'état : republié en « Alarm » sur une alarme, faute de rapport après ALARM:1/2.
     last_status: Option<Status>,
     /// Un reset est parti : GRBL vide son tampon au début du reset puis exécute ce qui suit, alors qu'on oublie
@@ -332,6 +335,7 @@ impl Worker {
             jog_shown: false,
             limit_lock: false,
             stale: 0,
+            probe_modal: false,
             last_status: None,
             welcome_wait: false,
             reset_at: None,
@@ -429,7 +433,13 @@ impl Worker {
                 } else {
                     // Nettoyée comme GRBL le fait (espaces, commentaires, majuscules) : un long commentaire
                     // déborderait son tampon de réception quand il ne lit pas (Hold). Un commentaire seul n'envoie rien.
-                    self.user_q.extend(grbl::clean_gcode_line(&line));
+                    let clean = grbl::clean_gcode_line(&line);
+                    let unlock = clean.as_deref().is_some_and(|l| l == "$X" || l.starts_with("$H"));
+                    self.user_q.extend(clean);
+                    if unlock && std::mem::take(&mut self.probe_modal) {
+                        // `$G` relu après : celui de l'alarme a montré le G91 que G90G80 efface.
+                        self.user_q.extend(["G90G80".into(), "$G".into()]);
+                    }
                 }
                 self.publish_homing(true);
             }
@@ -568,6 +578,7 @@ impl Worker {
         self.homing_shown = false;
         self.limit_lock = false;
         self.stale = 0;
+        self.probe_modal = false;
         self.last_status = None;
         self.welcome_wait = false;
         self.reset_at = None;
@@ -912,6 +923,8 @@ impl Worker {
             }
             Line::Alarm(n) => {
                 self.limit_lock |= matches!(n, 1 | 2);
+                // Les autres alarmes passent par un reset, qui remet l'état modal par défaut.
+                self.probe_modal = matches!(n, 4 | 5);
                 // Prise d'origine ratée ou arrêtée : GRBL répond `ok` au `$H` puis redémarre (`limits.c`).
                 if (6..=10).contains(&n) {
                     self.await_reboot();
@@ -1002,6 +1015,7 @@ impl Worker {
                 self.eeprom_wait = false;
                 self.limit_lock = false;
                 self.stale = 0;
+                self.probe_modal = false;
                 self.stopping = None;
                 self.welcome_wait = false;
                 self.watched = true;

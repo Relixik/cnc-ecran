@@ -517,6 +517,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Goto { to: self::Goto::Z0 } if !g.homing_off && !g.homed[2] => Err(GOTO_NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
+        Probe if g.check_mode => Err("Impossible en mode test : GRBL ne palpe pas".into()),
         Probe => ok(manual && idle),
         Mdi { line } if let Some(e) = line_refusal(line, g) => Err(e),
         SpindleOff | Mdi { .. } => ok(manual),

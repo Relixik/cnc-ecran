@@ -1,7 +1,6 @@
 //! Messages à l'écran et état publié pour le web.
 
 use std::path::PathBuf;
-use std::time::Instant;
 
 use slint::SharedString;
 
@@ -42,14 +41,18 @@ pub(super) fn connected_msg(
 }
 
 /// Encadré « Dernier palpage » : texte, et 0 aucun, 1 réussi, 2 échec.
-pub(super) fn probe_summary(probe: Option<&(Instant, Result<f64, String>)>) -> (String, i32) {
+pub(super) fn probe_summary(probe: Option<&super::ProbeOutcome>) -> (String, i32) {
     match probe {
         None => ("Aucun palpage depuis le démarrage".into(), 0),
         Some((at, r)) => {
             let ago = fmt_ago(at.elapsed().as_secs());
             match r {
-                Ok(z) => (
+                Ok((z, true)) => (
                     format!("Réussi {ago} : contact à Z machine {z:.3}, Z0 réglé sur le dessus de la pièce"),
+                    1,
+                ),
+                Ok((z, false)) => (
+                    format!("Contact {ago} à Z machine {z:.3} (palpage manuel) : le zéro Z n'a pas changé"),
                     1,
                 ),
                 Err(why) => (format!("Échec {ago} : {why}. Le zéro Z n'a pas changé."), 2),

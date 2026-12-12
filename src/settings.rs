@@ -29,7 +29,7 @@ pub fn range(field: SettingField) -> (f64, f64) {
     match field {
         SettingField::Plate => (0.0, 100.0),
         SettingField::Depth => (0.5, 100.0),
-        SettingField::Feed => (1.0, 1000.0),
+        SettingField::Feed => (1.0, 100.0),
         SettingField::Retract => (0.0, 50.0),
         SettingField::Spindle => (0.0, 30000.0),
         SettingField::GridStep => (3.0, 10.0),
@@ -200,9 +200,6 @@ impl Settings {
         std::fs::write(Self::path(dir), text)
     }
 
-    /// Séquence de palpage Z, identique au mode « WCS » de CNCjs :
-    /// descente relative jusqu'au contact, le dessus de la plaque devient Z = épaisseur
-    /// dans le repère actif, puis dégagement.
     pub fn surfacing(&self) -> crate::surfacing::Surfacing {
         crate::surfacing::Surfacing {
             x: self.surf_x,
@@ -216,15 +213,20 @@ impl Settings {
         }
     }
 
-    /// `surface` : Z pièce de la surface sous la plaque (0, ou la hauteur de la carte d'autonivelage).
-    pub fn probe_lines_at(&self, surface: f64) -> Vec<String> {
+    /// Séquence de palpage Z, identique au mode « WCS » de CNCjs :
+    /// descente relative jusqu'au contact, le dessus de la plaque devient Z = épaisseur
+    /// dans le repère actif, puis dégagement.
+    /// `surface` : Z pièce de la surface sous la plaque (0, ou la hauteur de la carte d'autonivelage) ;
+    /// `depth` : descente maximale, coupée au bas de la course ; `retract` : dégagement, coupé au haut. G94 : en G93
+    /// (laissé par un programme pendant un M6), GRBL lirait F comme un temps inverse et descendrait bien plus vite.
+    pub fn probe_lines_at(&self, surface: f64, depth: f64, retract: f64) -> Vec<String> {
         vec![
-            "G21 G91".into(),
-            format!("G38.2 Z-{} F{}", fmt_num(self.depth), fmt_num(self.feed)),
+            "G21 G91 G94".into(),
+            format!("G38.2 Z-{} F{}", fmt_num(depth), fmt_num(self.feed)),
             "G90".into(),
             format!("G10 L20 P0 Z{}", fmt_num(self.plate + surface)),
             "G91".into(),
-            format!("G0 Z{}", fmt_num(self.retract)),
+            format!("G0 Z{}", fmt_num(retract)),
             "G90".into(),
         ]
     }
@@ -301,9 +303,9 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            s.probe_lines_at(0.0),
+            s.probe_lines_at(0.0, s.depth, s.retract),
             [
-                "G21 G91",
+                "G21 G91 G94",
                 "G38.2 Z-10 F20",
                 "G90",
                 "G10 L20 P0 Z15.35",
@@ -312,7 +314,7 @@ mod tests {
                 "G90"
             ]
         );
-        assert_eq!(s.probe_lines_at(-0.05)[3], "G10 L20 P0 Z15.3");
+        assert_eq!(s.probe_lines_at(-0.05, s.depth, s.retract)[3], "G10 L20 P0 Z15.3");
     }
 
     #[test]
@@ -384,6 +386,13 @@ mod tests {
         assert_eq!((s.feed, s.depth, s.grid_step, s.retract), (20.0, 10.0, 5.0, 4.0));
         assert_eq!(s.plate, 15.35);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// GRBL sets the zero where the axis stopped, past the contact by v²/(2·$122): 1.4 mm at 1000 mm/min with
+    /// $122=100, 0.014 mm at 100.
+    #[test]
+    fn probe_feed_stays_slow_enough_for_the_zero() {
+        assert_eq!(range(SettingField::Feed), (1.0, 100.0));
     }
 
     /// The router has its own switch: without a relay on GRBL's spindle output, the spindle panel controls nothing.

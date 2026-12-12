@@ -153,6 +153,7 @@ pub(super) fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
 pub(super) fn toolpath_from_here(a: &mut App) {
     if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
         a.tp = toolpath::parse_from(lines, w);
+        a.cut_zone = gcode::cut_bounds(lines, w.map(f64::from));
         a.est = a.tp.remaining_times(a.rates, a.accel);
         a.renderer.invalidate();
         a.path_dirty = true;
@@ -410,7 +411,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(a.rates, a.accel);
     (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
-    a.cut_zone = gcode::cut_bounds(&lines);
+    a.cut_zone = gcode::cut_bounds(&lines, a.wpos.unwrap_or_default().map(f64::from));
     a.prog_wcs = gcode::wcs_used(&lines);
     a.prog_machine = gcode::machine_moves(&lines);
     a.prog_open_modes = gcode::open_modes(&lines);

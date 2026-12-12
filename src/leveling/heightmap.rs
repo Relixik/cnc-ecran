@@ -27,6 +27,8 @@ pub struct ProbeParams {
     pub safe: f64,
     /// Rise after each contact, before moving to the next point.
     pub clear: f64,
+    /// Rise of the flatness check instead: its points are a whole zone apart, on a board that may not be flat.
+    pub hop: f64,
     /// The probe goes down to work Z -depth at most.
     pub depth: f64,
     pub fast: f64,
@@ -38,6 +40,7 @@ impl Default for ProbeParams {
         ProbeParams {
             safe: 5.0,
             clear: 1.0,
+            hop: 5.0,
             depth: 2.0,
             fast: 50.0,
             slow: 20.0,
@@ -111,7 +114,8 @@ impl Grid {
 /// G-code probing `points` (work X/Y) from the current height `start_z`. `zero_first`: Z0 is set on the
 /// surface at the first point (the reference). Every point prints `TOUCHES` `[PRB]` lines.
 pub fn probe_program(points: &[[f64; 2]], p: &ProbeParams, start_z: f64, zero_first: bool) -> Vec<String> {
-    let mut out = vec!["G21G90".to_string()];
+    // G94: in G93 left by a program (M6), GRBL would read F as an inverse time.
+    let mut out = vec!["G21G90G94".to_string()];
     if start_z < p.safe {
         out.push(format!("G0Z{}", fmt_num(p.safe)));
     }
@@ -130,7 +134,8 @@ pub fn probe_program(points: &[[f64; 2]], p: &ProbeParams, start_z: f64, zero_fi
         if k == 0 && zero_first {
             out.push("G10L20P0Z0".into());
         }
-        out.push(format!("G91G0Z{}", fmt_num(p.clear)));
+        let rise = if zero_first { p.clear } else { p.hop };
+        out.push(format!("G91G0Z{}", fmt_num(rise)));
         out.push("G90".into());
     }
     out.push("G0Z5".into());
@@ -300,7 +305,7 @@ mod tests {
         assert_eq!(
             prog,
             [
-                "G21G90",
+                "G21G90G94",
                 "G0Z5",
                 "G0X0Y0",
                 "G38.2Z-2F50",
@@ -325,13 +330,13 @@ mod tests {
         assert_eq!(
             check,
             [
-                "G21G90",
+                "G21G90G94",
                 "G0X0Y0",
                 "G38.2Z-2F50",
                 "G91G0Z0.3",
                 "G38.2Z-0.6F20",
                 "G90",
-                "G91G0Z1",
+                "G91G0Z5",
                 "G90",
                 "G0Z5"
             ]
@@ -340,7 +345,18 @@ mod tests {
         let check = probe_program(&[[0.0, 0.0], [5.0, 0.0]], &p, 10.0, false);
         assert_eq!(check.iter().filter(|l| l.starts_with("G38.2Z-2F")).count(), 2);
         let low = probe_program(&[[0.0, 0.0]], &p, 3.0, true);
-        assert_eq!(low[..3], ["G21G90", "G0Z5", "G0X0Y0"]);
+        assert_eq!(low[..3], ["G21G90G94", "G0Z5", "G0X0Y0"]);
+    }
+
+    /// The flatness check looks for a board that is not flat, its points a whole zone apart: 1 mm over the last
+    /// contact would cross a corner 1.5 mm higher in a rapid.
+    #[test]
+    fn flatness_check_rises_5_mm_between_points() {
+        let p = ProbeParams::default();
+        let check = probe_program(&[[0.0, 0.0], [100.0, 0.0]], &p, 10.0, false);
+        let xy = check.iter().rposition(|l| l == "G0X100Y0").unwrap();
+        assert_eq!(check[xy - 2..xy], ["G91G0Z5", "G90"]);
+        assert!(!check.contains(&"G91G0Z1".to_string()), "{check:?}");
     }
 
     /// Contacts of a tilted surface z = 0.01 x + 0.02 y, probed under the work offset (100, 50).

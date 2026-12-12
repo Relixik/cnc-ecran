@@ -232,7 +232,7 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 2. **Tableau** → **Z EN HAUT**, change la fraise.
 3. **Palpage** → refais le **zéro Z** avec la plaque (la nouvelle fraise n'a pas la même longueur).
    **Ne refais pas le zéro X/Y.** Avec l'autonivelage actif, pose la plaque n'importe où
-   sur le PCB : l'écran tient compte de la carte (voir section 9).
+   au-dessus de la zone gravée : l'écran tient compte de la carte (voir section 9).
 4. Retire la plaque, **rallume la défonceuse**, puis **Usinage** → **REPRENDRE** →
    **CONFIRMER** (second appui : il confirme que la fraise tourne ; sur le PC, une question
    le demande). L'écran remonte d'abord Z en haut de la course (sans prise d'origine : au
@@ -288,6 +288,7 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
 | « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |
+| « Carte d'autonivelage effacée : au redémarrage de GRBL, le zéro Z a bougé » | Un G92 ou G43.1 tapé avant la grille a été perdu au redémarrage (STOP, RESET, reconnexion) : refais le zéro Z puis la grille. |
 | « Autonivelage impossible, ligne N … arc (G2/G3) » | Le programme contient des arcs : exporte-le en lignes droites (FlatCAM le fait par défaut). |
 | L'écran ne se connecte pas | Câble USB de la CNC ; **Machine → ACTUALISER → CONNECTER**. |
 | Le dessin sort du cadre gris | Mauvais zéro, ou origine du programme différente de celle prévue en FAO. |
@@ -381,8 +382,10 @@ directement, sans plaque. Pour le bois ou le plastique, on surface la pièce à 
 1. PCB bridé à plat, programme d'isolation chargé (**Fichiers → CHARGER**).
 2. **PRISE D'ORIGINE**, **ZÉRO XY** au coin du PCB, puis **zéro Z approximatif** à la plaque
    comme d'habitude.
-3. Pince sur le **cuivre** du PCB. Page **Palpage → AUTONIVELAGE PCB ›** : le voyant
-   **CONTACT** doit s'allumer quand tu touches le cuivre avec la fraise.
+3. Pince sur le **cuivre** du PCB, **hors du rectangle de la zone affichée** : entre deux
+   points, la fraise passe à 1 mm au-dessus du cuivre et arracherait une pince posée dedans.
+   Page **Palpage → AUTONIVELAGE PCB ›** : le voyant **CONTACT** doit s'allumer quand tu
+   touches le cuivre avec la fraise.
 
 ### Palper la grille
 
@@ -392,7 +395,8 @@ directement, sans plaque. Pour le bois ou le plastique, on surface la pièce à 
    - monte à Z5 au moins (ou reste plus haut), va au-dessus du premier point (coin avant
      gauche de la zone), y **descend en palpant** jusqu'au cuivre et refait le **zéro Z sur
      le cuivre**. Le trajet se fait à Z5 de l'ancien zéro : vérifie qu'aucune bride ne
-     dépasse cette hauteur ;
+     dépasse cette hauteur. Fraise à moins de 5 mm du haut de la course : la grille est
+     refusée, descends-la d'abord ;
    - palpe chaque point deux fois (rapide puis lent), en serpentin ;
    - remonte à Z5 à la fin.
 3. Message « Carte prête » : la carte affiche ses hauteurs et l'écart. Au-delà de
@@ -412,10 +416,11 @@ réactive à la main après un redémarrage.
 
 ### Changement d'outil
 
-Ne refais **pas** la grille : **Palpage** → plaque posée **n'importe où sur le PCB** →
-**LANCER LE PALPAGE Z**. L'écran règle le zéro en tenant compte de la hauteur du cuivre
-sous la plaque. Même chose pour **ZÉRO Z** au Tableau, et pour **ZÉRO XYZ** fait en X0 Y0.
-Hors du PCB, ces boutons sont refusés tant qu'une carte existe. En console et dans les
+Ne refais **pas** la grille : **Palpage** → plaque posée **au-dessus de la zone gravée**
+(la zone palpée par la grille) → **LANCER LE PALPAGE Z**. L'écran règle le zéro en tenant
+compte de la hauteur du cuivre sous la plaque, et l'affiche dans le message. Même chose pour
+**ZÉRO Z** au Tableau, et pour **ZÉRO XYZ** fait en X0 Y0. Hors de cette zone, ces boutons
+sont refusés tant qu'une carte existe. En console et dans les
 macros, un zéro Z tapé à la main (G10 ou G92 avec Z, G92.1, G43.1) est refusé tant que la
 carte est valable : il ne tiendrait pas compte de la carte.
 

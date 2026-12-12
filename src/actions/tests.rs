@@ -750,6 +750,8 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
         assert!(check(&mdi(l), &idle()).is_ok(), "{l} hors mode test");
     }
     assert!(check(&mdi("G38.2 Z-10 F20"), &test).is_ok());
+    // « Machine occupée » would make the user wait for nothing: the state stays Check.
+    assert!(check(&Action::Probe, &test).is_err_and(|e| e.contains("mode test")));
     let job = ["G21", "G0 X10", "G28.1"].map(String::from);
     assert!(check_mode_job_refusal(&job).is_some());
     assert!(check_mode_job_refusal(&job[..2]).is_none());

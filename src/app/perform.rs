@@ -268,6 +268,42 @@ pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Resul
 
 const OTHER_JOG: &str = "Déplacement lancé depuis la console ou une macro en cours : attends sa fin";
 
+/// Un zéro Z qui ajoute la hauteur de la carte le dit.
+fn zero_note(ui: &AppWindow, a: &App, surface: f64) {
+    let note = autolevel::map_note(a, surface);
+    if !note.is_empty() {
+        set_msg(ui, &format!("Zéro Z réglé avec la {note}"), false);
+    }
+}
+
+/// Descente de PALPER Z, coupée au bas de la course : GRBL vérifie la cible du G38.2 avant de bouger, et une cible
+/// hors course donne ALARM:2 (reset et nouvelle prise d'origine).
+pub(super) fn probe_depth(a: &App) -> Result<f64, String> {
+    let depth = a.settings.depth;
+    let (Travel::Known(lo, _), Some(w)) = (travel(a), a.wpos) else {
+        return Ok(depth);
+    };
+    if !inch_report_text(&a.grbl_settings).is_empty() {
+        return Err(INCH_MOVE.into());
+    }
+    let room = (f64::from(w[2] - lo[2]) * 100.0).floor() / 100.0 - 0.01;
+    if room < 0.1 {
+        return Err("Fraise au bas de la course Z : remonte-la avant de palper".into());
+    }
+    Ok(depth.min(room))
+}
+
+/// Dégagement de PALPER Z, sous le haut de la course même si le contact a lieu dès le départ (le point de contact
+/// n'est connu qu'après l'envoi). Les pouces de `$13` sont refusés par `probe_depth`.
+pub(super) fn probe_retract(a: &App) -> f64 {
+    let retract = a.settings.retract;
+    let (Travel::Known(_, hi), Some(w)) = (travel(a), a.wpos) else {
+        return retract;
+    };
+    let room = (f64::from(hi[2] - w[2]) * 100.0).floor() / 100.0 - 0.01;
+    retract.min(room).max(0.0)
+}
+
 const INCH_MOVE: &str = "Positions rapportées en pouces ($13=1) : déplacement refusé. Remets $13=0 (console : $13=0).";
 
 /// Ligne d'un « ALLER À… », refusée quand le zéro pièce est hors de la course. « Z en haut » vise une cote machine
@@ -400,7 +436,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send(if matches!(action, Action::Home) { "$H" } else { "$HZ" });
         }
         Action::Unlock => send("$X"),
-        Action::Zero { x, y, z } => send(&zero_line(a, x, y, z)?),
+        Action::Zero { x, y, z } => {
+            send(&zero_line(a, x, y, z)?);
+            if z {
+                zero_note(ui, a, autolevel::zero_surface(a, x, y)?);
+            }
+        }
         Action::SetWork { axis, value } => {
             let axis = axis.to_ascii_uppercase();
             if !matches!(axis, 'X' | 'Y' | 'Z') || !(-10000.0..=10000.0).contains(&value) {
@@ -412,6 +453,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 0.0
             };
             send(&set_origin_line(&format!("{axis}{}", fmt_num(value + surface))));
+            zero_note(ui, a, surface);
         }
         Action::Goto { to } => send(&goto_line(a, to)?),
         Action::Wcs { name } => {
@@ -436,12 +478,20 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send("$G");
         }
         Action::Probe => {
-            for l in a.settings.probe_lines_at(autolevel::surface_offset(a)?) {
+            let depth = probe_depth(a)?;
+            let surface = autolevel::surface_offset(a)?;
+            a.probe_zero = Some((depth, surface));
+            for l in a.settings.probe_lines_at(surface, depth, probe_retract(a)) {
                 send(&l);
             }
+            let note = autolevel::map_note(a, surface);
             set_msg(
                 ui,
-                &format!("Palpage Z en cours (plaque {} mm)…", fmt_num(a.settings.plate)),
+                &format!(
+                    "Palpage Z en cours (plaque {} mm{}{note})…",
+                    fmt_num(a.settings.plate),
+                    if note.is_empty() { "" } else { " ; " }
+                ),
                 false,
             );
         }

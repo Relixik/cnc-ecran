@@ -507,7 +507,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
         prog.push(format!("G1X30Y{}", 2 + i));
     }
     prog.extend(["G0Z5".to_string(), "G0X0Y0".into()]);
-    let (lo, hi) = crate::job::gcode::cut_bounds(&prog).unwrap();
+    let (lo, hi) = crate::job::gcode::cut_bounds(&prog, [0.0; 3]).unwrap();
     let grid = Grid::over(lo, hi, 0.5, 5.0);
     let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
     let (contacts, evs) = probe_grid(&mut w, &rx, &points);
@@ -934,6 +934,64 @@ fn homing_reads_the_modal_state_again() {
     assert!(rx.try_iter().any(|e| matches!(e, Ev::Homed { z_only: false })));
     w.pump().unwrap();
     assert_eq!(port.lines(), ["$H", "$G"]);
+}
+
+/// The dropped lines held the `G90` that ends the probe sequence: after ALARM:4/5 GRBL stays in G91 and G38.2
+/// (`gcode.c`), so the next program without its own G90 would run relative. The unlock puts G90 G80 back.
+#[test]
+fn unlock_after_a_probe_alarm_restores_absolute_mode() {
+    let (mut w, _rx, port) = script_worker();
+    for l in ["G21G91", "G38.2Z-10F20", "G90"] {
+        w.handle_cmd(Cmd::Send(l.into()));
+    }
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    port.answer("ALARM:5\r\n[PRB:0.000,0.000,-10.000:0]\r\nok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    port.answer("[GC:G38.2 G54 G17 G21 G91 G94 M5 M9 T0 F20 S0]\r\nok\r\n");
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("$X".into()));
+    w.pump().unwrap();
+    port.answer("[MSG:Caution: Unlocked]\r\nok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["G21G91", "G38.2Z-10F20", "$G", "$X", "G90G80"]);
+    // The modal state read at the alarm showed G91: it is read again once G90 G80 is through.
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    assert_eq!(port.lines().last().map(String::as_str), Some("$G"));
+    // Only once, and not after other alarms: a reset already restores the defaults.
+    port.answer("[GC:G80 G54 G17 G21 G90 G94 M5 M9 T0 F20 S0]\r\nok\r\n");
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("$X".into()));
+    w.pump().unwrap();
+    assert_eq!(port.lines().last().map(String::as_str), Some("$X"));
+}
+
+/// `$H` also clears the alarm, and keeps the modal state like `$X` (`mc_homing_cycle` only syncs the position).
+#[test]
+fn homing_after_a_probe_alarm_restores_absolute_mode() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("G38.2Z-10F20".into()));
+    w.pump().unwrap();
+    port.answer("ALARM:5\r\n[PRB:0.000,0.000,-10.000:0]\r\nok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    port.answer("[GC:G38.2 G54 G17 G21 G91 G94 M5 M9 T0 F20 S0]\r\nok\r\n");
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("$HZ".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    w.pump().unwrap();
+    assert_eq!(port.lines(), ["G38.2Z-10F20", "$G", "$HZ", "G90G80", "$G"]);
 }
 
 /// A missed contact: GRBL sends ALARM:5, then `[PRB:…:0]`, then `ok` (`mc_probe_cycle`). That report comes after
