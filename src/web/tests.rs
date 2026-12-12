@@ -15,6 +15,15 @@ fn server(reply: Result<(), String>) -> u16 {
 
 /// Same, with its own empty `gcodes` folder; also returns the folder, the received actions and the shared state.
 fn server_with(reply: Result<(), String>, name: &str) -> (u16, PathBuf, mpsc::Receiver<Action>, SharedRef) {
+    server_slow(reply, name, Duration::ZERO)
+}
+
+/// Same, the fake UI thread taking `delay` to answer (a big file being loaded).
+fn server_slow(
+    reply: Result<(), String>,
+    name: &str,
+    delay: Duration,
+) -> (u16, PathBuf, mpsc::Receiver<Action>, SharedRef) {
     let dir = std::env::temp_dir().join(format!("cnc-web-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -23,6 +32,7 @@ fn server_with(reply: Result<(), String>, name: &str) -> (u16, PathBuf, mpsc::Re
     std::thread::spawn(move || {
         for r in rx {
             let _ = seen_tx.send(r.action);
+            std::thread::sleep(delay);
             let _ = r.reply.send(reply.clone().map(|()| 7));
         }
     });
@@ -134,6 +144,26 @@ fn upload_list_load_and_traversal() {
         panic!("no load")
     };
     assert_eq!(path, dir.join("a.nc").canonicalize().unwrap());
+}
+
+/// Loading a big file takes the UI thread seconds (1.5 million lines: 2.2 s on a PC, more on the CB1): the page must
+/// get the result, not a timeout, or « Recharger et reprendre » loses its resume line.
+#[test]
+fn a_slow_load_is_awaited() {
+    let (port, _dir, _seen, _) = server_slow(Ok(()), "slow-load", UI_TIMEOUT + Duration::from_millis(500));
+    request(port, "PUT", "/api/files/upload?path=a.nc", "G0 X1");
+    let body = r#"{"root":"gcodes","path":"a.nc"}"#;
+    let mut s = connect(port);
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /api/files/load HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut r = String::new();
+    let _ = s.read_to_string(&mut r);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
 }
 
 fn connect(port: u16) -> TcpStream {

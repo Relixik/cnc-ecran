@@ -23,6 +23,24 @@ function toast(text) {
 }
 const num = (text) => parseFloat(String(text).trim().replace(",", "."));
 
+/** Fetches and parses a G-code file in a worker (`gcode.js`), off the page's thread: STOP and Escape stay live.
+ * Resolves to `{ ok, tp, duration }`; `duration` only when `withDuration`. */
+const parseFile = (() => {
+  const worker = new Worker("/gcode.js");
+  const waiting = new Map();
+  let next = 0;
+  worker.onmessage = (e) => {
+    waiting.get(e.data.id)?.(e.data);
+    waiting.delete(e.data.id);
+  };
+  return (url, { start, withDuration, rates, accel } = {}) =>
+    new Promise((resolve) => {
+      const id = ++next;
+      waiting.set(id, resolve);
+      worker.postMessage({ id, url, start, withDuration, rates, accel });
+    });
+})();
+
 /** Sends an action; the screen (UI thread) decides. Returns true if accepted. */
 async function act(action) {
   try {
@@ -387,9 +405,8 @@ function fileBrowser(root) {
     try {
       for (let e; (e = st.entries.find((x) => !x.dir && x.dims === undefined)); ) {
         const rel = join(e.name);
-        const r = await fetch(`/api/files/download?${q(rel)}`);
-        const tp = r.ok ? GCODE.parse(await r.text()) : null;
-        const m = tp && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration: GCODE.duration(tp, snap.rates, snap.accel) } : { dims: null, duration: null };
+        const { ok, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { withDuration: true, rates: snap?.rates, accel: snap?.accel });
+        const m = ok && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration } : { dims: null, duration: null };
         Object.assign(e, m);
         localStorage.setItem(metaKey(root, rel, e), JSON.stringify(m));
         draw();
@@ -1118,11 +1135,10 @@ const viewState = { jobId: -1, preview: null, seq: 0 };
  * request is drawn: a big file answering late must not replace the program asked for after it. */
 async function loadInto(url, start) {
   const n = ++viewState.seq;
-  const r = await fetch(url);
+  const { ok, tp } = await parseFile(url, { start });
   if (n !== viewState.seq) return;
-  if (!r.ok) return toast("Parcours illisible");
-  const tp = GCODE.parse(await r.text(), start);
-  if (n === viewState.seq) view.load(tp);
+  if (!ok) return toast("Parcours illisible");
+  view.load(tp);
 }
 async function showPreview(url, name) {
   viewState.preview = name;

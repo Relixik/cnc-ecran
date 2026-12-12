@@ -200,6 +200,9 @@ export component AppWindow inherits Window {
     property <bool> manual: root.connected && (!root.job-running || root.job-suspended);
     property <bool> can-move: root.manual && (root.state-kind == 1 || root.state-kind == 5);
     property <bool> can-cmd: root.manual && root.idle;
+    // Pendant un changement d'outil, seuls déplacement, zéro Z et palpage passent (`actions::check`).
+    property <bool> can-setup: root.can-cmd && !root.job-suspended;
+    property <bool> manual-setup: root.manual && !root.job-suspended;
     property <color> state-color: root.state-kind == 1 ? Pal.success
         : root.state-kind == 2 ? Pal.info
         : root.state-kind == 3 ? Pal.warning
@@ -398,6 +401,7 @@ export component AppWindow inherits Window {
                     wcs: root.wcs;
                     axes: root.axes;
                     can-cmd: root.can-cmd;
+                    can-setup: root.can-setup;
                     spindle-relay: root.spindle-relay;
                     spindle-running: root.spindle-running;
                     feed-text: root.feed-text;
@@ -537,6 +541,7 @@ export component AppWindow inherits Window {
                 if root.page == 3: ConsolePage {
                     console: root.console;
                     manual: root.manual;
+                    manual-setup: root.manual-setup;
                     hide-ok: root.hide-ok;
                     soft-limits-warning: root.soft-limits-warning;
                     edit(a0) => { root.edit(a0); }
@@ -552,8 +557,8 @@ export component AppWindow inherits Window {
                     ports: root.ports;
                     job-running: root.job-running;
                     wcs: root.wcs;
-                    can-cmd: root.can-cmd;
-                    manual: root.manual;
+                    can-setup: root.can-setup;
+                    manual-setup: root.manual-setup;
                     state-kind: root.state-kind;
                     check-mode: root.check-mode;
                     idle: root.idle;
@@ -684,7 +689,7 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     height: 48px;
                     spacing: 8px;
-                    Btn { text: "RELIRE"; icon: Icons.refresh; enabled: root.manual; clicked => { root.command("$$"); } }
+                    Btn { text: "RELIRE"; icon: Icons.refresh; enabled: root.manual-setup; clicked => { root.command("$$"); } }
                     Btn { text: "FERMER"; icon: Icons.close; clicked => { root.settings-open = false; } }
                 }
             }
@@ -715,7 +720,7 @@ export component AppWindow inherits Window {
                     spacing: 6px;
                     size: 18px;
                     wcs: root.wcs;
-                    enabled: root.can-cmd;
+                    enabled: root.can-setup;
                     picked(w) => {
                         root.command(w);
                         root.wcs-open = false;

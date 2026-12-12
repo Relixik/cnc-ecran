@@ -120,15 +120,6 @@ pub fn inside_roots(roots: &Roots, p: &Path) -> Option<PathBuf> {
         .then_some(real)
 }
 
-/// Folder to list: the root itself for an empty `rel`.
-fn resolve_dir(roots: &Roots, root: Root, rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty() {
-        roots.base(root)
-    } else {
-        resolve(roots, root, rel)
-    }
-}
-
 fn writable(root: Root) -> Result<(), String> {
     match root {
         Root::Gcodes => Ok(()),
@@ -173,7 +164,7 @@ fn mtime(m: &std::fs::Metadata) -> u64 {
 
 /// Sub-folders and G-code files of a folder.
 pub fn list(roots: &Roots, root: Root, rel: &str) -> Result<Vec<Entry>, String> {
-    let dir = resolve_dir(roots, root, rel)?;
+    let dir = folder(roots, root, rel)?;
     let rd = std::fs::read_dir(&dir).map_err(|e| format!("Lecture impossible : {e}"))?;
     let mut out = Vec::new();
     for e in rd.flatten() {
@@ -222,7 +213,7 @@ pub fn delete(roots: &Roots, root: Root, rel: &str, busy: Option<&Path>) -> Resu
     r.map_err(|e| format!("Suppression impossible : {e}"))
 }
 
-/// An upload received into `<dest>.part`, waiting for `commit`; dropped, it removes the `.part`, so a cut upload
+/// An upload received into `<dest>.<n>.part`, waiting for `commit`; dropped, it removes the `.part`, so a cut upload
 /// never leaves a half file.
 pub struct Part {
     tmp: PathBuf,
@@ -244,7 +235,7 @@ impl Drop for Part {
     }
 }
 
-/// Streams `body` to `rel.part`. Refused early if `rel` exists and `replace` is off, or is the loaded program.
+/// Streams `body` to `rel.<n>.part`. Refused early if `rel` exists and `replace` is off, or is the loaded program.
 pub fn receive(
     roots: &Roots,
     rel: &str,
@@ -262,8 +253,13 @@ pub fn receive(
         }
         not_busy(&p, busy)?;
     }
+    // One name per upload: two uploads of the same file run on their own threads.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tmp = p.clone().into_os_string();
-    tmp.push(".part");
+    tmp.push(format!(
+        ".{}.part",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let part = Part {
         tmp: PathBuf::from(tmp),
         dest: p,
@@ -307,6 +303,14 @@ mod tests {
         Roots { gcodes: dir, usb: None }
     }
 
+    /// No upload left half-written in `dir`.
+    fn no_part(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".part"))
+    }
+
     #[test]
     fn resolve_rejects_escape() {
         let r = roots("escape");
@@ -342,7 +346,7 @@ mod tests {
         let e = list.iter().find(|e| e.name == "b.nc").unwrap();
         assert_eq!(e.size, 5);
         assert!(!e.dir);
-        assert!(!r.gcodes.join("a/b.nc.part").exists());
+        assert!(no_part(&r.gcodes.join("a")));
     }
 
     #[test]
@@ -395,7 +399,22 @@ mod tests {
         let part = receive(&r, "job.nc", &mut "G0 X9".as_bytes(), true, None).unwrap();
         assert!(part.commit(Some(&p)).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "G0 X1");
-        assert!(!r.gcodes.join("job.nc.part").exists());
+        assert!(no_part(&r.gcodes));
+    }
+
+    /// Each upload runs on its own thread: two of the same name must not share a temporary file.
+    #[test]
+    fn overlapping_uploads_of_one_name_stay_whole() {
+        let r = roots("overlap");
+        let a = receive(&r, "job.nc", &mut "G0 X1 (ancienne)".as_bytes(), true, None).unwrap();
+        let b = receive(&r, "job.nc", &mut "G0 X2".as_bytes(), true, None).unwrap();
+        a.commit(None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(r.gcodes.join("job.nc")).unwrap(),
+            "G0 X1 (ancienne)"
+        );
+        b.commit(None).unwrap();
+        assert_eq!(std::fs::read_to_string(r.gcodes.join("job.nc")).unwrap(), "G0 X2");
     }
 
     #[test]

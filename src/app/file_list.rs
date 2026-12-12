@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use slint::{ModelRc, VecModel};
 
-use crate::job::toolpath::{self, Renderer, Scene, View};
+use crate::job::toolpath::{self, Renderer, Scene, Toolpath, View};
 use crate::job::{files, history};
 use crate::machine::grbl;
 use crate::settings;
@@ -111,18 +111,22 @@ pub(super) fn history_entry(r: &history::Record, now: u64) -> FileEntry {
     }
 }
 
-/// Petit aperçu 3D du parcours d'un fichier de la liste, cadré sur le programme.
-pub(super) fn file_preview(p: &Path, w: u32, h: u32) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
+/// Nombre de lignes et parcours d'un fichier de la liste, lus une fois pour le détail et l'aperçu.
+pub(super) fn read_program(p: &Path) -> Option<(usize, Toolpath)> {
     let text = files::read_for_load(p).ok()?;
     let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
-    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    Some((lines.len(), toolpath::parse_from(&lines, [0.0; 3])))
+}
+
+/// Petit aperçu 3D du parcours d'un fichier de la liste, cadré sur le programme.
+pub(super) fn file_preview(tp: &Toolpath, w: u32, h: u32) -> Option<slint::SharedPixelBuffer<slint::Rgb8Pixel>> {
     if tp.is_empty() {
         return None;
     }
     let mut view = View::default();
     view.fit(tp.min, tp.max, w as f32, h as f32);
     let scene = Scene {
-        path: &tp,
+        path: tp,
         done: None,
         tool: None,
         envelope: None,
@@ -144,14 +148,12 @@ pub(super) fn gcodes_relative(p: &Path) -> Option<String> {
 }
 
 /// Dimensions et durée estimée d'un fichier de la liste (lu à la sélection seulement).
-pub(super) fn file_detail(p: &Path, rates: [f32; 3], accel: [f32; 3]) -> String {
-    let Ok(text) = files::read_for_load(p) else {
+pub(super) fn file_detail(prog: Option<&(usize, Toolpath)>, rates: [f32; 3], accel: [f32; 3]) -> String {
+    let Some((lines, tp)) = prog else {
         return "Fichier illisible".into();
     };
-    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
-    let tp = toolpath::parse_from(&lines, [0.0; 3]);
     if tp.is_empty() {
-        return format!("{} lignes, aucun déplacement", lines.len());
+        return format!("{lines} lignes, aucun déplacement");
     }
     let d = [0, 1, 2].map(|k| tp.max[k] - tp.min[k]);
     let t = tp.remaining_times(rates, accel).first().copied().unwrap_or(0.0);
@@ -160,7 +162,7 @@ pub(super) fn file_detail(p: &Path, rates: [f32; 3], accel: [f32; 3]) -> String 
         d[0],
         d[1],
         d[2],
-        lines.len(),
+        lines,
         fmt_duration(Duration::from_secs_f32(t))
     )
 }

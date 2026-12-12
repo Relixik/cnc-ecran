@@ -274,6 +274,7 @@ pub const GOTO_NOT_HOMED: &str = "Prise d'origine pas faite : à la mise sous te
 pub const HOMING_OFF: &str = "Prise d'origine désactivée ($22=0) : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Active-la ($22=1) et fais l'origine";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
+pub const CHECK_MODE: &str = "Impossible en mode test : quitte-le d'abord";
 pub const RESET_FIRST: &str = "Fin de course : GRBL n'accepte plus rien avant un reset du contrôleur (ou STOP)";
 pub const NO_HOME_Z: &str =
     "Prise d'origine de Z seul absente de ce firmware ($I sans l'option H) : utilise la prise d'origine complète";
@@ -467,6 +468,8 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
             "Machine déconnectée".to_string()
         } else if g.job_running && !g.job_suspended {
             "Impossible pendant un usinage".to_string()
+        } else if g.check_mode {
+            CHECK_MODE.to_string()
         } else {
             "Machine occupée, attends qu'elle soit à l'arrêt".to_string()
         })
@@ -497,8 +500,8 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
             Err(if g.limit_alarm { RESET_FIRST } else { HOMING }.into())
         }
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
-        // Port fermé, plus de STOP : GRBL finirait le déplacement seul.
-        Disconnect | Connect { .. } if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => {
+        // Port fermé, plus de STOP : GRBL finirait le déplacement seul. Pendant `$H`, l'état reste le dernier lu.
+        Disconnect | Connect { .. } if g.connected && (g.homing || matches!(g.state, Kind::Run | Kind::Moving)) => {
             Err(DISCONNECT_WHILE_MOVING.into())
         }
         Connect { .. } => ok(!g.job_running),
@@ -528,7 +531,8 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Goto { to: self::Goto::Z0 } if !g.homing_off && !g.homed[2] => Err(GOTO_NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
-        Probe if g.check_mode => Err("Impossible en mode test : GRBL ne palpe pas".into()),
+        // Juste après `$C`, l'état lu peut encore être Idle.
+        Probe | ProbeGrid { .. } | CheckFlatness { .. } if g.check_mode => Err(CHECK_MODE.into()),
         Probe => ok(manual && idle),
         Mdi { line } if let Some(e) = line_refusal(line, g) => Err(e),
         SpindleOff | Mdi { .. } => ok(manual),
@@ -536,7 +540,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         CheckMode => ok(g.connected && !g.job_running && (idle || g.check_mode)),
         // Le chargement bloque le thread qui traite le relâchement d'un jog et l'homme mort du web.
         LoadFile { .. } | ReloadResume | Surfacing => {
-            ok(!g.job_running && !matches!(g.state, Kind::Run | Kind::Moving))
+            ok(!g.job_running && !g.homing && !matches!(g.state, Kind::Run | Kind::Moving))
         }
         StartJob { .. } | ResumeAt { .. } if !g.job_loaded => Err("Aucun programme chargé".into()),
         StartJob { load } | ResumeAt { load, .. } if *load != g.load_id => {
@@ -556,9 +560,6 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         }
         ProbeGrid { .. } | CheckFlatness { .. } if g.probe_contact => {
             Err("La sonde touche déjà : vérifie la pince".into())
-        }
-        ProbeGrid { .. } | CheckFlatness { .. } if g.check_mode => {
-            Err("Impossible en mode test : GRBL ne palpe pas".into())
         }
         ProbeGrid { .. } | CheckFlatness { .. } => ok(g.connected && idle && !g.job_running),
         SetLeveling { .. } | ClearMap => ok(!g.job_running),

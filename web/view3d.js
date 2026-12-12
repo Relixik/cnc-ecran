@@ -125,7 +125,15 @@ class View3D {
     return { width: w, height: h };
   }
 
+  /** One paint per frame: each state redraws the whole toolpath, and several changes come with one state. */
   draw() {
+    this.frame ||= requestAnimationFrame(() => {
+      this.frame = 0;
+      this.paint();
+    });
+  }
+
+  paint() {
     const { ctx, canvas } = this;
     const w = canvas.width;
     const h = canvas.height;

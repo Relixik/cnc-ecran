@@ -16,6 +16,8 @@ export component DashboardPage inherits VerticalLayout {
     in-out property <bool> wcs-open;
     in property <[AxisInfo]> axes;
     in property <bool> can-cmd;
+    // Zéro X/Y : refusé pendant un changement d'outil (le zéro Z reste permis).
+    in property <bool> can-setup;
     in property <bool> spindle-relay;
     in property <bool> spindle-running;
     in property <string> feed-text;
@@ -130,7 +132,7 @@ export component DashboardPage inherits VerticalLayout {
                                     height: 52px;
                                     text: "0";
                                     size: 20px;
-                                    enabled: root.can-cmd;
+                                    enabled: i == 2 ? root.can-cmd : root.can-setup;
                                     clicked => {
                                         root.command("G10 L20 P0 " + a.name + "0");
                                     }
@@ -141,15 +143,15 @@ export component DashboardPage inherits VerticalLayout {
                         dro-ta := TouchArea {
                             width: parent.width - 72px;
                             x: 0px;
-                            enabled: root.can-cmd;
+                            enabled: i == 2 ? root.can-cmd : root.can-setup;
                             clicked => { root.edit(10 + i); }
                         }
                     }
                     HorizontalLayout {
                         height: 46px;
                         spacing: 6px;
-                        Btn { text: "ZÉRO XY"; enabled: root.can-cmd; clicked => { root.command("G10 L20 P0 X0 Y0"); } }
-                        Btn { text: "ZÉRO XYZ"; enabled: root.can-cmd; clicked => { root.command("G10 L20 P0 X0 Y0 Z0"); } }
+                        Btn { text: "ZÉRO XY"; enabled: root.can-setup; clicked => { root.command("G10 L20 P0 X0 Y0"); } }
+                        Btn { text: "ZÉRO XYZ"; enabled: root.can-setup; clicked => { root.command("G10 L20 P0 X0 Y0 Z0"); } }
                     }
                 }
             }

@@ -13,8 +13,9 @@ export component MachinePage inherits HorizontalLayout {
     in-out property <bool> restart-armed;
     in-out property <bool> power-armed;
     in property <string> wcs;
-    in property <bool> can-cmd;
-    in property <bool> manual;
+    // Repère et prise d'origine : refusés pendant un changement d'outil.
+    in property <bool> can-setup;
+    in property <bool> manual-setup;
     in property <int> state-kind;
     in property <bool> check-mode;
     in property <bool> idle;
@@ -148,7 +149,7 @@ export component MachinePage inherits HorizontalLayout {
                     height: 44px;
                     spacing: 4px;
                     wcs: root.wcs;
-                    enabled: root.can-cmd;
+                    enabled: root.can-setup;
                     picked(w) => { root.command(w); }
                 }
             }
@@ -164,13 +165,13 @@ export component MachinePage inherits HorizontalLayout {
                 Btn {
                     text: "PRISE D'ORIGINE ($H)";
                     icon: Icons.home;
-                    enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
+                    enabled: root.manual-setup && (root.state-kind == 1 || root.state-kind == 4);
                     clicked => { root.command("$H"); }
                 }
                 if root.home-z: Btn {
                     text: "PRISE D'ORIGINE Z";
                     icon: Icons.zup;
-                    enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
+                    enabled: root.manual-setup && (root.state-kind == 1 || root.state-kind == 4);
                     clicked => { root.command("$HZ"); }
                 }
             }

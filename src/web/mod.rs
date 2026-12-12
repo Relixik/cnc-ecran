@@ -26,6 +26,8 @@ const SSE_THREADS_MAX: usize = 16;
 const SSE_TICK: Duration = Duration::from_millis(100);
 const SSE_PING: Duration = Duration::from_secs(5);
 const UI_TIMEOUT: Duration = Duration::from_secs(2);
+/// A load reads and checks the whole file on the UI thread: 1.5 million lines take 2.2 s on a PC, more on the CB1.
+const LOAD_TIMEOUT: Duration = Duration::from_secs(60);
 const BODY_MAX: u64 = 64 * 1024;
 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
@@ -450,11 +452,15 @@ fn run_action(req: Request, ctx: &Ctx, action: Action) {
 
 /// `resume_line`: line to offer after a reload from the history, 1-based.
 fn run_action_with(req: Request, ctx: &Ctx, action: Action, resume_line: Option<usize>) {
+    let wait = match action {
+        Action::LoadFile { .. } => LOAD_TIMEOUT,
+        _ => UI_TIMEOUT,
+    };
     let (tx, rx) = channel();
     if ctx.ui.send(WebReq { action, reply: tx }).is_err() {
         return send_error(req, 503, "L'écran ne répond pas");
     }
-    match rx.recv_timeout(UI_TIMEOUT) {
+    match rx.recv_timeout(wait) {
         Ok(Ok(load)) => send_json(
             req,
             200,

@@ -19,9 +19,15 @@ if (-not $SansCompiler) {
     if ($LASTEXITCODE -ne 0) { throw "échec de la compilation" }
 }
 
+# Redémarrer en plein usinage couperait la liaison : la défonceuse, sans relais, continuerait de tourner.
+try { $etat = Invoke-RestMethod -TimeoutSec 5 "http://${Ip}/api/state" } catch { $etat = $null }
+if ($etat -and $etat.job_running) { throw "usinage en cours sur le CB1 : déploiement annulé" }
+
 $ssh = @("-batch", "-hostkey", $HostKey, "-pw", $Password)
 pscp @ssh -q $bin "${User}@${Ip}:/home/${User}/cnc-ecran/cnc-ecran.new"
+if ($LASTEXITCODE -ne 0) { throw "échec de la copie du programme" }
 pscp @ssh -q (Join-Path $racine "deploy\cnc-ecran.service") "${User}@${Ip}:/tmp/cnc-ecran.service"
+if ($LASTEXITCODE -ne 0) { throw "échec de la copie du service" }
 # Les fins de ligne Windows (CRLF) cassent le script bash côté CB1 : on les retire.
 $distant = @"
 set -e

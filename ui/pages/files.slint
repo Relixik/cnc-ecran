@@ -138,7 +138,6 @@ export component FilesPage inherits VerticalLayout {
                 enabled: root.selected-file >= 0 && !root.job-running;
                 clicked => {
                     root.load-file(root.selected-file);
-                    root.page = 2;
                 }
               }
               // Destructif : contour rouge, second appui dans les 4 s (la clé USB est en lecture seule)

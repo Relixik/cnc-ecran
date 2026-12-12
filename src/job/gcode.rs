@@ -431,27 +431,6 @@ pub fn wcs_used(lines: &[String]) -> Vec<String> {
     used
 }
 
-/// X/Y bounds (min, max) of the cutting moves (below Z0) of a program started from `start` (work, mm): a G91
-/// program cuts from where the bit is.
-pub fn cut_bounds(lines: &[String], start: [f64; 3]) -> Option<([f64; 2], [f64; 2])> {
-    let mut t = Tracker::new(start);
-    let mut b: Option<([f64; 2], [f64; 2])> = None;
-    for l in lines {
-        let Some(m) = t.step(l) else { continue };
-        if !(matches!(m.motion, 0 | 10 | 20 | 30) && (m.from[2] < 0.0 || m.to[2] < 0.0)) {
-            continue;
-        }
-        for p in [m.from, m.to] {
-            let (lo, hi) = b.get_or_insert(([p[0], p[1]], [p[0], p[1]]));
-            for k in 0..2 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-    }
-    b
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,22 +546,6 @@ mod tests {
         assert_eq!(origin_change_line("G0X0\nG43.1Z2"), Some((2, 431)));
         assert_eq!(origin_change_line("G92.1"), Some((1, 921)));
         assert_eq!(origin_change_line("G0 X1\nG49"), None, "safety line of many posts");
-    }
-
-    #[test]
-    fn cut_bounds_keep_only_moves_below_zero() {
-        let l = lines(&[
-            "G0Z5",
-            "G0X-20Y-20",
-            "X10Y10",
-            "G1Z-0.1",
-            "X30",
-            "Y20",
-            "G0Z5",
-            "X90Y90",
-        ]);
-        assert_eq!(cut_bounds(&l, [0.0; 3]), Some(([10.0, 10.0], [30.0, 20.0])));
-        assert_eq!(cut_bounds(&lines(&["G0Z5", "X10"]), [0.0; 3]), None);
     }
 
     #[test]

@@ -6,3 +6,4 @@
 # État d'exécution du simulateur sur PC (pas des réglages).
 /config/reprise.txt
 /config/historique.csv
+/config/carte-hauteurs.json

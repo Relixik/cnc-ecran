@@ -12,6 +12,8 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::grbl::{LINE_MAX, clean_gcode_line};
+
 const PLANNER: usize = 15;
 /// Durée du freinage après `!` en temps réel (divisée par l'accélération du temps).
 const BRAKE: Duration = Duration::from_millis(100);
@@ -22,8 +24,6 @@ const TRAVEL: [f64; 3] = [400.0, 400.0, 75.0];
 /// GRBL 1.1h garde 128 octets (anneau de 129 cases, `serial.c`) ; le simulateur s'arrête à 127, la limite de la
 /// liaison, pour que les tests vérifient sa marge.
 const RX_USABLE: usize = 127;
-/// `LINE_BUFFER_SIZE` de GRBL (80) moins la fin de ligne.
-const LINE_MAX: usize = 79;
 /// GRBL n'ajoute WCO et Ov qu'à certains rapports.
 const WCO_EVERY: u32 = 10;
 const OV_EVERY: u32 = 10;
@@ -488,22 +488,6 @@ impl Sim {
         true
     }
 
-    /// Retire espaces et commentaires comme GRBL, en majuscules.
-    fn strip(raw: &str) -> String {
-        let mut out = String::new();
-        let mut paren = false;
-        for c in raw.chars() {
-            match c {
-                '(' => paren = true,
-                ')' => paren = false,
-                ';' if !paren => break,
-                _ if paren || c.is_whitespace() => {}
-                c => out.push(c.to_ascii_uppercase()),
-            }
-        }
-        out
-    }
-
     fn words(line: &str) -> Vec<(char, f64)> {
         let mut out = Vec::new();
         let b: Vec<char> = line.chars().collect();
@@ -589,10 +573,9 @@ impl Sim {
 
     /// Exécute une ligne et renvoie le code d'erreur éventuel.
     fn exec(&mut self, raw: &str) -> Result<(), u32> {
-        let line = Self::strip(raw);
-        if line.is_empty() {
+        let Some(line) = clean_gcode_line(raw) else {
             return Ok(());
-        }
+        };
         if line.len() > LINE_MAX {
             return Err(11);
         }
@@ -815,6 +798,7 @@ impl Sim {
                 self.homing_ok = true;
             }
             "HZ" => {
+                self.alarm = false;
                 let mut t = self.planned;
                 t[2] = 0.0;
                 self.moves.push_back(Move {
@@ -903,11 +887,18 @@ impl Sim {
             r if r.starts_with("J=") => {
                 let w = Self::words(&r[2..]);
                 let g = |n: f64| w.iter().any(|&(c, v)| c == 'G' && (v * 10.0).round() == n * 10.0);
-                // G53 : cotes machine, absolues même en G91 (`gcode.c`).
-                let (machine, rel) = (g(53.0), g(91.0) && !g(53.0));
+                // Modes absents de la ligne : ceux du parseur (`gcode.c`). G53 : cotes machine, absolues même en G91.
+                let machine = g(53.0);
+                let rel = (g(91.0) || (!g(90.0) && !self.absolute)) && !machine;
+                let scale = if g(20.0) || (!g(21.0) && self.inches) {
+                    25.4
+                } else {
+                    1.0
+                };
                 let mut feed = 0.0;
                 let mut t = self.planned;
                 for &(c, v) in &w {
+                    let v = v * scale;
                     match c {
                         'F' => feed = v,
                         'X' | 'Y' | 'Z' => {

@@ -121,6 +121,55 @@ fn power_up_with_homing_enabled_is_locked() {
     assert!(drain(&mut s).contains("<Idle|"));
 }
 
+/// `$HZ` ends Idle like `$H` (`system.c`): it is how the screen clears an ALARM:5 after a missed probe.
+#[test]
+fn single_axis_homing_clears_the_alarm() {
+    let mut s = Sim::with(
+        SimOptions {
+            speed: 1000.0,
+            ..Default::default()
+        },
+        None,
+    );
+    drain(&mut s);
+    s.write_all(b"$HZ\n").unwrap();
+    settle(&mut s);
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("<Idle|"), "{st}");
+}
+
+/// A `$J=` without G90/G91 or G20/G21 takes the parser's modes (`gcode.c` copies `gc_state.modal`).
+#[test]
+fn jog_follows_the_modal_distance_and_units() {
+    let mut s = idle(SimOptions {
+        speed: 1000.0,
+        ..Default::default()
+    });
+    s.write_all(b"G91\n$J=X10F6000\n").unwrap();
+    settle(&mut s);
+    s.write_all(b"G90G20\n$J=G91X1F100\n").unwrap();
+    settle(&mut s);
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("MPos:35.400"), "{st}");
+}
+
+/// GRBL drops `/` from a line (`protocol.c`), like the link's `clean_gcode_line`.
+#[test]
+fn slash_is_dropped_from_a_line() {
+    let mut s = idle(SimOptions {
+        speed: 1000.0,
+        ..Default::default()
+    });
+    s.write_all(b"G0X1/0\n").unwrap();
+    let out = settle(&mut s);
+    assert!(!out.contains("error"), "{out}");
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("MPos:10.000"), "{st}");
+}
+
 /// M0 (`gcode.c`): GRBL ends the moves before it, holds (Hold:0) and answers the line only once `~` resumes.
 #[test]
 fn m0_holds_until_resume() {

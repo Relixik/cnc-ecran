@@ -166,39 +166,14 @@ impl Settings {
 
     fn save_in(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let text = format!(
-            "# Réglages de l'écran CNC (modifiés depuis l'écran)\n\
-             palpage_epaisseur_plaque = {}\n\
-             palpage_descente_max = {}\n\
-             palpage_vitesse = {}\n\
-             palpage_degagement = {}\n\
-             broche_vitesse = {}\n\
-             # 1 si un relais sur la sortie broche de GRBL commande la défonceuse, 0 sinon\n\
-             broche_relais = {}\n\
-             nivelage_pas = {}\n\
-             nivelage_marge = {}\n\
-             surfacage_x = {}\n\
-             surfacage_y = {}\n\
-             surfacage_fraise = {}\n\
-             surfacage_recouvrement = {}\n\
-             surfacage_profondeur = {}\n\
-             surfacage_passe = {}\n\
-             surfacage_avance = {}\n",
-            fmt_num(self.plate),
-            fmt_num(self.depth),
-            fmt_num(self.feed),
-            fmt_num(self.retract),
-            fmt_num(self.spindle),
-            u8::from(self.spindle_relay),
-            fmt_num(self.grid_step),
-            fmt_num(self.grid_margin),
-            fmt_num(self.surf_x),
-            fmt_num(self.surf_y),
-            fmt_num(self.surf_tool),
-            fmt_num(self.surf_overlap),
-            fmt_num(self.surf_depth),
-            fmt_num(self.surf_pass),
-            fmt_num(self.surf_feed)
+        let mut s = self.clone();
+        let mut text = String::from("# Réglages de l'écran CNC (modifiés depuis l'écran)\n");
+        for (name, f) in KEYS {
+            text += &format!("{name} = {}\n", fmt_num(*s.field_mut(f)));
+        }
+        text += &format!(
+            "# 1 si un relais sur la sortie broche de GRBL commande la défonceuse, 0 sinon\nbroche_relais = {}\n",
+            u8::from(self.spindle_relay)
         );
         std::fs::write(Self::path(dir), text)
     }
@@ -366,6 +341,26 @@ mod tests {
         s.save_in(&dir).unwrap();
         assert_eq!(Settings::load_from(&dir), s);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every key written comes back: a name mistyped on save would silently fall back to its default.
+    #[test]
+    fn every_setting_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-every-{}", std::process::id()));
+        let mut s = Settings::default();
+        for (_, f) in KEYS {
+            let (lo, hi) = range(f);
+            *s.field_mut(f) = lo + (hi - lo) / 3.0;
+        }
+        let want = s.clone();
+        s.save_in(&dir).unwrap();
+        let got = Settings::load_from(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+        for (name, f) in KEYS {
+            let (mut got, mut want) = (got.clone(), want.clone());
+            let (g, w) = (*got.field_mut(f), *want.field_mut(f));
+            assert!((g - w).abs() < 1e-3, "{name}: {g} != {w}");
+        }
     }
 
     /// `reglages.txt` is edited by hand: a value the keypad would refuse keeps its default. A probe feed of 1500

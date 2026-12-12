@@ -460,6 +460,16 @@ fn check_homing_in_progress_refuses_every_line_but_stop_works() {
     for a in [Action::Stop, Action::Pause, Action::JogStop, Action::Reset] {
         assert!(check(&a, &g).is_ok(), "{a:?}");
     }
+    // Closing the port would leave homing without STOP; a load would hold the thread STOP runs on.
+    for a in [
+        Action::Disconnect,
+        Action::Connect { port: "COM3".into() },
+        Action::LoadFile { path: "a.nc".into() },
+        Action::ReloadResume,
+        Action::Surfacing,
+    ] {
+        assert!(check(&a, &g).is_err(), "{a:?}");
+    }
 }
 
 /// After ALARM:1/2 GRBL takes no line until a reset, which also clears its serial buffer: a `$H` sent then is
@@ -825,6 +835,24 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
     assert!(check(&mdi("G38.2 Z-10 F20"), &test).is_ok());
     // « Machine occupée » would make the user wait for nothing: the state stays Check.
     assert!(check(&Action::Probe, &test).is_err_and(|e| e.contains("mode test")));
+    for a in [
+        Action::Jog {
+            dx: 1,
+            dy: 0,
+            dz: 0,
+            step: 1.0,
+            feed: 500.0,
+        },
+        Action::Zero {
+            x: true,
+            y: false,
+            z: false,
+        },
+        Action::Home,
+        Action::ProbeGrid { load: 0 },
+    ] {
+        assert!(check(&a, &test).is_err_and(|e| e.contains("mode test")), "{a:?}");
+    }
     let job = ["G21", "G0 X10", "G28.1"].map(String::from);
     assert!(check_mode_job_refusal(&job).is_some());
     assert!(check_mode_job_refusal(&job[..2]).is_none());

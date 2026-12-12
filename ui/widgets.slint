@@ -80,7 +80,6 @@ export component Btn inherits Rectangle {
     }
 }
 
-// Panneau à en-tête (icône + titre), contenu en dessous.
 // Rangée G54…G59, le repère actif en surbrillance : la même pour la fenêtre du repère et la page Machine.
 export component WcsRow inherits HorizontalLayout {
     in property <string> wcs;
@@ -96,6 +95,7 @@ export component WcsRow inherits HorizontalLayout {
     }
 }
 
+// Panneau à en-tête (icône + titre), contenu en dessous.
 export component Panel inherits Rectangle {
     in property <string> title;
     in property <string> icon;

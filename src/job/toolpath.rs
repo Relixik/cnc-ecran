@@ -31,6 +31,22 @@ impl Toolpath {
         self.segs.is_empty()
     }
 
+    /// X/Y bounds (min, max) of the cutting moves (below Z0), arcs included through their segments.
+    pub fn cut_bounds(&self) -> Option<([f64; 2], [f64; 2])> {
+        let mut b: Option<([f64; 2], [f64; 2])> = None;
+        for s in self.segs.iter().filter(|s| s.a[2] < 0.0 || s.b[2] < 0.0) {
+            for p in [s.a, s.b] {
+                let p = [f64::from(p[0]), f64::from(p[1])];
+                let (lo, hi) = b.get_or_insert((p, p));
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        b
+    }
+
     /// Fraction du trajet total parcourue au début du segment `i`.
     pub fn fraction(&self, i: usize) -> f32 {
         let total = self.cum.last().copied().unwrap_or(0.0);
@@ -664,6 +680,26 @@ mod tests {
 
     fn tp(src: &[&str]) -> Toolpath {
         parse(&src.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn cut_bounds_keep_only_moves_below_zero() {
+        let t = tp(&[
+            "G0Z5",
+            "G0X-20Y-20",
+            "X10Y10",
+            "G1Z-0.1",
+            "X30",
+            "Y20",
+            "G0Z5",
+            "X90Y90",
+        ]);
+        assert_eq!(t.cut_bounds(), Some(([10.0, 10.0], [30.0, 20.0])));
+        assert_eq!(tp(&["G0Z5", "X10"]).cut_bounds(), None);
+        let (lo, hi) = tp(&["G0X20Y20Z1", "G1Z-1F100", "G2X20Y20I5J0"]).cut_bounds().unwrap();
+        for (got, want) in lo.into_iter().chain(hi).zip([20.0, 15.0, 30.0, 25.0]) {
+            assert!((got - want).abs() < 0.05, "{lo:?} {hi:?}");
+        }
     }
 
     #[test]

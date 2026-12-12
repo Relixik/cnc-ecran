@@ -40,7 +40,7 @@ fn refusal(n: i32) -> Option<&'static str> {
         20 | 30 => "arc (G2/G3) : l'autonivelage ne corrige que les lignes droites",
         930 => "avance en temps inverse (G93)",
         380..=389 => "palpage dans le programme",
-        431 | 490 => "correction de longueur d'outil (G43.1/G49)",
+        431 => "correction de longueur d'outil (G43.1)",
         100 | 280 | 281 | 300 | 301 | 530 | 920..=923 => "changement de repère ou coordonnées machine",
         _ => return None,
     })
@@ -313,9 +313,11 @@ mod tests {
         let m = map(|_, _| 0.0);
         let e = apply(&lines(&["G0Z1", "G2X10Y0I5J0"]), &m, [0.0; 3]).err().unwrap();
         assert!(e.starts_with("ligne 2 ") && e.contains("arc"), "{e}");
-        for bad in ["G92X0", "G53G0Z-1", "G38.2Z-5F10", "G93", "G28"] {
+        for bad in ["G92X0", "G53G0Z-1", "G38.2Z-5F10", "G93", "G28", "G43.1Z2"] {
             assert!(apply(&lines(&[bad]), &m, [0.0; 3]).is_err(), "{bad}");
         }
+        // G43.1 is refused everywhere, so a post's safety G49 has nothing to cancel.
+        assert!(apply(&lines(&["G17G21G40G49G80G90", "G0Z1"]), &m, [0.0; 3]).is_ok());
     }
 
     #[test]

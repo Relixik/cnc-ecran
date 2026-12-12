@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::job::{gcode, toolpath};
+use crate::job::toolpath;
 use crate::leveling::heightmap::{self, Grid, LEVEL_LIMIT, Map, ProbeParams, SPREAD_WARN, TOUCHES};
 use crate::leveling::level::{self, Leveled};
 use crate::settings::{self, fmt_num};
@@ -158,14 +158,14 @@ fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> R
     Ok(heightmap::probe_program(points, p, f64::from(w[2]), zero_first))
 }
 
-/// Starts the grid probing: the old map goes, since the probing sets Z0 on the new reference point.
 /// The cutting zone from where the bit is now: a G91 program cuts from there, as the leveling reads it.
 fn cut_zone_from_here(a: &mut App) {
     if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
-        a.cut_zone = gcode::cut_bounds(lines, w.map(f64::from));
+        a.cut_zone = toolpath::parse_from(lines, w).cut_bounds();
     }
 }
 
+/// Program of the grid probing. The old map stays until it starts (`on_start`): a refused start moves nothing.
 pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
     cut_zone_from_here(a);
     let g = grid(a)?;
@@ -181,9 +181,6 @@ pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
     }
     let points: Vec<[f64; 2]> = g.order().into_iter().map(|(i, j)| g.point(i, j)).collect();
     let prog = program(a, &points, &ProbeParams::default(), true)?;
-    a.map = None;
-    a.level_on = false;
-    let _ = std::fs::remove_file(map_path());
     a.probe_run = Some(ProbeRun {
         kind: RunKind::Grid(g),
         contacts: Vec::new(),
@@ -205,6 +202,18 @@ pub fn start_flatness(a: &mut App) -> Result<Vec<String>, String> {
         points: points.len(),
     });
     Ok(prog)
+}
+
+/// A probing started: a grid sets Z0 on its new reference point, so the old map goes.
+pub fn on_start(a: &mut App) {
+    if let Some(ProbeRun {
+        kind: RunKind::Grid(_), ..
+    }) = a.probe_run
+    {
+        a.map = None;
+        a.level_on = false;
+        let _ = std::fs::remove_file(map_path());
+    }
 }
 
 /// Records a contact of the running probing; false when no probing runs.

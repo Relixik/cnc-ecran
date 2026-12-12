@@ -600,7 +600,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
         prog.push(format!("G1X30Y{}", 2 + i));
     }
     prog.extend(["G0Z5".to_string(), "G0X0Y0".into()]);
-    let (lo, hi) = crate::job::gcode::cut_bounds(&prog, [0.0; 3]).unwrap();
+    let (lo, hi) = crate::job::toolpath::parse_from(&prog, [0.0; 3]).cut_bounds().unwrap();
     let grid = Grid::over(lo, hi, 0.5, 5.0);
     let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
     let (contacts, evs) = probe_grid(&mut w, &rx, &points);

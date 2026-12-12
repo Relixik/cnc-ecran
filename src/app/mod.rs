@@ -96,6 +96,8 @@ pub(super) struct App {
     level_on: bool,
     /// Palpage de grille ou contrôle de planéité en cours (envoyé comme un usinage).
     probe_run: Option<autolevel::ProbeRun>,
+    /// Usinage lancé en mode test ($C) : rien n'est coupé, ni reprise ni historique.
+    job_test: bool,
     /// Résultat du dernier contrôle de planéité.
     flat_text: String,
     /// Zone X/Y des coupes (sous Z0) du programme chargé, calculée au chargement.
@@ -255,6 +257,7 @@ impl App {
             map: heightmap::Map::load(&autolevel::map_path()),
             level_on: false,
             probe_run: None,
+            job_test: false,
             flat_text: String::new(),
             cut_zone: None,
             prog_wcs: Vec::new(),
@@ -326,14 +329,7 @@ impl App {
             a.web_error = Some(text);
         }
         if let Some((p, l)) = &a.pending_resume {
-            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            ui.set_message(
-                format!(
-                    "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
-                    l + 1
-                )
-                .into(),
-            );
+            ui.set_message(publish::interrupted_msg(p, *l).into());
         }
         apply_settings(ui, &a.settings);
         show_macros(ui, &a.macros);

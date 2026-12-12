@@ -1092,7 +1092,7 @@ fn pcb_app(lines: &[&str]) -> App {
     };
     a.wpos = Some([0.0, 0.0, 10.0]);
     let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    a.cut_zone = crate::job::gcode::cut_bounds(&lines, [0.0, 0.0, 10.0]);
+    a.cut_zone = crate::job::toolpath::parse_from(&lines, [0.0, 0.0, 10.0]).cut_bounds();
     a.job = Some(("pcb.nc".into(), lines));
     a
 }
@@ -1166,4 +1166,107 @@ fn a_z_zero_keeps_the_map_frame_while_the_map_holds() {
     // ZÉRO XYZ right after « aller à X0 Y0 »: the origin stays, the map holds.
     let a = mapped_app([0.0, 0.0, 0.0]);
     assert_eq!(zero_line(&a, true, true, true).unwrap().0, "G21 G10 L20 P0 X0 Y0 Z0.01");
+}
+
+fn grid_run(a: &App) -> super::autolevel::ProbeRun {
+    let g = a
+        .map
+        .as_ref()
+        .map(|m| m.grid)
+        .unwrap_or_else(|| Grid::over([0.0; 2], [9.0; 2], 0.0, 5.0));
+    super::autolevel::ProbeRun {
+        kind: super::autolevel::RunKind::Grid(g),
+        contacts: Vec::new(),
+        points: g.len(),
+    }
+}
+
+/// STOP is a full stop, locked screen included: PAUSE is the pause.
+#[test]
+fn stop_stops_even_on_a_locked_screen() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    a.job_running = true;
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_connected(true);
+    ui.set_locked(true);
+    ui.invoke_stop();
+    let sent: Vec<Cmd> = rx.try_iter().collect();
+    assert!(sent.iter().any(|c| matches!(c, Cmd::Stop)), "no stop sent");
+    assert!(!sent.iter().any(|c| matches!(c, Cmd::Pause)), "pause sent");
+}
+
+/// CHARGER opens the job page only on success: a refused file leaves the previous program loaded, and the page would
+/// offer to start it as if it were the new one.
+#[test]
+fn a_refused_load_stays_on_the_files_page() {
+    let ui = crate::testutil::window();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let dir = std::env::temp_dir().join(format!("cnc-load-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (bad, good) = (dir.join("bad.nc"), dir.join("good.nc"));
+    std::fs::write(&bad, "G21\n$H\n").unwrap();
+    std::fs::write(&good, "G21 G90\nG0 X1\n").unwrap();
+    let app = Rc::new(std::cell::RefCell::new(App::new(tx, Rc::new(VecModel::default()))));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    app.borrow_mut().files = vec![bad, good];
+    ui.set_page(3);
+    ui.invoke_load_file(0);
+    assert_eq!(ui.get_page(), 3, "{}", ui.get_message());
+    ui.invoke_load_file(1);
+    assert_eq!(ui.get_page(), 2, "{}", ui.get_message());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A dry run ($C) cuts nothing: it must neither replace the resume point of a real job nor leave one.
+#[test]
+fn a_check_mode_run_keeps_the_resume_point() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("a.nc".into(), vec!["G1X1F100".into(); 900]));
+    a.job_path = Some(PathBuf::from("a.nc"));
+    let before = Some((PathBuf::from("a.nc"), 500));
+    a.pending_resume = before.clone();
+    a.resume_hint = Some(500);
+    ui.set_check_mode(true);
+    for end in [Ev::JobAborted("error:15".into()), Ev::JobDone] {
+        super::events::on_event(&ui, &mut a, Ev::JobStarted(900));
+        a.sent_line = 800;
+        super::events::on_event(&ui, &mut a, end);
+        assert_eq!(a.pending_resume, before);
+        assert_eq!(a.resume_hint, Some(500));
+    }
+}
+
+/// A grid whose start the link dropped (port closed under it) must not turn the next job into a probing.
+#[test]
+fn a_disconnection_ends_a_probing_never_started() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.probe_run = Some(grid_run(&a));
+    super::events::on_event(&ui, &mut a, Ev::Disconnected(None));
+    assert!(a.probe_run.is_none());
+}
+
+/// A refused start sent nothing: Z0 did not move, so the map stays and the message says only why.
+#[test]
+fn a_refused_grid_keeps_the_map() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    a.level_on = true;
+    a.probe_run = Some(grid_run(&a));
+    super::events::on_event(&ui, &mut a, Ev::JobRefused("arrêt en cours".into()));
+    assert!(a.probe_run.is_none() && a.map.is_some() && a.level_on);
+    assert_eq!(ui.get_message(), "arrêt en cours");
+    // Once started, the probing moves Z0: the old map goes.
+    a.probe_run = Some(grid_run(&a));
+    super::events::on_event(&ui, &mut a, Ev::JobStarted(10));
+    assert!(a.map.is_none() && !a.level_on);
 }
