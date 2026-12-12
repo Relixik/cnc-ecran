@@ -1,6 +1,6 @@
 //! Messages à l'écran et état publié pour le web.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use slint::SharedString;
 
@@ -27,17 +27,19 @@ pub(super) fn connected_msg(
     port: &str,
 ) -> (String, bool) {
     match (pending, web_error) {
-        (Some((f, l)), _) if !job_loaded => {
-            let name = f.file_name().unwrap_or_default().to_string_lossy();
-            let text = format!(
-                "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
-                l + 1
-            );
-            (text, true)
-        }
+        (Some((f, l)), _) if !job_loaded => (interrupted_msg(f, *l), true),
         (_, Some(e)) => (e.to_string(), true),
         _ => (format!("Connecté à {port}"), false),
     }
+}
+
+/// Rappel d'un usinage interrompu (`line` à partir de 0), au démarrage puis à la connexion.
+pub(super) fn interrupted_msg(file: &Path, line: usize) -> String {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    format!(
+        "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
+        line + 1
+    )
 }
 
 /// Encadré « Dernier palpage » : texte, et 0 aucun, 1 réussi, 2 échec.
@@ -61,8 +63,9 @@ pub(super) fn probe_summary(probe: Option<&super::ProbeOutcome>) -> (String, i32
     }
 }
 
-/// Copie pour le web de ce que l'écran affiche (positions en nombres, pas en texte).
-pub(super) fn publish(ui: &AppWindow, a: &App) {
+/// Copie pour le web de ce que l'écran affiche (positions en nombres, pas en texte). `level` et `badge` : ceux que
+/// l'écran vient de calculer.
+pub(super) fn publish(ui: &AppWindow, a: &App, level: autolevel::Panel, badge: String) {
     let pct = |s: SharedString| s.trim_end_matches('%').parse().unwrap_or(100);
     let f3 = |v: [f32; 3]| v.map(|x| x as f64);
     let snap = Snapshot {
@@ -104,6 +107,8 @@ pub(super) fn publish(ui: &AppWindow, a: &App) {
         job_bounds: a.job_bounds.clone(),
         job_loaded: ui.get_job_loaded(),
         job_running: a.job_running,
+        homing: a.homing,
+        closing_refused: super::callbacks::closing_refusal(ui, a).is_some(),
         job_suspended: ui.get_job_suspended(),
         tool_change_text: ui.get_tool_change_text().into(),
         job_warning: a.job_warning.clone(),
@@ -131,19 +136,16 @@ pub(super) fn publish(ui: &AppWindow, a: &App) {
         history_rev: a.history_rev,
         surfacing: surf_values(&a.settings),
         surfacing_info: a.settings.surfacing().summary(),
-        level: {
-            let p = autolevel::panel(a);
-            shared::LevelSnap {
-                zone: p.zone,
-                map: p.map,
-                map_kind: p.kind,
-                on: a.level_on,
-                run: p.run,
-                flat: a.flat_text.clone(),
-                badge: autolevel::badge(a),
-                step: a.settings.grid_step,
-                margin: a.settings.grid_margin,
-            }
+        level: shared::LevelSnap {
+            zone: level.zone,
+            map: level.map,
+            map_kind: level.kind,
+            on: a.level_on,
+            run: level.run,
+            flat: a.flat_text.clone(),
+            badge,
+            step: a.settings.grid_step,
+            margin: a.settings.grid_margin,
         },
     };
     if let Ok(mut s) = a.shared.lock() {

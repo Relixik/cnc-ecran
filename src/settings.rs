@@ -6,6 +6,17 @@ use std::path::{Path, PathBuf};
 
 use crate::actions::SettingField;
 
+/// Writes through a temp file renamed over `path`: a power cut mid-write leaves the old file, never a truncated one.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Clés numériques de `reglages.txt`.
 const KEYS: [(&str, SettingField); 14] = [
     ("palpage_epaisseur_plaque", SettingField::Plate),
@@ -89,6 +100,10 @@ impl Default for Settings {
 }
 
 pub fn config_dir() -> PathBuf {
+    // Les tests créent de vraies App : dans `config/`, ils liraient la reprise locale et effaceraient la carte.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
+    }
     if let Ok(d) = std::env::var("CNC_CONFIG_DIR") {
         return PathBuf::from(d);
     }
@@ -128,7 +143,10 @@ impl Settings {
         };
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
-            let Ok(v) = v.trim().parse::<f64>() else { continue };
+            // Virgule décimale française acceptée, comme au pavé.
+            let Ok(v) = v.trim().replace(',', ".").parse::<f64>() else {
+                continue;
+            };
             let k = k.trim();
             if k == "broche_relais" {
                 s.spindle_relay = v != 0.0;
@@ -163,41 +181,16 @@ impl Settings {
 
     fn save_in(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        let text = format!(
-            "# Réglages de l'écran CNC (modifiés depuis l'écran)\n\
-             palpage_epaisseur_plaque = {}\n\
-             palpage_descente_max = {}\n\
-             palpage_vitesse = {}\n\
-             palpage_degagement = {}\n\
-             broche_vitesse = {}\n\
-             # 1 si un relais sur la sortie broche de GRBL commande la défonceuse, 0 sinon\n\
-             broche_relais = {}\n\
-             nivelage_pas = {}\n\
-             nivelage_marge = {}\n\
-             surfacage_x = {}\n\
-             surfacage_y = {}\n\
-             surfacage_fraise = {}\n\
-             surfacage_recouvrement = {}\n\
-             surfacage_profondeur = {}\n\
-             surfacage_passe = {}\n\
-             surfacage_avance = {}\n",
-            fmt_num(self.plate),
-            fmt_num(self.depth),
-            fmt_num(self.feed),
-            fmt_num(self.retract),
-            fmt_num(self.spindle),
-            u8::from(self.spindle_relay),
-            fmt_num(self.grid_step),
-            fmt_num(self.grid_margin),
-            fmt_num(self.surf_x),
-            fmt_num(self.surf_y),
-            fmt_num(self.surf_tool),
-            fmt_num(self.surf_overlap),
-            fmt_num(self.surf_depth),
-            fmt_num(self.surf_pass),
-            fmt_num(self.surf_feed)
+        let mut s = self.clone();
+        let mut text = String::from("# Réglages de l'écran CNC (modifiés depuis l'écran)\n");
+        for (name, f) in KEYS {
+            text += &format!("{name} = {}\n", fmt_num(*s.field_mut(f)));
+        }
+        text += &format!(
+            "# 1 si un relais sur la sortie broche de GRBL commande la défonceuse, 0 sinon\nbroche_relais = {}\n",
+            u8::from(self.spindle_relay)
         );
-        std::fs::write(Self::path(dir), text)
+        write_atomic(&Self::path(dir), &text)
     }
 
     pub fn surfacing(&self) -> crate::surfacing::Surfacing {
@@ -283,7 +276,7 @@ fn macros_text(macros: &[(String, Vec<String>)]) -> String {
 /// Réécrit `macros.txt` (les commentaires ajoutés à la main sont perdus).
 pub fn save_macros(macros: &[(String, Vec<String>)]) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir())?;
-    std::fs::write(macros_path(), macros_text(macros))
+    write_atomic(&macros_path(), &macros_text(macros))
 }
 
 #[cfg(test)]
@@ -311,6 +304,13 @@ mod tests {
         // Descente et dégagement déjà coupés par la course.
         assert_eq!(s.probe_lines_at(0.0, 3.2, 2.0, 1.5)[1], "G38.2 Z1.2 F20");
         assert_eq!(s.probe_lines_at(0.0, 3.2, 2.0, 1.5)[3], "G0 Z16.85");
+    }
+
+    /// Tests build real `App`s: on `config/` they would read the local resume point and delete the simulator's map.
+    #[test]
+    fn tests_never_touch_the_real_config() {
+        let d = config_dir();
+        assert!(d.starts_with(std::env::temp_dir()), "{}", d.display());
     }
 
     #[test]
@@ -347,7 +347,8 @@ mod tests {
 
     #[test]
     fn save_and_reload() {
-        let dir = std::env::temp_dir().join(format!("cnc-ecran-test-{}", std::process::id()));
+        // Not `config_dir()`: the other tests' apps live there, and this one deletes its folder.
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-save-{}", std::process::id()));
         let s = Settings {
             plate: 15.35,
             depth: 12.0,
@@ -365,6 +366,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Every key written comes back: a name mistyped on save would silently fall back to its default.
+    #[test]
+    fn every_setting_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-every-{}", std::process::id()));
+        let mut s = Settings::default();
+        for (_, f) in KEYS {
+            let (lo, hi) = range(f);
+            *s.field_mut(f) = lo + (hi - lo) / 3.0;
+        }
+        let want = s.clone();
+        s.save_in(&dir).unwrap();
+        let got = Settings::load_from(&dir);
+        let _ = std::fs::remove_dir_all(dir);
+        for (name, f) in KEYS {
+            let (mut got, mut want) = (got.clone(), want.clone());
+            let (g, w) = (*got.field_mut(f), *want.field_mut(f));
+            assert!((g - w).abs() < 1e-3, "{name}: {g} != {w}");
+        }
+    }
+
     /// `reglages.txt` is edited by hand: a value the keypad would refuse keeps its default. A probe feed of 1500
     /// overshoots the plate by millimetres; a zero descent makes GRBL refuse the G38.2 (error:33) and the G10 L20
     /// after it still runs with the bit in the air; a zero grid step gives an endless grid.
@@ -375,7 +396,7 @@ mod tests {
         std::fs::write(
             Settings::path(&dir),
             "palpage_vitesse = 1500\npalpage_descente_max = 0\nnivelage_pas = 0\npalpage_degagement = NaN\n\
-             palpage_epaisseur_plaque = 15.35\n",
+             palpage_epaisseur_plaque = 15,35\n",
         )
         .unwrap();
         let s = Settings::load_from(&dir);
@@ -399,6 +420,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(Settings::path(&dir), "broche_relais = 1\n").unwrap();
         assert!(Settings::load_from(&dir).spindle_relay);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A power cut while saving must leave the previous file, not an empty one: the plate would fall back to its
+    /// default and every Z zero would be off by the difference. A write that fails leaves the old file whole.
+    #[test]
+    fn a_failed_save_keeps_the_previous_file() {
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(Settings::path(&dir), "palpage_epaisseur_plaque = 15.35\n").unwrap();
+        // The temp file cannot be created: the write is refused before touching the real one.
+        std::fs::create_dir_all(dir.join("reglages.txt.tmp")).unwrap();
+        assert!(Settings::default().save_in(&dir).is_err());
+        assert_eq!(Settings::load_from(&dir).plate, 15.35);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

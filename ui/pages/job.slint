@@ -27,7 +27,6 @@ export component JobPage inherits HorizontalLayout {
     in property <bool> job-running;
     in property <bool> check-mode;
     in property <bool> connected;
-    in property <int> state-kind;
     in property <string> ov-feed;
     in property <string> ov-rapid;
     callback path-preset(int);
@@ -38,8 +37,6 @@ export component JobPage inherits HorizontalLayout {
     callback show-bounds();
     callback start-job();
     callback edit(int);
-    callback resume();
-    callback pause();
     callback realtime(int);
 
     padding: 8px;
@@ -276,7 +273,7 @@ export component JobPage inherits HorizontalLayout {
                     if root.progress-left != "-": Stat { label: root.progress-left == "terminé" ? "Usinage" : "Restant estimé"; value: root.progress-left; }
                 }
                 Rectangle { }
-                // Démarrer à l'arrêt ; pendant l'usinage, le même bouton met en pause ou reprend.
+                // Pendant l'usinage, PAUSE/REPRISE est celui de la barre du haut, seul à connaître le verrouillage.
                 if !root.job-running: HorizontalLayout {
                     height: 50px;
                     spacing: 6px;
@@ -295,22 +292,6 @@ export component JobPage inherits HorizontalLayout {
                         size: 11px;
                         enabled: root.job-loaded && root.connected && root.idle && !root.check-mode;
                         clicked => { root.edit(30); }
-                    }
-                }
-                if root.job-running: Btn {
-                    height: 50px;
-                    text: root.state-kind == 3 ? "REPRISE" : "PAUSE";
-                    icon: root.state-kind == 3 ? Icons.play : Icons.pause;
-                    size: 16px;
-                    icon-size: 24px;
-                    bg: root.state-kind == 3 ? Pal.success : Pal.warning;
-                    enabled: root.connected && (root.state-kind == 2 || root.state-kind == 3 || root.state-kind == 5);
-                    clicked => {
-                        if (root.state-kind == 3) {
-                            root.resume();
-                        } else {
-                            root.pause();
-                        }
                     }
                 }
             }

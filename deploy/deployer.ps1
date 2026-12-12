@@ -1,11 +1,13 @@
 # Compile pour le CB1 (via Docker) puis installe et redémarre l'écran CNC.
-# Usage : powershell -File deploy\deployer.ps1 [-Ip 192.168.1.50] [-SansCompiler]
+# Usage : powershell -File deploy\deployer.ps1 [-Ip 192.168.1.50] [-SansCompiler] [-Force]
 param(
     [string]$Ip = "192.168.1.50",
     [string]$User = "cnc",
     [string]$Password = "",
     [string]$HostKey = "",
-    [switch]$SansCompiler
+    [switch]$SansCompiler,
+    # Redémarre même si l'état de l'écran est illisible (appli plantée).
+    [switch]$Force
 )
 $ErrorActionPreference = "Stop"
 $racine = Split-Path -Parent $PSScriptRoot
@@ -13,6 +15,7 @@ $bin = Join-Path $racine "target-cb1\aarch64-unknown-linux-gnu\release\cnc-ecran
 
 if (-not $SansCompiler) {
     docker build -q -t cnc-ecran-cross (Join-Path $racine "deploy") | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "échec de l'image Docker" }
     docker run --rm -v "${racine}:/src" -v cnc-ecran-cargo:/usr/local/cargo/registry -w /src `
         -e CARGO_TARGET_DIR=/src/target-cb1 cnc-ecran-cross `
         cargo build --release --target aarch64-unknown-linux-gnu
@@ -21,7 +24,9 @@ if (-not $SansCompiler) {
 
 $ssh = @("-batch", "-hostkey", $HostKey, "-pw", $Password)
 pscp @ssh -q $bin "${User}@${Ip}:/home/${User}/cnc-ecran/cnc-ecran.new"
+if ($LASTEXITCODE -ne 0) { throw "échec de la copie du programme" }
 pscp @ssh -q (Join-Path $racine "deploy\cnc-ecran.service") "${User}@${Ip}:/tmp/cnc-ecran.service"
+if ($LASTEXITCODE -ne 0) { throw "échec de la copie du service" }
 # Les fins de ligne Windows (CRLF) cassent le script bash côté CB1 : on les retire.
 $distant = @"
 set -e
@@ -42,7 +47,23 @@ S systemctl daemon-reload
 # L'interface web de l'écran remplace CNCjs (qui bloquerait aussi le port série).
 S systemctl disable --now cncjs.service
 S systemctl enable cnc-ecran.service
+# Second contrôle sur place : la session SSH a pris quelques secondes depuis celui du PC. Sans les guillemets (cf. \042).
+# `closing_refused` est la règle de l'appli ; les autres champs couvrent un écran plus ancien.
+if curl -s -m 5 http://localhost/api/state | grep -Eq '(closing_refused|job_running|moving|homing).:true|state_kind.:[25][,}]'; then
+  echo 'machine en mouvement ou broche en marche : redémarrage annulé, le nouveau programme sera pris au prochain démarrage' >&2; exit 3
+fi
 S systemctl restart cnc-ecran.service
 sleep 2; systemctl is-active cnc-ecran
 "@ -replace "`r", ""
+# Juste avant le redémarrage : il couperait la liaison, plus de STOP pour un usinage, un jog ou un $H en cours, ni pour
+# la défonceuse sur le relais. L'appli refuse alors elle-même de fermer le port : `closing_refused`.
+try { $etat = Invoke-RestMethod -TimeoutSec 5 "http://${Ip}/api/state" } catch { $etat = $null }
+if (-not $etat -and -not $Force) {
+    throw "état de l'écran illisible sur http://${Ip} : déploiement annulé (relancer avec -Force si l'appli est arrêtée)"
+}
+# Les autres champs couvrent un écran d'avant `closing_refused` (`homing` et `state_kind` : d'avant `moving`).
+if ($etat -and ($etat.closing_refused -or $etat.job_running -or $etat.moving -or $etat.homing -or $etat.state_kind -in 2, 5)) {
+    throw "machine en mouvement ou broche en marche sur le CB1 : déploiement annulé, relancer avec -SansCompiler une fois tout arrêté"
+}
 plink @ssh -ssh "${User}@${Ip}" $distant
+if ($LASTEXITCODE -ne 0) { throw "échec de l'installation sur le CB1 (code $LASTEXITCODE)" }

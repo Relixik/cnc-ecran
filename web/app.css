@@ -109,7 +109,7 @@ svg.i { width: 18px; height: 18px; fill: currentColor; flex: none; }
 .view-bar { margin-top: 4px; }
 .view-bar button { min-height: 36px; padding: 0 12px; margin-left: 4px; }
 .view { flex: 1; min-height: 240px; background: var(--bg); border-radius: 4px; margin-top: 8px; position: relative; }
-.view canvas { width: 100%; height: 100%; display: block; }
+.view canvas { width: 100%; height: 100%; display: block; touch-action: none; }
 .view-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--dim); text-align: center; line-height: 2.4; }
 .progress { height: 12px; background: var(--field); border-radius: 6px; margin-top: 8px; overflow: hidden; flex: none; }
 #bar { height: 100%; width: 0; background: var(--primary); transition: width .3s; }
@@ -185,6 +185,8 @@ details.fold[open] summary { margin-bottom: 8px; }
 /* Narrow screens (tablet): one column, the page scrolls. */
 @media (max-width: 1200px) {
   body { overflow: auto; height: auto; }
+  /* The page scrolls: the header, with the one STOP, stays on screen and wraps instead of overflowing. */
+  header { position: sticky; top: 0; z-index: 3; flex-wrap: wrap; }
   main { grid-template-columns: 1fr; }
   .col { overflow: visible; }
   .center .job { min-height: 0; }

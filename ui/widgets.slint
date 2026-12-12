@@ -80,6 +80,21 @@ export component Btn inherits Rectangle {
     }
 }
 
+// Rangée G54…G59, le repère actif en surbrillance : la même pour la fenêtre du repère et la page Machine.
+export component WcsRow inherits HorizontalLayout {
+    in property <string> wcs;
+    in property <bool> enabled;
+    in property <length> size: 14px;
+    callback picked(string);
+    for w in ["G54", "G55", "G56", "G57", "G58", "G59"]: Btn {
+        text: w;
+        size: root.size;
+        bg: w == root.wcs ? Pal.primary : Pal.btn;
+        enabled: root.enabled;
+        clicked => { root.picked(w); }
+    }
+}
+
 // Panneau à en-tête (icône + titre), contenu en dessous.
 export component Panel inherits Rectangle {
     in property <string> title;

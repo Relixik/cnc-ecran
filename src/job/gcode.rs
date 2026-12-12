@@ -43,6 +43,11 @@ pub fn code(v: f64) -> i32 {
     (v * 10.0).round() as i32
 }
 
+/// Motion modes (G0 G1 G2 G3 G38.2-5 G80), as `code` numbers.
+pub fn is_motion(n: i32) -> bool {
+    matches!(n, 0 | 10 | 20 | 30 | 382..=385 | 800)
+}
+
 /// `G` word for a code × 10: 170 → "G17", 382 → "G38.2".
 pub fn g_word(n: i32) -> String {
     if n % 10 == 0 {
@@ -98,7 +103,7 @@ impl Modal {
         for (c, v) in words(line) {
             let n = code(v);
             match (c, n) {
-                (b'G', 0 | 10 | 20 | 30 | 382..=385 | 800) => self.motion = n,
+                (b'G', n) if is_motion(n) => self.motion = n,
                 (b'G', 900) => self.absolute = true,
                 (b'G', 910) => self.absolute = false,
                 (b'G', 200) => self.inches = true,
@@ -108,8 +113,15 @@ impl Modal {
                 (b'G', 940) => self.inverse_time = false,
                 (b'G', 540..=590) if n % 10 == 0 => self.wcs = Some(n),
                 (b'M', 30 | 40 | 50) => self.spindle = n,
-                // M2/M30 end the program: GRBL stops the spindle.
-                (b'M', 20 | 300) => self.spindle = 50,
+                // M2/M30 end the program: GRBL resets these modes (`gcode.c`, program flow completed).
+                (b'M', 20 | 300) => {
+                    self.motion = 10;
+                    self.absolute = true;
+                    self.plane = 170;
+                    self.inverse_time = false;
+                    self.wcs = Some(540);
+                    self.spindle = 50;
+                }
                 (b'F', _) => f = Some(v),
                 (b'S', _) => self.speed = Some(v),
                 (b'T', _) if v >= 0.0 => self.tool = Some(v as u32),
@@ -147,6 +159,17 @@ impl Modal {
         s
     }
 
+    /// `frame_line` in mm, absolute, units per minute: the lines the screen adds give their own values in those.
+    pub fn mm_frame_line(&self) -> String {
+        Modal {
+            inches: false,
+            absolute: true,
+            inverse_time: false,
+            ..self.clone()
+        }
+        .frame_line()
+    }
+
     /// One line that puts GRBL back in this state (spindle aside), before the program goes on with `next`. A probe or
     /// arc mode becomes G80: an axis word left alone must not start a probe, and GRBL refuses G2/G3 without one
     /// (error:26), dropping the whole line. Under G80 GRBL refuses any axis word, even on G28/G30 (error:31): before
@@ -155,9 +178,7 @@ impl Modal {
         let w = words(next);
         let retract = matches!(non_modal_axes(&w), Some(280 | 300))
             && w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z'))
-            && !w
-                .iter()
-                .any(|&(c, v)| c == b'G' && matches!(code(v), 0 | 10 | 20 | 30 | 382..=385 | 800));
+            && !w.iter().any(|&(c, v)| c == b'G' && is_motion(code(v)));
         let motion = match self.motion {
             20 | 30 | 382..=385 if retract => 0,
             20 | 30 | 382..=385 => 800,
@@ -367,13 +388,7 @@ pub fn xy_return_line(modal: &Modal, xy: [Option<f64>; 2]) -> Option<String> {
     if axes.is_empty() {
         return None;
     }
-    let mm = Modal {
-        inches: false,
-        absolute: true,
-        inverse_time: false,
-        ..modal.clone()
-    };
-    Some(format!("{} G0{axes}", mm.frame_line()))
+    Some(format!("{} G0{axes}", modal.mm_frame_line()))
 }
 
 /// First M6 of a file (1-based line) a resume cannot handle: the X/Y it happens at comes from relative moves, or the
@@ -429,27 +444,6 @@ pub fn wcs_used(lines: &[String]) -> Vec<String> {
         }
     }
     used
-}
-
-/// X/Y bounds (min, max) of the cutting moves (below Z0) of a program started from `start` (work, mm): a G91
-/// program cuts from where the bit is.
-pub fn cut_bounds(lines: &[String], start: [f64; 3]) -> Option<([f64; 2], [f64; 2])> {
-    let mut t = Tracker::new(start);
-    let mut b: Option<([f64; 2], [f64; 2])> = None;
-    for l in lines {
-        let Some(m) = t.step(l) else { continue };
-        if !(matches!(m.motion, 0 | 10 | 20 | 30) && (m.from[2] < 0.0 || m.to[2] < 0.0)) {
-            continue;
-        }
-        for p in [m.from, m.to] {
-            let (lo, hi) = b.get_or_insert(([p[0], p[1]], [p[0], p[1]]));
-            for k in 0..2 {
-                lo[k] = lo[k].min(p[k]);
-                hi[k] = hi[k].max(p[k]);
-            }
-        }
-    }
-    b
 }
 
 #[cfg(test)]
@@ -570,22 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn cut_bounds_keep_only_moves_below_zero() {
-        let l = lines(&[
-            "G0Z5",
-            "G0X-20Y-20",
-            "X10Y10",
-            "G1Z-0.1",
-            "X30",
-            "Y20",
-            "G0Z5",
-            "X90Y90",
-        ]);
-        assert_eq!(cut_bounds(&l, [0.0; 3]), Some(([10.0, 10.0], [30.0, 20.0])));
-        assert_eq!(cut_bounds(&lines(&["G0Z5", "X10"]), [0.0; 3]), None);
-    }
-
-    #[test]
     fn machine_moves_of_a_program() {
         let l = lines(&[
             "G21", "G53G0Z-1", "G0X5", "G20", "G53G0X-1", "G28G91Z0", "G30", "G53", "G28.1",
@@ -636,6 +614,9 @@ mod tests {
         let m = Modal::after(&lines(&["G54", "G1Z-1F150", "X5", "M30"]));
         assert_eq!(m.restore_line(""), "G21 G90 G17 G94 G54 G1 F150");
         assert_eq!(m.spindle, 50);
+        // Two programs end to end: GRBL runs the second one in G54 G90 G17 G94 G1, whatever the first one chose.
+        let m = Modal::after(&lines(&["G55G91G18G93G0X1", "M30"]));
+        assert_eq!(m.restore_line(""), "G21 G90 G17 G94 G54 G1");
     }
 
     /// Under G80 GRBL refuses any axis word, even on G28/G30 (error:31): before such a line, an arc or probe mode is

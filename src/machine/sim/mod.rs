@@ -12,6 +12,9 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::grbl::{LINE_MAX, clean_gcode_line};
+use crate::job::gcode::{code, is_motion};
+
 const PLANNER: usize = 15;
 /// Durée du freinage après `!` en temps réel (divisée par l'accélération du temps).
 const BRAKE: Duration = Duration::from_millis(100);
@@ -22,8 +25,6 @@ const TRAVEL: [f64; 3] = [400.0, 400.0, 75.0];
 /// GRBL 1.1h garde 128 octets (anneau de 129 cases, `serial.c`) ; le simulateur s'arrête à 127, la limite de la
 /// liaison, pour que les tests vérifient sa marge.
 const RX_USABLE: usize = 127;
-/// `LINE_BUFFER_SIZE` de GRBL (80) moins la fin de ligne.
-const LINE_MAX: usize = 79;
 /// GRBL n'ajoute WCO et Ov qu'à certains rapports.
 const WCO_EVERY: u32 = 10;
 const OV_EVERY: u32 = 10;
@@ -142,6 +143,8 @@ pub struct Sim {
     spindle: f64,
     /// Broche modale : 3, 4, ou 5 (arrêtée).
     spindle_mode: u8,
+    /// Arrosage modal : 7, 8, ou 9 (coupé).
+    coolant: u8,
     ov_feed: u32,
     ov_rapid: u32,
     ov_spindle: u32,
@@ -168,6 +171,8 @@ pub struct Sim {
     lock_ok: bool,
     /// Ligne `[PRB:…]` du dernier palpage, répétée à la fin de `$#` comme GRBL.
     last_probe: String,
+    /// `$N0`, `$N1` (non rejouées au reset).
+    startup: [String; 2],
     log: Option<SimLogRef>,
 }
 
@@ -198,6 +203,7 @@ impl Sim {
             feed: 0.0,
             spindle: 0.0,
             spindle_mode: 5,
+            coolant: 9,
             ov_feed: 100,
             ov_rapid: 100,
             ov_spindle: 100,
@@ -217,6 +223,7 @@ impl Sim {
             locked: false,
             lock_ok: false,
             last_probe: "[PRB:0.000,0.000,0.000:0]".into(),
+            startup: Default::default(),
             log,
         };
         if opts.boot.is_zero() {
@@ -317,8 +324,8 @@ impl Sim {
             let dist = d.iter().map(|v| v * v).sum::<f64>().sqrt();
             let t = if speed > 0.0 { dist / speed } else { 0.0 };
             if t <= dt {
-                // Une ligne attend de la place dans la file : `mc_line` reviendra au reset, et elle aura son `ok`.
-                let blocked = self.moves.len() >= PLANNER && !self.lines.is_empty();
+                // Une ligne attend la file : elle reviendra au reset, et elle aura son `ok`.
+                let blocked = self.line_waits();
                 self.pos = m.target;
                 self.moves.pop_front();
                 dt -= t;
@@ -395,11 +402,7 @@ impl Sim {
             self.alarm = true;
             self.say("ALARM:3");
         }
-        if self.homing_ok
-            || self.lock_ok
-            || self.pause.is_some()
-            || (self.moves.len() >= PLANNER && !self.lines.is_empty())
-        {
+        if self.homing_ok || self.lock_ok || self.pause.is_some() || self.line_waits() {
             self.say("ok");
         }
         self.reboot();
@@ -429,6 +432,7 @@ impl Sim {
         self.planned = self.pos;
         self.spindle = 0.0;
         self.spindle_mode = 5;
+        self.coolant = 9;
         self.absolute = true;
         self.inches = false;
         self.motion = 0;
@@ -486,22 +490,6 @@ impl Sim {
             self.ov_count = 0;
         }
         true
-    }
-
-    /// Retire espaces et commentaires comme GRBL, en majuscules.
-    fn strip(raw: &str) -> String {
-        let mut out = String::new();
-        let mut paren = false;
-        for c in raw.chars() {
-            match c {
-                '(' => paren = true,
-                ')' => paren = false,
-                ';' if !paren => break,
-                _ if paren || c.is_whitespace() => {}
-                c => out.push(c.to_ascii_uppercase()),
-            }
-        }
-        out
     }
 
     fn words(line: &str) -> Vec<(char, f64)> {
@@ -587,12 +575,97 @@ impl Sim {
         }
     }
 
-    /// Exécute une ligne et renvoie le code d'erreur éventuel.
+    /// Exécute une ligne et renvoie le code d'erreur éventuel. Une ligne refusée ne change aucun mode : GRBL ne
+    /// recopie le bloc dans son état qu'une fois tous les contrôles passés (`gcode.c`). M2/M30 remettent ensuite
+    /// G1 G90 M5 et les corrections à 100 %, et l'annoncent, en mode test aussi.
     fn exec(&mut self, raw: &str) -> Result<(), u32> {
-        let line = Self::strip(raw);
-        if line.is_empty() {
-            return Ok(());
+        let modes = (
+            self.motion,
+            self.absolute,
+            self.inches,
+            self.feed,
+            self.spindle,
+            self.spindle_mode,
+            self.coolant,
+        );
+        if let Err(e) = self.block(raw) {
+            if e != u32::MAX {
+                (
+                    self.motion,
+                    self.absolute,
+                    self.inches,
+                    self.feed,
+                    self.spindle,
+                    self.spindle_mode,
+                    self.coolant,
+                ) = modes;
+            }
+            return Err(e);
         }
+        if Self::ends_program(raw) {
+            self.motion = 10;
+            self.absolute = true;
+            self.spindle_mode = 5;
+            self.coolant = 9;
+            (self.ov_feed, self.ov_rapid, self.ov_spindle) = (100, 100, 100);
+            self.ov_count = 0;
+            self.say("[MSG:Pgm End]");
+        }
+        Ok(())
+    }
+
+    /// Mot `M` ou `G` de la ligne parmi `m` ou `g` (codes de `code`), hors commande `$`.
+    fn has_code(raw: &str, m: &[i32], g: &[i32]) -> bool {
+        clean_gcode_line(raw).is_some_and(|l| {
+            !l.starts_with('$')
+                && Self::words(&l).iter().any(|&(c, v)| match c {
+                    'M' => m.contains(&code(v)),
+                    'G' => g.contains(&code(v)),
+                    _ => false,
+                })
+        })
+    }
+
+    fn ends_program(raw: &str) -> bool {
+        Self::has_code(raw, &[20, 300], &[])
+    }
+
+    /// La ligne en tête ne peut pas être lue : file pleine (`mc_line`), ou une ligne qui vide d'abord la file
+    /// (`protocol_buffer_synchronize`). Pendant un jog, elle est lue et refusée (error:9).
+    fn line_waits(&self) -> bool {
+        let Some(next) = self.lines.front() else {
+            return false;
+        };
+        self.moves.len() >= PLANNER || (!self.moves.is_empty() && !self.jogging() && self.syncs(next))
+    }
+
+    /// Comme `gcode.c` : M2/M30 et G4 vident toujours la file ; la broche (`spindle_sync`) et l'arrosage
+    /// (`coolant_sync`) seulement quand leur état change, vitesse comprise broche en marche.
+    fn syncs(&self, raw: &str) -> bool {
+        let Some(l) = clean_gcode_line(raw).filter(|l| !l.starts_with('$')) else {
+            return false;
+        };
+        let w = Self::words(&l);
+        let m = |n: i32| w.iter().any(|&(c, v)| c == 'M' && code(v) == n);
+        if m(20) || m(300) || w.iter().any(|&(c, v)| c == 'G' && code(v) == 40) {
+            return true;
+        }
+        let last = |codes: [i32; 3], now: u8| codes.into_iter().rev().find(|&n| m(n)).map_or(now, |n| (n / 10) as u8);
+        let mode = last([30, 40, 50], self.spindle_mode);
+        let speed = w
+            .iter()
+            .rev()
+            .find(|&&(c, _)| c == 'S')
+            .map_or(self.spindle, |&(_, v)| v);
+        mode != self.spindle_mode
+            || (mode != 5 && speed != self.spindle)
+            || last([70, 80, 90], self.coolant) != self.coolant
+    }
+
+    fn block(&mut self, raw: &str) -> Result<(), u32> {
+        let Some(line) = clean_gcode_line(raw) else {
+            return Ok(());
+        };
         if line.len() > LINE_MAX {
             return Err(11);
         }
@@ -610,27 +683,16 @@ impl Sim {
             if v.is_nan() {
                 return Err(2);
             }
-            let code = (v * 10.0).round() as i32;
-            if (c == 'G' && !G_CODES.contains(&code))
-                || (c == 'M' && (code % 10 != 0 || !M_CODES.contains(&(code / 10))))
-            {
+            let n = code(v);
+            if (c == 'G' && !G_CODES.contains(&n)) || (c == 'M' && (n % 10 != 0 || !M_CODES.contains(&(n / 10)))) {
                 return Err(20);
             }
         }
-        let gs: Vec<i32> = w
-            .iter()
-            .filter(|&&(c, _)| c == 'G')
-            .map(|&(_, v)| (v * 10.0).round() as i32)
-            .collect();
+        let gs: Vec<i32> = w.iter().filter(|&&(c, _)| c == 'G').map(|&(_, v)| code(v)).collect();
         // Comme `gcode.c` : sous G80, tout mot d'axe est refusé, même sur G28/G30/G10/G92 (error:31) ; G2/G3 écrit sans
         // axe est refusé (error:26). La ligne entière est alors ignorée.
         let named: Vec<usize> = w.iter().filter_map(|&(c, _)| Self::axis(c)).collect();
-        let motion = gs
-            .iter()
-            .rev()
-            .find(|g| matches!(g, 0 | 10 | 20 | 30 | 382..=385 | 800))
-            .copied()
-            .unwrap_or(self.motion);
+        let motion = gs.iter().rev().find(|&&g| is_motion(g)).copied().unwrap_or(self.motion);
         if motion == 800 && !named.is_empty() {
             return Err(31);
         }
@@ -653,12 +715,15 @@ impl Sim {
         }
         let scale = if self.inches { 25.4 } else { 1.0 };
         for &(c, v) in &w {
-            match (c, (v * 10.0).round() as i32) {
+            match (c, code(v)) {
                 ('M', 0) if !self.check => self.pause = Some(Pause::Sync),
                 ('M', 30) => self.spindle_mode = 3,
                 ('M', 40) => self.spindle_mode = 4,
                 // M2 et M30 arrêtent la broche comme M5.
                 ('M', 50 | 20 | 300) => self.spindle_mode = 5,
+                ('M', 70) => self.coolant = 7,
+                ('M', 80) => self.coolant = 8,
+                ('M', 90) => self.coolant = 9,
                 ('F', _) => self.feed = v * scale,
                 ('S', _) => self.spindle = v,
                 _ => {}
@@ -718,16 +783,17 @@ impl Sim {
         if (382..=385).contains(&self.motion) && !home {
             return self.probe(target);
         }
+        // Avance contrôlée avant le mode test, comme dans `gc_execute_line`.
+        let rapid = self.motion == 0 || home;
+        let feed = if rapid { RAPID } else { self.feed };
+        if feed <= 0.0 {
+            return Err(22);
+        }
         if self.check {
             // Les lignes suivantes partent de la position du programme, comme dans `gc_state`.
             self.soft_check(target)?;
             self.planned = target;
             return Ok(());
-        }
-        let rapid = self.motion == 0 || home;
-        let feed = if rapid { RAPID } else { self.feed };
-        if feed <= 0.0 {
-            return Err(22);
         }
         let (t, to_switch) = self.bound(target, false)?;
         self.moves.push_back(Move {
@@ -815,6 +881,7 @@ impl Sim {
                 self.homing_ok = true;
             }
             "HZ" => {
+                self.alarm = false;
                 let mut t = self.planned;
                 t[2] = 0.0;
                 self.moves.push_back(Move {
@@ -858,17 +925,30 @@ impl Sim {
                 self.say("[OPT:VZH,15,128]");
             }
             "G" => self.say(&format!(
-                "[GC:G{} G54 G17 G{} G{} G94 M{} M9 T0 F{} S{}]",
+                "[GC:G{} G54 G17 G{} G{} G94 M{} M{} T0 F{} S{}]",
                 self.motion as f64 / 10.0,
                 if self.inches { 20 } else { 21 },
                 if self.absolute { 90 } else { 91 },
                 self.spindle_mode,
+                self.coolant,
                 self.feed,
                 self.spindle
             )),
             "N" => {
-                self.say("$N0=");
-                self.say("$N1=");
+                for (i, l) in self.startup.clone().iter().enumerate() {
+                    self.say(&format!("$N{i}={l}"));
+                }
+            }
+            // GRBL exécute la ligne pour la valider avant de l'enregistrer (`system.c`).
+            r if r.starts_with('N') && r.contains('=') => {
+                let (n, line) = r[1..].split_once('=').unwrap_or_default();
+                let i = n.parse::<usize>().ok().filter(|&i| i < 2).ok_or(3u32)?;
+                // `gc_execute_line` ne lit que du G-code : une commande `$` n'a pas de lettre en tête (error:1).
+                if line.starts_with('$') {
+                    return Err(1);
+                }
+                self.exec(line)?;
+                self.startup[i] = line.to_string();
             }
             "#" => {
                 let w = self.wco;
@@ -902,12 +982,15 @@ impl Sim {
             }
             r if r.starts_with("J=") => {
                 let w = Self::words(&r[2..]);
-                let g = |n: f64| w.iter().any(|&(c, v)| c == 'G' && (v * 10.0).round() == n * 10.0);
-                // G53 : cotes machine, absolues même en G91 (`gcode.c`).
-                let (machine, rel) = (g(53.0), g(91.0) && !g(53.0));
+                let g = |n: i32| w.iter().any(|&(c, v)| c == 'G' && code(v) == n);
+                // Modes absents de la ligne : ceux du parseur (`gcode.c`). G53 : cotes machine, absolues même en G91.
+                let machine = g(530);
+                let rel = (g(910) || (!g(900) && !self.absolute)) && !machine;
+                let scale = if g(200) || (!g(210) && self.inches) { 25.4 } else { 1.0 };
                 let mut feed = 0.0;
                 let mut t = self.planned;
                 for &(c, v) in &w {
+                    let v = v * scale;
                     match c {
                         'F' => feed = v,
                         'X' | 'Y' | 'Z' => {
@@ -978,7 +1061,7 @@ impl Sim {
                 _ => {}
             }
             // En Hold, la boucle principale de GRBL est bloquée dans `protocol_exec_rt_suspend` : aucune ligne lue.
-            if self.hold || self.pause.is_some() || self.homing_ok || self.moves.len() >= PLANNER {
+            if self.hold || self.pause.is_some() || self.homing_ok || self.line_waits() {
                 return;
             }
             let Some(l) = self.lines.pop_front() else { return };

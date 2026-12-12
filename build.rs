@@ -1,3 +1,3 @@
-fn main() {
-    slint_build::compile("ui/main.slint").expect("compilation de l'interface Slint");
+fn main() -> Result<(), slint_build::CompileError> {
+    slint_build::compile("ui/main.slint")
 }

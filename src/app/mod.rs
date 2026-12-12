@@ -96,6 +96,8 @@ pub(super) struct App {
     level_on: bool,
     /// Palpage de grille ou contrôle de planéité en cours (envoyé comme un usinage).
     probe_run: Option<autolevel::ProbeRun>,
+    /// Usinage lancé en mode test ($C) : rien n'est coupé, ni reprise ni historique.
+    job_test: bool,
     /// Résultat du dernier contrôle de planéité.
     flat_text: String,
     /// Zone X/Y des coupes (sous Z0) du programme chargé, calculée au chargement.
@@ -111,6 +113,8 @@ pub(super) struct App {
     grbl_relative: bool,
     /// Envoi de la dernière ligne qui peut déplacer l'origine pièce (voir `perform::origin_settling`).
     origin_sent: Option<Instant>,
+    /// Envoi du dernier déplacement hors jog (aller à, palpage, console, macro) : voir `perform::gate_state`.
+    motion_sent: Option<Instant>,
     /// Repère actif lu avec `$G` ; vide tant qu'il n'est pas connu.
     wcs: String,
     /// Repère actif avant un redémarrage de GRBL, quand ce n'était pas G54 ; vidé quand l'utilisateur choisit un repère.
@@ -130,8 +134,9 @@ pub(super) struct App {
     tool_change_z: Option<f32>,
     /// Avertissement « hors limites » affiché sur la page Usinage.
     job_warning: String,
-    /// Segment du parcours où se trouve la fraise pendant l'usinage.
+    /// Segment du parcours où se trouve la fraise pendant l'usinage, et celui où il a commencé (reprise).
     exec_seg: usize,
+    start_seg: usize,
     path_env: Option<([f32; 3], [f32; 3])>,
     wpos: Option<[f32; 3]>,
     has_wco: bool,
@@ -159,6 +164,8 @@ pub(super) struct App {
     jog_target: Option<(Instant, [f64; 3])>,
     /// Un `$J=` attend dans la liaison (`Ev::JogQueued`).
     jog_in_link: bool,
+    /// Une ligne G-code manuelle attend dans la liaison (`Ev::ManualQueued`).
+    manual_in_link: bool,
     /// Jog annulé, pas encore vu à l'arrêt : la position lue est périmée (voir `jog_report`).
     jog_cancel: Option<Instant>,
     /// Usinage en cours : début (secondes Unix) et STOP demandé, pour l'historique.
@@ -166,6 +173,10 @@ pub(super) struct App {
     stop_requested: bool,
     /// Lignes envoyées à la liaison, `JobStarted` pas encore reçu : compte comme un usinage pour les garde-fous.
     job_starting: bool,
+    /// Message à afficher à `JobStarted` (avertissement de lancement), qui sinon remplacerait celui de `perform`.
+    start_notice: Option<(String, bool)>,
+    /// Parcours du programme nivelé lancé, numéroté par ligne du fichier : pris par `JobStarted` pour le suivi.
+    level_tp: Option<Toolpath>,
     /// Broches actives du dernier rapport (`Pn:` : X Y Z fins de course, P sonde, D porte…).
     pins: String,
     /// Historique affiché sur l'écran, le plus récent d'abord.
@@ -238,6 +249,7 @@ impl App {
             path_last: (None, None),
             path_env: None,
             exec_seg: 0,
+            start_seg: 0,
             job_warning: String::new(),
             // Vitesse max annoncée de la 4040-PRO MAX, en attendant `$110`-`$112`.
             rates: [2000.0, 2000.0, 1000.0],
@@ -251,6 +263,7 @@ impl App {
             map: heightmap::Map::load(&autolevel::map_path()),
             level_on: false,
             probe_run: None,
+            job_test: false,
             flat_text: String::new(),
             cut_zone: None,
             prog_wcs: Vec::new(),
@@ -259,10 +272,13 @@ impl App {
             grbl_inches: false,
             grbl_relative: false,
             origin_sent: None,
+            motion_sent: None,
             wcs: String::new(),
             wcs_lost: String::new(),
             resume_hint: None,
-            pending_resume: saved.as_ref().map(|(p, l, _)| (p.clone(), *l)),
+            pending_resume: saved
+                .as_ref()
+                .map(|(p, l, _)| (p.canonicalize().unwrap_or_else(|_| p.clone()), *l)),
             resume_hash: saved.and_then(|(_, _, h)| h),
             job_hash: 0,
             last_resume_save: (Instant::now(), usize::MAX),
@@ -283,10 +299,13 @@ impl App {
             jog_guard: JogGuard::default(),
             jog_target: None,
             jog_in_link: false,
+            manual_in_link: false,
             jog_cancel: None,
             job_started_at: 0,
             stop_requested: false,
             job_starting: false,
+            start_notice: None,
+            level_tp: None,
             pins: String::new(),
             history: Vec::new(),
             probe: None,
@@ -318,14 +337,7 @@ impl App {
             a.web_error = Some(text);
         }
         if let Some((p, l)) = &a.pending_resume {
-            let name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
-            ui.set_message(
-                format!(
-                    "Usinage de {name} interrompu à la ligne {}. Recharge-le puis REPRENDRE À UNE LIGNE.",
-                    l + 1
-                )
-                .into(),
-            );
+            ui.set_message(publish::interrupted_msg(p, *l).into());
         }
         apply_settings(ui, &a.settings);
         show_macros(ui, &a.macros);

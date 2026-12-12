@@ -175,21 +175,22 @@ pub fn too_long_line(text: &str) -> Option<(usize, usize)> {
     })
 }
 
-/// GRBL runs `!`, `~`, `?`, 0x18 and every byte >= 0x80 as real-time commands wherever they appear,
-/// and a line break would desync the link's character counting.
+/// GRBL exécute `!`, `~`, `?`, 0x18 et tout octet >= 0x80 comme commandes temps réel où qu'ils soient, et un saut de
+/// ligne décalerait le comptage de caractères de la liaison.
 pub fn forbidden_char(line: &str) -> bool {
     line.bytes().any(|b| !(0x20..0x7f).contains(&b) || b"!~?".contains(&b))
 }
 
-/// First line (file numbering) whose sent part holds a byte GRBL would run as a real-time command.
+/// Première ligne (numérotation du fichier) dont la partie envoyée contient un octet que GRBL exécuterait en temps
+/// réel.
 pub fn forbidden_char_line(text: &str) -> Option<usize> {
     text.lines()
         .enumerate()
         .find_map(|(i, l)| clean_gcode_line(l).filter(|c| forbidden_char(c)).map(|_| i + 1))
 }
 
-/// First line (file numbering) holding a GRBL system command (`$H`, `$X`, `$J=`…): in a job it would bypass the
-/// guards, and `$H` leaves GRBL silent past the link watchdog.
+/// Première ligne (numérotation du fichier) portant une commande système GRBL (`$H`, `$X`, `$J=`…) : dans un usinage
+/// elle contournerait les garde-fous, et `$H` laisse GRBL muet au-delà du chien de garde de la liaison.
 pub fn system_command_line(text: &str) -> Option<usize> {
     text.lines()
         .enumerate()

@@ -5,6 +5,7 @@
 //! resumes keep talking about the user's file.
 
 use crate::job::gcode::{Tracker, code, raw_words, words};
+use crate::job::toolpath::Toolpath;
 use crate::leveling::heightmap::{LEVEL_LIMIT, Map};
 use crate::machine::grbl::LINE_MAX;
 
@@ -22,12 +23,23 @@ pub struct Leveled {
     pub outside: usize,
 }
 
+impl Leveled {
+    /// `tp`, the path of `lines`, numbered by program line: the path the bit really follows. The job is tracked on
+    /// it: on the unleveled path, the bit runs `h(x, y)` away from every cut and no segment matches its position.
+    pub fn track(&self, mut tp: Toolpath) -> Toolpath {
+        for s in &mut tp.segs {
+            s.line = self.source.get(s.line as usize).copied().unwrap_or(s.line);
+        }
+        tp
+    }
+}
+
 fn refusal(n: i32) -> Option<&'static str> {
     Some(match n {
         20 | 30 => "arc (G2/G3) : l'autonivelage ne corrige que les lignes droites",
         930 => "avance en temps inverse (G93)",
         380..=389 => "palpage dans le programme",
-        431 | 490 => "correction de longueur d'outil (G43.1/G49)",
+        431 => "correction de longueur d'outil (G43.1)",
         100 | 280 | 281 | 300 | 301 | 530 | 920..=923 => "changement de repère ou coordonnées machine",
         _ => return None,
     })
@@ -53,19 +65,12 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
     for (idx, line) in lines.iter().enumerate() {
         let err = |why: &str| format!("ligne {} « {line} » : {why}", idx + 1);
         let w = words(line);
-        let codes = w.iter().filter(|&&(c, _)| c == b'G').map(|&(_, v)| code(v));
-        if let Some(why) = codes.clone().find_map(refusal) {
+        let mut codes = w.iter().filter(|&&(c, _)| c == b'G').map(|&(_, v)| code(v));
+        if let Some(why) = codes.find_map(refusal) {
             return Err(err(why));
         }
-        let motion_word = codes.clone().any(|n| matches!(n, 20 | 30));
         let tool_change = w.iter().any(|&(c, v)| c == b'M' && code(v) == 60);
-        let mv = t.step(line);
-        if t.modal.motion != 0 && t.modal.motion != 10 && (mv.is_some() || motion_word) {
-            return Err(err(
-                refusal(t.modal.motion).unwrap_or("mouvement non géré par l'autonivelage")
-            ));
-        }
-        let Some(m) = mv else {
+        let Some(m) = t.step(line) else {
             out.lines.push(line.clone());
             out.source.push(idx as u32);
             if tool_change {
@@ -93,9 +98,11 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
             (corr(lerp(s)) - (c0 + (c1 - c0) * s)).abs() > TOL
         });
         let pieces = if curved { n } else { 1 };
+        // Hors de la carte : un point qui coupe (sous Z0), comme la zone palpée (`cut_bounds`). Entre Z0 et
+        // `LEVEL_LIMIT`, la hauteur du bord suffit à raccorder.
         if (0..=pieces).any(|k| {
             let p = lerp(k as f64 / pieces as f64);
-            p[2] < LEVEL_LIMIT && !map.contains(p[0], p[1])
+            p[2] < 0.0 && !map.contains(p[0], p[1])
         }) {
             out.outside += 1;
         }
@@ -152,6 +159,7 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::toolpath;
     use crate::leveling::heightmap::{Grid, Map};
 
     fn map(f: impl Fn(f64, f64) -> f64) -> Map {
@@ -179,6 +187,23 @@ mod tests {
     fn run(lines: &[String], start: [f64; 3]) -> Vec<[f64; 3]> {
         let mut t = Tracker::new(start);
         lines.iter().filter_map(|l| t.step(l)).map(|m| m.to).collect()
+    }
+
+    /// The job is tracked on the path the bit really follows: on the unleveled one, a cut 0.1 mm higher matches no
+    /// segment, and progress freezes for the whole pass.
+    #[test]
+    fn the_leveled_path_finds_the_bit_and_names_program_lines() {
+        let prog = lines(&["G21G90", "G0Z2", "G0X0Y5", "G1Z-0.1F100", "X40F300", "G0Z2"]);
+        let r = apply(&prog, &map(|_, _| 0.1), [0.0, 0.0, 5.0]).unwrap();
+        let bit = [20.0, 5.0, 0.0];
+        let plain = toolpath::parse_from(&prog, [0.0, 0.0, 5.0]);
+        assert_eq!(plain.locate(bit, 0, prog.len()), None);
+        let tp = r.track(toolpath::parse_from(&r.lines, [0.0, 0.0, 5.0]));
+        let i = tp
+            .locate(bit, 0, prog.len())
+            .expect("bit not found on the leveled path");
+        assert_eq!(tp.segs[i].line, 4);
+        assert!(tp.segs.iter().all(|s| (s.line as usize) < prog.len()));
     }
 
     #[test]
@@ -283,9 +308,11 @@ mod tests {
         let m = map(|_, _| 0.0);
         let e = apply(&lines(&["G0Z1", "G2X10Y0I5J0"]), &m, [0.0; 3]).err().unwrap();
         assert!(e.starts_with("ligne 2 ") && e.contains("arc"), "{e}");
-        for bad in ["G92X0", "G53G0Z-1", "G38.2Z-5F10", "G93", "G28"] {
+        for bad in ["G92X0", "G53G0Z-1", "G38.2Z-5F10", "G93", "G28", "G43.1Z2"] {
             assert!(apply(&lines(&[bad]), &m, [0.0; 3]).is_err(), "{bad}");
         }
+        // G43.1 is refused everywhere, so a post's safety G49 has nothing to cancel.
+        assert!(apply(&lines(&["G17G21G40G49G80G90", "G0Z1"]), &m, [0.0; 3]).is_ok());
     }
 
     #[test]
@@ -304,5 +331,14 @@ mod tests {
         let m = map(|_, _| 0.05);
         let r = apply(&lines(&["G0X50Y50", "G1Z-0.1F50", "X60", "G0Z5"]), &m, [0.0, 0.0, 5.0]).unwrap();
         assert_eq!(r.outside, 3, "plunge, cut and the retract that starts below");
+        // The probed zone stops where a diagonal retract crosses Z0 (`cut_bounds`): its part above cuts nothing.
+        let m = map(|x, _| 0.002 * (x - 20.0).powi(2));
+        let r = apply(
+            &lines(&["G0X10Y10Z1", "G1Z-1F100", "X30", "G0X62Y42Z3"]),
+            &m,
+            [0.0, 0.0, 5.0],
+        )
+        .unwrap();
+        assert_eq!(r.outside, 0);
     }
 }

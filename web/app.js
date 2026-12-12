@@ -2,6 +2,11 @@
 // Web interface of the CNC screen: live state (SSE) and actions (POST /api/action).
 
 const $ = (id) => document.getElementById(id);
+// A browser blocking site data throws on any storage access: the page, and its STOP, must work without it.
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+};
 const KIND = { idle: 1, run: 2, hold: 3, alarm: 4, moving: 5 };
 // Pill colour per GRBL state, so the pill shows the controller's own state.
 const STATE_COLORS = { Idle: "var(--success)", Run: "var(--info)", Hold: "var(--warning)", Door: "var(--warning)", Jog: "var(--purple)", Home: "var(--purple)", Alarm: "var(--error)", Check: "var(--info)" };
@@ -23,8 +28,30 @@ function toast(text) {
 }
 const num = (text) => parseFloat(String(text).trim().replace(",", "."));
 
+/** Fetches and parses a G-code file in a worker (`gcode.js`), off the page's thread: STOP and Escape stay live.
+ * Resolves to `{ ok, tp, duration }`; `duration` only when `withDuration`. A new request of the same `kind`
+ * cancels the running one, which resolves `{ ok: false, aborted: true }`. */
+const parseFile = (() => {
+  const worker = new Worker("/gcode.js");
+  const waiting = new Map();
+  let next = 0;
+  worker.onmessage = (e) => {
+    waiting.get(e.data.id)?.(e.data);
+    waiting.delete(e.data.id);
+  };
+  return (url, { kind, start, withDuration, rates, accel } = {}) =>
+    new Promise((resolve) => {
+      const id = ++next;
+      waiting.set(id, resolve);
+      worker.postMessage({ id, kind, url, start, withDuration, rates, accel });
+    });
+})();
+
 /** Sends an action; the screen (UI thread) decides. Returns true if accepted. */
+// When the last action left: its move shows in the state 100 to 400 ms later (report, tick, SSE, Wi-Fi).
+let lastAct = 0;
 async function act(action) {
+  lastAct = performance.now();
   try {
     const r = await fetch("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action) });
     const j = await r.json().catch(() => ({}));
@@ -35,6 +62,11 @@ async function act(action) {
     return false;
   }
 }
+
+// Wired before anything else can throw; `setupHeader` adds its greying later.
+$("stop").onclick = () => act({ action: "stop" });
+// A file dropped outside the drop zone would make the browser open it in place of the page, STOP included.
+for (const type of ["dragover", "drop"]) document.addEventListener(type, (e) => e.preventDefault());
 
 // Same rules as `actions::check` to grey out buttons; the server stays the judge.
 const can = {
@@ -213,7 +245,7 @@ function drawNotice(s) {
 }
 
 /** Console options, remembered in the browser. */
-const consoleOpts = { hideOk: localStorage.getItem("cnc-console-hide-ok") === "1", follow: localStorage.getItem("cnc-console-follow") !== "0" };
+const consoleOpts = { hideOk: store.get("cnc-console-hide-ok") === "1", follow: store.get("cnc-console-follow") !== "0" };
 function appendConsole(lines) {
   const c = $("console");
   for (const l of lines) {
@@ -238,7 +270,7 @@ function setupConsoleTools() {
     };
     b.onclick = () => {
       consoleOpts[key] = !consoleOpts[key];
-      localStorage.setItem(key === "hideOk" ? "cnc-console-hide-ok" : "cnc-console-follow", consoleOpts[key] ? "1" : "0");
+      store.set(key === "hideOk" ? "cnc-console-hide-ok" : "cnc-console-follow", consoleOpts[key] ? "1" : "0");
       draw();
     };
     draw();
@@ -253,19 +285,62 @@ function setupConsoleTools() {
   );
 }
 
+// Kept across reloads of this tab: the server swaps this tab's old stream instead of evicting another browser.
+// (crypto.randomUUID needs HTTPS.)
+const pageId = (() => {
+  try {
+    return (sessionStorage.cncPage ||= Math.random().toString(36).slice(2));
+  } catch {
+    return "";
+  }
+})();
+// One per page load: EventSource reconnects by itself with the same URL, and the server drops that load's dead stream.
+const loadId = Math.random().toString(36).slice(2);
+
 function connectEvents() {
-  const es = new EventSource("/api/events");
-  es.addEventListener("state", (e) => render(JSON.parse(e.data)));
-  es.addEventListener("console", (e) => appendConsole(JSON.parse(e.data)));
+  const es = new EventSource(`/api/events?page=${pageId}&inst=${loadId}`);
+  // The server pings every 5 s: a stream silent for 15 s is dead without the browser knowing (CB1 power cut, Wi-Fi
+  // gone), and the page would keep showing a stale state.
+  let quiet;
+  const retry = (ms) => {
+    clearTimeout(quiet);
+    es.close();
+    setTimeout(connectEvents, ms);
+  };
+  const alive = () => {
+    clearTimeout(quiet);
+    quiet = setTimeout(() => {
+      $("lost").hidden = false;
+      retry(0);
+    }, 15000);
+  };
+  alive();
+  es.addEventListener("ping", alive);
+  es.addEventListener("state", (e) => {
+    alive();
+    render(JSON.parse(e.data));
+  });
+  es.addEventListener("console", (e) => {
+    alive();
+    appendConsole(JSON.parse(e.data));
+  });
   // Every stream starts with the server's last 500 console lines.
   es.onopen = () => {
+    alive();
     $("lost").hidden = true;
     $("console").replaceChildren();
   };
+  // A fifth browser took this page's place: no automatic retry, or the pages would evict each other in turn.
+  es.addEventListener("evicted", () => {
+    clearTimeout(quiet);
+    es.close();
+    $("lost").textContent = "Page remplacée par un autre navigateur (4 au plus) : recharge-la pour reprendre la main.";
+    $("lost").hidden = false;
+  });
   es.onerror = () => {
     $("lost").hidden = false;
-    // EventSource gives up for good on an HTTP error (503 when 4 browsers are connected).
-    if (es.readyState === EventSource.CLOSED) setTimeout(connectEvents, 3000);
+    // EventSource gives up for good on an HTTP error (503 past the stream thread cap).
+    if (es.readyState === EventSource.CLOSED) retry(3000);
   };
 }
 
@@ -316,7 +391,13 @@ const fmtSize = (n) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} Mo` : n >=
 const fmtDate = (s) => new Date(s * 1000).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
 // undefined: not computed yet; null: no move.
 const fmtDims = (d) => (d === undefined ? "…" : d ? d.map((v) => v.toFixed(0)).join(" × ") + " mm" : "sans déplacement");
-const fmtDur = (s) => (s === undefined ? "…" : s === null ? "" : s >= 3600 ? `${Math.floor(s / 3600)} h ${String(Math.round((s % 3600) / 60)).padStart(2, "0")}` : `${Math.max(1, Math.round(s / 60))} min`);
+// Rounded to the minute first: 7170 s reads « 2 h 00 », not « 1 h 60 ».
+const fmtDur = (s) => {
+  if (s === undefined) return "…";
+  if (s === null) return "";
+  const m = Math.max(1, Math.round(s / 60));
+  return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}` : `${m} min`;
+};
 const SORTS = {
   date: (a, b) => b.modified - a.modified,
   name: (a, b) => a.name.localeCompare(b.name, "fr", { numeric: true }),
@@ -329,7 +410,7 @@ const SORTS = {
 const metaKey = (root, rel, e) => `cnc-meta:${root}:${rel}:${e.size}:${e.modified}:${snap.rates}:${snap.accel}`;
 function metaCached(root, rel, e) {
   try {
-    return JSON.parse(localStorage.getItem(metaKey(root, rel, e))) || {};
+    return JSON.parse(store.get(metaKey(root, rel, e))) || {};
   } catch {
     return {};
   }
@@ -339,9 +420,11 @@ function fileBrowser(root) {
   const st = { path: "", sort: "date", desc: false, search: "", entries: [], rev: -1, live: "" };
   const join = (name) => (st.path ? `${st.path}/${name}` : name);
   const q = (p) => `root=${root}&path=${encodeURIComponent(p)}`;
-  const endsWith = (path, rel) => !!path && path.replaceAll("\\", "/").endsWith("/" + rel);
-  const isBusy = (rel) => !!snap && endsWith(snap.busy_path, rel);
-  const isResume = (rel) => !!snap && endsWith(snap.resume_path, rel);
+  // Whole real paths: `a.nc` here is not `old/a.nc`, nor `a.nc` on the USB key.
+  const norm = (p) => p.replaceAll("\\", "/");
+  const inDir = (path, name) => !!path && !!st.dir && norm(path) === `${norm(st.dir)}/${name}`;
+  const isBusy = (name) => !!snap && inDir(snap.busy_path, name);
+  const isResume = (name) => !!snap && inDir(snap.resume_path, name);
   let body = null;
 
   async function post(url, data) {
@@ -352,14 +435,24 @@ function fileBrowser(root) {
     return r.ok;
   }
   async function reload() {
+    // Only the last listing asked for is shown: an older one arriving late would pair its rows with the new path.
+    const n = (st.seq = (st.seq || 0) + 1);
     const r = await fetch(`/api/files?${q(st.path)}`);
     const j = await r.json().catch(() => ({}));
+    if (n !== st.seq) return;
     if (!r.ok) {
       toast(j.error || "Dossier illisible");
-      st.path = "";
+      // The rows shown belong to the lost folder: menus would resolve their names against the new path.
+      st.entries = [];
+      draw();
+      if (st.path) {
+        st.path = "";
+        return reload();
+      }
       return;
     }
     st.entries = j.entries;
+    st.dir = j.dir;
     if (root === "gcodes") tabs.find((t) => t.id === "usb").b.hidden = !j.usb;
     for (const e of st.entries) if (!e.dir) Object.assign(e, metaCached(root, join(e.name), e));
     draw();
@@ -372,11 +465,13 @@ function fileBrowser(root) {
     try {
       for (let e; (e = st.entries.find((x) => !x.dir && x.dims === undefined)); ) {
         const rel = join(e.name);
-        const r = await fetch(`/api/files/download?${q(rel)}`);
-        const tp = r.ok ? GCODE.parse(await r.text()) : null;
-        const m = tp && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration: GCODE.duration(tp, snap.rates, snap.accel) } : { dims: null, duration: null };
+        const { ok, aborted, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { kind: "meta", withDuration: true, rates: snap?.rates, accel: snap?.accel });
+        // The other explorer took the worker's slot: this list resumes at its next display.
+        if (aborted) return;
+        const m = ok && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration } : { dims: null, duration: null };
         Object.assign(e, m);
-        localStorage.setItem(metaKey(root, rel, e), JSON.stringify(m));
+        // A failed read (Wi-Fi lost) is not « no move »: retried at the next listing.
+        if (ok) store.set(metaKey(root, rel, e), JSON.stringify(m));
         draw();
       }
     } finally {
@@ -388,9 +483,10 @@ function fileBrowser(root) {
       const x = new XMLHttpRequest();
       x.open("PUT", `/api/files/upload?path=${encodeURIComponent(join(file.name))}&replace=${replace ? 1 : 0}`);
       const bar = body.querySelector(".upload");
-      x.upload.onprogress = (e) => (bar.textContent = `Envoi de ${file.name} : ${Math.round((100 * e.loaded) / e.total)} %`);
+      // The History tab may have replaced the bar: the next files must still go.
+      x.upload.onprogress = (e) => bar && (bar.textContent = `Envoi de ${file.name} : ${Math.round((100 * e.loaded) / e.total)} %`);
       x.onloadend = async () => {
-        bar.textContent = "";
+        if (bar) bar.textContent = "";
         const j = JSON.parse(x.responseText || "{}");
         if (x.status === 409 && !replace && j.error === "Le fichier existe déjà") {
           if (confirm(`${file.name} existe déjà. Le remplacer ?`)) return resolve(await upload(file, true));
@@ -409,7 +505,7 @@ function fileBrowser(root) {
   }
   function menuFor(anchor, e) {
     const rel = join(e.name);
-    const busy = isBusy(rel);
+    const busy = isBusy(e.name);
     const items = e.dir
       ? []
       : [
@@ -484,8 +580,8 @@ function fileBrowser(root) {
         const main = e.dir ? `<button data-do="open">Ouvrir</button>` : `<button data-do="load" class="primary">Charger</button>`;
         const menu = e.dir && root !== "gcodes" ? "" : `<button data-do="menu" title="Plus d'actions">⋯</button>`;
         return `<div class="file" data-i="${i}" title="${e.dir ? "Ouvrir le dossier" : "Clic : aperçu du parcours"}">
-          <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")} ${esc(e.name)}${isBusy(rel) ? `<span class="badge">chargé</span>` : ""}${
-            isResume(rel) ? `<span class="badge warn">interrompu L${snap.resume_line + 1}</span>` : ""
+          <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")} ${esc(e.name)}${isBusy(e.name) ? `<span class="badge">chargé</span>` : ""}${
+            isResume(e.name) ? `<span class="badge warn">interrompu L${snap.resume_line + 1}</span>` : ""
           }</span>
           <span class="fmeta">${meta}</span></div>${main}${menu}</div>`;
       })
@@ -575,11 +671,11 @@ function panel(title, ...children) {
 /** Keeps a <details> panel open or folded as the user left it. */
 function remember(details, title, openByDefault) {
   const key = `cnc-open:${title}`;
-  const saved = localStorage.getItem(key);
+  const saved = store.get(key);
   details.open = saved === null ? openByDefault : saved === "1";
   details.addEventListener("toggle", () => {
     if (details.dataset.quiet) delete details.dataset.quiet;
-    else localStorage.setItem(key, details.open ? "1" : "0");
+    else store.set(key, details.open ? "1" : "0");
   });
   return details;
 }
@@ -694,23 +790,32 @@ function jogButton(label, dx, dy, dz, cls, col, row) {
 // Arrows and Page Up/Down also scroll the page and the console: they move the machine only while the
 // pointer is over the jog pad, so a scroll never becomes a plunge.
 const KEYS = { ArrowLeft: [-1, 0, 0], ArrowRight: [1, 0, 0], ArrowUp: [0, 1, 0], ArrowDown: [0, -1, 0], PageUp: [0, 0, 1], PageDown: [0, 0, -1] };
-// Space pauses or resumes a job or a move; Escape stops them (with a menu open, it only closes the menu).
-const moving = (s) => s.connected && (s.job_running || [KIND.run, KIND.moving, KIND.hold].includes(s.state_kind));
+// Space pauses or resumes a job or a move; Escape stops them, and closes an open menu too. During $H GRBL
+// sends no status: the state is the last one read, the homing flag says it moves.
+const moving = (s) => s.connected && (s.homing || s.job_running || [KIND.run, KIND.moving, KIND.hold].includes(s.state_kind));
+// An action sent less than a second ago may already move while the state still says Idle.
+// Stream lost: the state shown is stale, the machine may be moving.
+const mayMove = () => !!snap && (moving(snap) || !$("lost").hidden || (snap.connected && performance.now() - lastAct < 1000));
 let spaceTaken = false;
+// A clicked button keeps the focus: Enter would run it again (a macro, a zero, a move). Keyboard clicks (detail 0)
+// keep it for keyboard navigation.
+document.addEventListener("click", (e) => { if (e.detail) e.target.closest?.("button")?.blur(); }, true);
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    if (openMenu) return closeMenu();
-    if (snap && moving(snap)) {
+    if (openMenu) closeMenu();
+    if (mayMove()) {
       e.preventDefault();
       jogStop();
       act({ action: "stop" });
     }
     return;
   }
-  if (e.key === " " && !editable(document.activeElement) && snap && moving(snap)) {
+  // Space is always taken outside a text field: at rest, the browser would click the focused button again
+  // (a zero, a macro, a move).
+  if (e.key === " " && !editable(document.activeElement)) {
     e.preventDefault();
     spaceTaken = true;
-    if (!e.repeat) act({ action: snap.state_kind === KIND.hold ? "resume" : "pause" });
+    if (!e.repeat && mayMove()) act({ action: snap.state_kind === KIND.hold ? "resume" : "pause" });
     return;
   }
   const k = KEYS[e.key];
@@ -1071,7 +1176,7 @@ function setupControls() {
   const input = document.createElement("input");
   input.placeholder = "G-code…";
   input.title = "Entrée : envoyer. ↑ / ↓ : commandes précédentes.";
-  const hist = { lines: JSON.parse(localStorage.getItem("cnc-mdi-history") || "[]"), at: 0 };
+  const hist = { lines: JSON.parse(store.get("cnc-mdi-history") || "[]"), at: 0 };
   hist.at = hist.lines.length;
   input.onkeydown = async (e) => {
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
@@ -1083,7 +1188,7 @@ function setupControls() {
     const line = input.value.trim();
     if (e.key !== "Enter" || !line || !(await act({ action: "mdi", line }))) return;
     if (hist.lines.at(-1) !== line) hist.lines = [...hist.lines, line].slice(-50);
-    localStorage.setItem("cnc-mdi-history", JSON.stringify(hist.lines));
+    store.set("cnc-mdi-history", JSON.stringify(hist.lines));
     hist.at = hist.lines.length;
     input.value = "";
   };
@@ -1098,12 +1203,15 @@ setupControls();
 
 // --- 3D view: the job's toolpath, or the preview of a listed file ---
 const view = new View3D(document.querySelector("#view canvas"));
-const viewState = { jobId: -1, preview: null };
-/** The raw G-code file, parsed here: `start` is the tool position the first move leaves from. */
+const viewState = { jobId: -1, preview: null, seq: 0 };
+/** The raw G-code file, parsed here: `start` is the tool position the first move leaves from. Only the latest
+ * request is drawn: a big file answering late must not replace the program asked for after it. */
 async function loadInto(url, start) {
-  const r = await fetch(url);
-  if (!r.ok) return toast("Parcours illisible");
-  view.load(GCODE.parse(await r.text(), start));
+  const n = ++viewState.seq;
+  const { ok, tp } = await parseFile(url, { kind: "view", start });
+  if (n !== viewState.seq) return;
+  if (!ok) return toast("Parcours illisible");
+  view.load(tp);
 }
 async function showPreview(url, name) {
   viewState.preview = name;
@@ -1170,12 +1278,16 @@ const historyTab = (() => {
   async function reload() {
     if (!body || currentTab !== "history") return;
     const list = await fetch("/api/history").then((r) => r.json()).catch(() => []);
+    if (!Array.isArray(list)) {
+      body.innerHTML = `<p class="err">${esc(list.error || "Historique illisible")}</p>`;
+      return;
+    }
     body.innerHTML = list.length
       ? `<table class="files"><thead><tr><th>Fichier</th><th>Début</th><th>Durée</th><th>Fin</th><th></th></tr></thead><tbody>${list
           .map(
             (r) => `<tr><td>${esc(r.file)}</td><td>${fmtDate(r.start)}</td><td>${fmtSecs(r.seconds)}</td>
             <td class="${r.result === "terminé" ? "" : "err"}">${esc(r.result)}${r.reason ? ` : ${esc(r.reason)}` : ""}${r.line ? ` (ligne ${r.line})` : ""}</td>
-            <td class="act">${r.result !== "terminé" ? `<button data-start="${r.start}" data-line="${r.line ?? ""}">Recharger et reprendre</button>` : ""}</td></tr>`,
+            <td class="act">${r.result !== "terminé" ? `<button data-start="${r.start}">Recharger et reprendre</button>` : ""}</td></tr>`,
           )
           .join("")}</tbody></table>`
       : `<p class="dim">Aucun usinage enregistré.</p>`;
@@ -1184,7 +1296,8 @@ const historyTab = (() => {
         const r = await fetch("/api/history/reload", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ start: +b.dataset.start }) });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) return toast(j.error || `Erreur ${r.status}`);
-        const n = prompt("Fichier rechargé. Reprendre à la ligne n° :", b.dataset.line || "");
+        // Line checked by the server against the file's content: none if it was regenerated.
+        const n = prompt("Fichier rechargé. Reprendre à la ligne n° :", j.resume_line ?? "");
         if (n && +n >= 1 && confirm(ROUTER_ON)) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
       };
     }

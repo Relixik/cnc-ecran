@@ -2,6 +2,7 @@ use super::*;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -14,6 +15,15 @@ fn server(reply: Result<(), String>) -> u16 {
 
 /// Same, with its own empty `gcodes` folder; also returns the folder, the received actions and the shared state.
 fn server_with(reply: Result<(), String>, name: &str) -> (u16, PathBuf, mpsc::Receiver<Action>, SharedRef) {
+    server_slow(reply, name, Duration::ZERO)
+}
+
+/// Same, the fake UI thread taking `delay` to answer (a big file being loaded).
+fn server_slow(
+    reply: Result<(), String>,
+    name: &str,
+    delay: Duration,
+) -> (u16, PathBuf, mpsc::Receiver<Action>, SharedRef) {
     let dir = std::env::temp_dir().join(format!("cnc-web-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -22,6 +32,7 @@ fn server_with(reply: Result<(), String>, name: &str) -> (u16, PathBuf, mpsc::Re
     std::thread::spawn(move || {
         for r in rx {
             let _ = seen_tx.send(r.action);
+            std::thread::sleep(delay);
             let _ = r.reply.send(reply.clone().map(|()| 7));
         }
     });
@@ -46,6 +57,7 @@ fn history_lists_and_reloads_inside_roots_only() {
         result: "interrompu".into(),
         reason: "liaison fermée".into(),
         line: Some(3),
+        hash: Some(crate::job::files::text_hash("G0 X1")),
     };
     crate::job::history::append(&dir.join("config"), &rec(1, std::env::temp_dir().join("ailleurs.nc"))).unwrap();
     crate::job::history::append(&dir.join("config"), &rec(2, dir.join("h.nc"))).unwrap();
@@ -55,6 +67,7 @@ fn history_lists_and_reloads_inside_roots_only() {
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
     // The page resumes against this program, not whatever is loaded when the line is typed.
     assert!(r.contains("\"load\":7"), "{r}");
+    assert!(r.contains("\"resume_line\":3"), "{r}");
     let Ok(Action::LoadFile { path }) = seen.recv_timeout(Duration::from_secs(1)) else {
         panic!("no load")
     };
@@ -65,6 +78,10 @@ fn history_lists_and_reloads_inside_roots_only() {
     crate::job::history::append(&dir.join("config"), &rec(3, std::env::temp_dir().join("autre.nc"))).unwrap();
     let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    // Regenerated under the same name: the recorded line points into another program.
+    std::fs::write(dir.join("h.nc"), "G0 X2").unwrap();
+    let r = request(port, "POST", "/api/history/reload", r#"{"start":2}"#);
+    assert!(r.contains("\"resume_line\":null"), "{r}");
 }
 
 #[test]
@@ -88,6 +105,18 @@ fn attachment_name_cannot_inject_headers() {
     assert_eq!(n, "a__X-Y: z__.nc");
 }
 
+/// French names keep their accents in the downloaded file, through `filename*`.
+#[test]
+fn download_name_keeps_accents() {
+    let d = content_disposition(std::path::Path::new("pièce 2.nc"));
+    assert_eq!(
+        d,
+        "attachment; filename=\"pi_ce 2.nc\"; filename*=UTF-8''pi%C3%A8ce%202.nc"
+    );
+    let evil = content_disposition(std::path::Path::new("a\r\nX: \"y\".nc"));
+    assert!(evil.is_ascii() && !evil.contains(['\r', '\n']), "{evil}");
+}
+
 #[test]
 fn query_decodes_percent() {
     let q = query("/x?path=bo%C3%AEte%2Fa+b.nc&replace=1");
@@ -104,6 +133,9 @@ fn upload_list_load_and_traversal() {
     assert!(r.starts_with("HTTP/1.1 409"), "{r}");
     let r = request(port, "GET", "/api/files?root=gcodes&path=", "");
     assert!(r.contains("\"name\":\"a.nc\""), "{r}");
+    // The page badges a file by its whole real path: folder + name, as the loaded program's path is published.
+    let real = serde_json::to_string(&dir.canonicalize().unwrap()).unwrap();
+    assert!(r.contains(&format!("\"dir\":{real}")), "{r}");
     let r = request(port, "GET", "/api/files/download?root=gcodes&path=..%2F..%2Fx.nc", "");
     assert!(r.starts_with("HTTP/1.1 400"), "{r}");
     let r = request(port, "POST", "/api/files/load", r#"{"root":"gcodes","path":"a.nc"}"#);
@@ -112,6 +144,57 @@ fn upload_list_load_and_traversal() {
         panic!("no load")
     };
     assert_eq!(path, dir.join("a.nc").canonicalize().unwrap());
+}
+
+/// Loading a big file takes the UI thread seconds (1.5 million lines: 2.2 s on a PC, more on the CB1): the page must
+/// get the result, not a timeout, or « Recharger et reprendre » loses its resume line.
+#[test]
+fn a_slow_load_is_awaited() {
+    let (port, _dir, _seen, _) = server_slow(Ok(()), "slow-load", UI_TIMEOUT + Duration::from_millis(500));
+    request(port, "PUT", "/api/files/upload?path=a.nc", "G0 X1");
+    let body = r#"{"root":"gcodes","path":"a.nc"}"#;
+    let mut s = connect(port);
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST /api/files/load HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut r = String::new();
+    let _ = s.read_to_string(&mut r);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+}
+
+/// « Recharger » and the surfacing program load a file on the screen too, and a start or a resume goes through the
+/// whole program: same wait as a load from the list.
+#[test]
+fn actions_that_load_a_file_are_awaited() {
+    let bodies = [
+        r#"{"action":"reload_resume"}"#,
+        r#"{"action":"surfacing"}"#,
+        r#"{"action":"start_job","load":0}"#,
+        r#"{"action":"resume_at","load":0,"line":5}"#,
+    ];
+    for (i, action) in bodies.into_iter().enumerate() {
+        let (port, _dir, _seen, _) = server_slow(
+            Ok(()),
+            &format!("slow-action-{i}"),
+            UI_TIMEOUT + Duration::from_millis(500),
+        );
+        let body = action;
+        let mut s = connect(port);
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut r = String::new();
+        let _ = s.read_to_string(&mut r);
+        assert!(r.starts_with("HTTP/1.1 200"), "{action}: {r}");
+    }
 }
 
 fn connect(port: u16) -> TcpStream {
@@ -182,6 +265,48 @@ fn slow_transfers_do_not_hold_up_actions() {
                 "PUT /api/files/upload?path=s{i}.nc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1000000\r\n\r\nG0"
             )
             .unwrap();
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let r = request(port, "POST", "/api/action", r#"{"action":"stop"}"#);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+}
+
+/// Only actions stay on the workers: a USB copy or a history reload lasts as long as the file, and a request whose
+/// body crawls in holds its thread just the same.
+#[test]
+fn other_requests_do_not_hold_up_actions() {
+    let port = server(Ok(()));
+    let _stuck: Vec<TcpStream> = (0..HTTP_THREADS + 1)
+        .map(|_| {
+            let mut s = connect(port);
+            write!(
+                s,
+                "POST /api/files/copy HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 100000\r\n\r\n{{"
+            )
+            .unwrap();
+            s
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(200));
+    let r = request(port, "POST", "/api/action", r#"{"action":"stop"}"#);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+}
+
+/// A phone that leaves the Wi-Fi while the page loads stops reading: a font, bigger than the TCP buffers, blocks
+/// its writer until TCP gives up, some 15 minutes later.
+#[test]
+fn unread_pages_do_not_hold_up_actions() {
+    let port = server(Ok(()));
+    let font = FONTS[0].0;
+    let _stuck: Vec<TcpStream> = (0..HTTP_THREADS + 1)
+        .map(|_| {
+            let mut s = connect(port);
+            // Pipelined: more than the loopback buffers hold, as a dead peer's window would.
+            for _ in 0..100 {
+                write!(s, "GET {font} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").unwrap();
+            }
             s
         })
         .collect();
@@ -321,10 +446,72 @@ fn sse_sends_state_first() {
     assert!(head.contains("event: state"), "{head}");
 }
 
+/// A `:` line is a comment the page never sees: only a named event lets it notice a stream gone silent.
 #[test]
-fn sse_limit_is_4() {
+fn a_quiet_stream_pings_with_an_event() {
+    let calls = AtomicUsize::new(0);
+    let alive = || calls.fetch_add(1, Ordering::Relaxed) < 2;
+    let mut out = Vec::new();
+    stream_events(&mut out, &SharedRef::default(), &alive, Duration::ZERO).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("event: ping\ndata: {}\n\n"), "{out}");
+}
+
+#[test]
+fn a_fifth_browser_gets_the_stream_and_the_oldest_is_closed() {
     let port = server(Ok(()));
-    let _open: Vec<_> = (0..4).map(|_| open_sse(port)).collect();
-    let r = request(port, "GET", "/api/events", "");
-    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    let mut open: Vec<_> = (0..SSE_MAX).map(|_| open_sse(port)).collect();
+    let (_fifth, head) = open_sse(port);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (oldest, _) = &mut open[0];
+    let rest = read_until(oldest, "event: evicted");
+    assert!(rest.contains("event: evicted"), "{rest}");
+}
+
+/// Four phones gone out of Wi-Fi range keep their sockets for about 15 minutes: a fifth browser takes the oldest
+/// place instead of being refused, and the evicted stream sees it is no longer live.
+#[test]
+fn a_new_browser_evicts_the_oldest_stream() {
+    let mut s = SseSlots::default();
+    let ids: Vec<u64> = (0..SSE_MAX)
+        .map(|i| s.open(&format!("p{i}"), &format!("i{i}")).unwrap())
+        .collect();
+    let fifth = s.open("p5", "i5").unwrap();
+    assert!(!s.is_live(ids[0]));
+    assert!(s.is_live(fifth));
+    assert_eq!(s.live.len(), SSE_MAX);
+    s.close(ids[0]);
+    assert_eq!((s.live.len(), s.threads), (SSE_MAX, SSE_MAX));
+    while s.threads < SSE_THREADS_MAX {
+        s.open("", "").unwrap();
+    }
+    assert_eq!(s.open("", ""), None, "blocked threads are capped");
+}
+
+/// A reloaded page's old stream stays live until a write fails, up to 10 s: the page takes its own place back
+/// instead of evicting another browser's.
+#[test]
+fn a_reloaded_page_takes_its_own_place_back() {
+    let mut s = SseSlots::default();
+    let ids: Vec<u64> = (0..SSE_MAX)
+        .map(|i| s.open(&format!("p{i}"), &format!("i{i}")).unwrap())
+        .collect();
+    let again = s.open("p3", "reloaded").unwrap();
+    assert!(!s.is_live(ids[3]));
+    assert!(ids[..3].iter().all(|&id| s.is_live(id)), "another browser evicted");
+    assert!(s.is_live(again));
+    // A duplicated tab copies `sessionStorage`, so its id: while places are free, both stay live.
+    let mut d = SseSlots::default();
+    let first = d.open("dup", "a").unwrap();
+    let second = d.open("dup", "b").unwrap();
+    assert!(d.is_live(first) && d.is_live(second));
+    // A page reconnecting by itself (EventSource after a Wi-Fi drop) sends the same instance: its dead stream goes
+    // at once, even with free places, or a few drops would make it evict another browser.
+    let mut r = SseSlots::default();
+    let dropped = r.open("phone", "x").unwrap();
+    let back = r.open("phone", "x").unwrap();
+    assert!(!r.is_live(dropped) && r.is_live(back));
+    // Pages without an id (an old page still open) keep the oldest-first rule.
+    s.open("", "").unwrap();
+    assert!(!s.is_live(ids[0]));
 }

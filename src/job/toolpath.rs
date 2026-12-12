@@ -31,6 +31,26 @@ impl Toolpath {
         self.segs.is_empty()
     }
 
+    /// Bornes X/Y (min, max) des trajets de coupe (sous Z0), arcs compris par leurs segments. Un segment qui
+    /// traverse Z0 (plongée ou dégagement en diagonale) ne compte que jusqu'à son passage à Z0.
+    pub fn cut_bounds(&self) -> Option<([f64; 2], [f64; 2])> {
+        let mut b: Option<([f64; 2], [f64; 2])> = None;
+        for s in self.segs.iter().filter(|s| s.a[2] < 0.0 || s.b[2] < 0.0) {
+            for (p, q) in [(s.a, s.b), (s.b, s.a)] {
+                let p = p.map(f64::from);
+                let q = q.map(f64::from);
+                let t = if p[2] < 0.0 { 0.0 } else { p[2] / (p[2] - q[2]) };
+                let p = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
+                let (lo, hi) = b.get_or_insert((p, p));
+                for k in 0..2 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+            }
+        }
+        b
+    }
+
     /// Fraction du trajet total parcourue au début du segment `i`.
     pub fn fraction(&self, i: usize) -> f32 {
         let total = self.cum.last().copied().unwrap_or(0.0);
@@ -252,7 +272,7 @@ fn f3(p: [f64; 3]) -> [f32; 3] {
 /// Arc G2/G3 découpé en petits segments (même calcul que GRBL, y compris le format R).
 #[allow(
     clippy::too_many_arguments,
-    reason = "mirrors GRBL's mc_arc parameters; a struct would only rename them"
+    reason = "mêmes paramètres que mc_arc de GRBL ; une structure ne ferait que les renommer"
 )]
 fn arc(
     segs: &mut Vec<Seg>,
@@ -267,7 +287,7 @@ fn arc(
 ) {
     let (a0, a1, lin) = plane;
     let mut o = [off[a0], off[a1]];
-    if let Some(mut r) = r {
+    if let Some(r) = r {
         let x = end[a0] - start[a0];
         let y = end[a1] - start[a1];
         let d = x.hypot(y);
@@ -286,11 +306,10 @@ fn arc(
         if !cw {
             k = -k;
         }
+        // R négatif : l'arc de plus de 180°, comme GRBL.
         if r < 0.0 {
             k = -k;
-            r = -r;
         }
-        let _ = r;
         o = [0.5 * (x - y * k), 0.5 * (y + x * k)];
     }
     let c = [start[a0] + o[0], start[a1] + o[1]];
@@ -464,9 +483,9 @@ impl Canvas {
         };
     }
 
-    /// Ligne anti-crénelée (algorithme de Wu). `dash` > 0 : pointillés de cette longueur.
+    /// Ligne anti-crénelée (algorithme de Wu). `dash` > 0 : pointillés de cette longueur. Un segment entièrement
+    /// hors de l'image est ignoré, et seule sa partie visible est parcourue.
     fn line(&mut self, (mut x0, mut y0): (f32, f32), (mut x1, mut y1): (f32, f32), c: [u8; 3], alpha: f32, dash: i32) {
-        // Rognage grossier : segments entièrement hors image ignorés.
         let (w, h) = (self.w as f32, self.h as f32);
         if (x0 < 0.0 && x1 < 0.0) || (y0 < 0.0 && y1 < 0.0) || (x0 >= w && x1 >= w) || (y0 >= h && y1 >= h) {
             return;
@@ -485,13 +504,9 @@ impl Canvas {
         }
         let dx = x1 - x0;
         let grad = if dx < 1e-4 { 0.0 } else { (y1 - y0) / dx };
-        // Limite de travail : on ne parcourt que la partie visible.
         let lim = if steep { h } else { w };
         let xs = x0.round().max(-1.0) as i32;
         let xe = x1.round().min(lim) as i32;
-        if xe - xs > 20000 {
-            return;
-        }
         let mut put = |a: i32, b: i32, v: f32| {
             if steep {
                 self.plot(b, a, c, v * alpha)
@@ -546,6 +561,10 @@ impl Renderer {
         self.base = None;
     }
 
+    /// Image de la scène. Le fond gardé contient la course machine (cadre au sol et montants en pointillés
+    /// discrets, pas une ligne d'horizon), le parcours et le trièdre de l'origine pièce (longueur fixe à l'écran).
+    /// Par-dessus, à chaque image : le segment en cours usiné jusqu'à la fraise, puis la fraise (tige vers +Z et
+    /// pointe).
     pub fn render(&mut self, scene: &Scene, view: &View, w: u32, h: u32) -> SharedPixelBuffer<Rgb8Pixel> {
         let w = w.max(1);
         let h = h.max(1);
@@ -562,7 +581,6 @@ impl Renderer {
             && done >= self.painted_done;
         if !reuse {
             let mut cv = Canvas::new(w, h);
-            // Course machine : cadre au sol et montants, en pointillés discrets (pas une ligne d'horizon).
             if let Some((lo, hi)) = scene.envelope {
                 let z0 = lo[2];
                 let c = |x: f32, y: f32, z: f32| proj([x, y, z]);
@@ -588,7 +606,6 @@ impl Renderer {
                 };
                 cv.line(proj(s.a), proj(s.b), col, 1.0, 0);
             }
-            // Origine pièce : trièdre X/Y/Z de longueur fixe à l'écran.
             let o = proj([0.0; 3]);
             for k in 0..3 {
                 let mut e = [0.0f32; 3];
@@ -624,19 +641,17 @@ impl Renderer {
         }
 
         let mut out = Canvas {
-            // Infallible: `base` is set just above when it could not be reused, and reuse requires it.
+            // Infaillible : `base` vient d'être posé s'il n'était pas réutilisable, et la réutilisation l'exige.
             buf: self.base.as_ref().expect("base drawn above").3.clone(),
             w: w as i32,
             h: h as i32,
         };
-        // Segment en cours : usiné jusqu'à la fraise.
         if let (Some(d), Some(t)) = (scene.done, scene.tool)
             && let Some(s) = scene.path.segs.get(d).filter(|s| !s.rapid)
         {
             out.line(proj(s.a), proj(t), DONE, 1.0, 0);
         }
         if let Some(t) = scene.tool {
-            // Fraise : tige vers le haut (+Z) et pointe.
             let tip = proj(t);
             let top = proj([t[0], t[1], t[2] + 1.0]);
             let (dx, dy) = (top.0 - tip.0, top.1 - tip.1);
@@ -669,6 +684,29 @@ mod tests {
     }
 
     #[test]
+    fn cut_bounds_keep_only_moves_below_zero() {
+        let t = tp(&[
+            "G0Z5",
+            "G0X-20Y-20",
+            "X10Y10",
+            "G1Z-0.1",
+            "X30",
+            "Y20",
+            "G0Z5",
+            "X90Y90",
+        ]);
+        assert_eq!(t.cut_bounds(), Some(([10.0, 10.0], [30.0, 20.0])));
+        assert_eq!(tp(&["G0Z5", "X10"]).cut_bounds(), None);
+        // Entrée et sortie en diagonale : seule la partie sous Z0 compte.
+        let t = tp(&["G0X0Y0Z1", "G1X10Y10Z-1F100", "X30", "G0X90Y90Z3"]);
+        assert_eq!(t.cut_bounds(), Some(([5.0, 5.0], [45.0, 30.0])));
+        let (lo, hi) = tp(&["G0X20Y20Z1", "G1Z-1F100", "G2X20Y20I5J0"]).cut_bounds().unwrap();
+        for (got, want) in lo.into_iter().chain(hi).zip([20.0, 15.0, 30.0, 25.0]) {
+            assert!((got - want).abs() < 0.05, "{lo:?} {hi:?}");
+        }
+    }
+
+    #[test]
     fn lines_and_modes() {
         let t = tp(&["G21G90", "G0X10Y0Z5", "G1Z-1F100", "X20", "G91X5", "G90G20X1"]);
         assert_eq!(t.segs.len(), 5);
@@ -679,8 +717,8 @@ mod tests {
         assert_eq!(t.min, [10.0, 0.0, -1.0]);
     }
 
-    /// The contact point of a probe is unknown, but without a contact the bit goes all the way to the target: the
-    /// bounds the travel check reads include it. The path itself goes on from where the probe started.
+    /// Le point de contact d'un palpage est inconnu, mais sans contact la fraise va jusqu'à la cible : les bornes
+    /// que lit le contrôle de course l'incluent. Le parcours reprend, lui, du point de départ du palpage.
     #[test]
     fn a_probe_target_counts_in_the_bounds() {
         let t = tp(&["G21G90", "G0X10Z5", "G38.2Z-90F100", "G0Z5"]);

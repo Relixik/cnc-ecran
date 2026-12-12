@@ -19,34 +19,18 @@ const MIN_WIDTH: f64 = 1.0;
 /// Planned point and `[PRB]` must agree within this (mm), or the work offset changed during the probing.
 const XY_TOL: f64 = 0.05;
 
-/// Probing parameters (mm, mm/min).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ProbeParams {
-    /// Lowest work Z of the travel to the first point, reached by probing down: before the first contact, Z0 is
-    /// only the zero made before the grid.
-    pub safe: f64,
-    /// Rise after each contact, before moving to the next point.
-    pub clear: f64,
-    /// Rise of the flatness check instead: its points are a whole zone apart, on a board that may not be flat.
-    pub hop: f64,
-    /// The probe goes down to work Z -depth at most.
-    pub depth: f64,
-    pub fast: f64,
-    pub slow: f64,
-}
-
-impl Default for ProbeParams {
-    fn default() -> Self {
-        ProbeParams {
-            safe: 5.0,
-            clear: 1.0,
-            hop: 5.0,
-            depth: 2.0,
-            fast: 50.0,
-            slow: 20.0,
-        }
-    }
-}
+/// Lowest work Z of the travel to the first point, reached by probing down (mm): before the first contact, Z0 is
+/// only the zero made before the grid.
+pub const SAFE: f64 = 5.0;
+/// Rise after each contact, before moving to the next point.
+pub const CLEAR: f64 = 1.0;
+/// Rise of the flatness check instead: its points are a whole zone apart, on a board that may not be flat.
+pub const HOP: f64 = 5.0;
+/// The probe goes down to work Z -DEPTH at most.
+pub const DEPTH: f64 = 2.0;
+/// Probing feeds (mm/min): a fast touch, then a slow one.
+const FAST: f64 = 50.0;
+const SLOW: f64 = 20.0;
 
 /// `[PRB]` lines per point: a fast touch, then a slow one, the only one kept.
 pub const TOUCHES: usize = 2;
@@ -113,40 +97,42 @@ impl Grid {
 
 /// G-code probing `points` (work X/Y) from the current height `start_z`. `zero_first`: Z0 is set on the
 /// surface at the first point (the reference). Every point prints `TOUCHES` `[PRB]` lines.
-pub fn probe_program(points: &[[f64; 2]], p: &ProbeParams, start_z: f64, zero_first: bool) -> Vec<String> {
+pub fn probe_program(points: &[[f64; 2]], start_z: f64, zero_first: bool) -> Vec<String> {
     // G94: in G93 left by a program (M6), GRBL would read F as an inverse time.
     let mut out = vec!["G21G90G94".to_string()];
-    if start_z < p.safe {
-        out.push(format!("G0Z{}", fmt_num(p.safe)));
+    if start_z < SAFE {
+        out.push(format!("G0Z{}", fmt_num(SAFE)));
     }
     for (k, xy) in points.iter().enumerate() {
         out.push(format!("G0X{}Y{}", fmt_num(xy[0]), fmt_num(xy[1])));
         // Z0 is on the copper now: a contact below the map's limit would be refused anyway.
         let depth = if k > 0 && zero_first {
-            p.depth.min(LEVEL_LIMIT + 0.2)
+            DEPTH.min(LEVEL_LIMIT + 0.2)
         } else {
-            p.depth
+            DEPTH
         };
-        out.push(format!("G38.2Z-{}F{}", fmt_num(depth), fmt_num(p.fast)));
+        out.push(format!("G38.2Z-{}F{}", fmt_num(depth), fmt_num(FAST)));
         out.push("G91G0Z0.3".into());
-        out.push(format!("G38.2Z-0.6F{}", fmt_num(p.slow)));
+        out.push(format!("G38.2Z-0.6F{}", fmt_num(SLOW)));
         out.push("G90".into());
         if k == 0 && zero_first {
             out.push("G10L20P0Z0".into());
         }
-        let rise = if zero_first { p.clear } else { p.hop };
+        let rise = if zero_first { CLEAR } else { HOP };
         out.push(format!("G91G0Z{}", fmt_num(rise)));
         out.push("G90".into());
     }
-    out.push("G0Z5".into());
+    // Without a new zero, a surface can stand above Z5: the bit goes back to its starting height, over every contact.
+    let end = if zero_first { SAFE } else { SAFE.max(start_z) };
+    out.push(format!("G0Z{}", fmt_num(end)));
     out
 }
 
-/// Duration estimate of `probe_program` (s): descents at probing speed dominate, the first one from `safe`.
-pub fn probe_seconds(points: usize, p: &ProbeParams) -> f64 {
-    let fast = (p.clear + 0.1) / p.fast * 60.0;
-    let slow = 0.4 / p.slow * 60.0 + 0.5;
-    p.safe / p.fast * 60.0 + points as f64 * (fast + slow + 1.0)
+/// Duration estimate of `probe_program` (s): descents at probing speed dominate, the first one from `SAFE`.
+pub fn probe_seconds(points: usize) -> f64 {
+    let fast = (CLEAR + 0.1) / FAST * 60.0;
+    let slow = 0.4 / SLOW * 60.0 + 0.5;
+    SAFE / FAST * 60.0 + points as f64 * (fast + slow + 1.0)
 }
 
 /// Measured heights of a PCB, relative to the reference point.
@@ -252,7 +238,7 @@ impl Map {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(path, text).map_err(|e| e.to_string())
+        crate::settings::write_atomic(path, &text).map_err(|e| e.to_string())
     }
 }
 
@@ -300,8 +286,7 @@ mod tests {
     /// to Z1 would bury the V bit 0.6 mm into the copper.
     #[test]
     fn probe_program_zeroes_on_the_reference_only() {
-        let p = ProbeParams::default();
-        let prog = probe_program(&[[0.0, 0.0], [5.0, 0.0]], &p, 0.0, true);
+        let prog = probe_program(&[[0.0, 0.0], [5.0, 0.0]], 0.0, true);
         assert_eq!(
             prog,
             [
@@ -326,7 +311,7 @@ mod tests {
                 "G0Z5",
             ]
         );
-        let check = probe_program(&[[0.0, 0.0]], &p, 10.0, false);
+        let check = probe_program(&[[0.0, 0.0]], 10.0, false);
         assert_eq!(
             check,
             [
@@ -338,13 +323,14 @@ mod tests {
                 "G90",
                 "G91G0Z5",
                 "G90",
-                "G0Z5"
+                // A board 6 mm above Z0 would take a rapid plunge to Z5.
+                "G0Z10"
             ]
         );
         // Without a zero on the first point, every point goes down to the full depth.
-        let check = probe_program(&[[0.0, 0.0], [5.0, 0.0]], &p, 10.0, false);
+        let check = probe_program(&[[0.0, 0.0], [5.0, 0.0]], 10.0, false);
         assert_eq!(check.iter().filter(|l| l.starts_with("G38.2Z-2F")).count(), 2);
-        let low = probe_program(&[[0.0, 0.0]], &p, 3.0, true);
+        let low = probe_program(&[[0.0, 0.0]], 3.0, true);
         assert_eq!(low[..3], ["G21G90G94", "G0Z5", "G0X0Y0"]);
     }
 
@@ -352,8 +338,7 @@ mod tests {
     /// contact would cross a corner 1.5 mm higher in a rapid.
     #[test]
     fn flatness_check_rises_5_mm_between_points() {
-        let p = ProbeParams::default();
-        let check = probe_program(&[[0.0, 0.0], [100.0, 0.0]], &p, 10.0, false);
+        let check = probe_program(&[[0.0, 0.0], [100.0, 0.0]], 10.0, false);
         let xy = check.iter().rposition(|l| l == "G0X100Y0").unwrap();
         assert_eq!(check[xy - 2..xy], ["G91G0Z5", "G90"]);
         assert!(!check.contains(&"G91G0Z1".to_string()), "{check:?}");

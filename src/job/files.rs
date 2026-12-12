@@ -100,6 +100,16 @@ pub fn resolve(roots: &Roots, root: Root, rel: &str) -> Result<PathBuf, String> 
     }
 }
 
+/// Real path of a listed folder, the root itself for an empty `rel`: the browser compares it with the loaded
+/// program's path to badge the right file, not any file of the same name in another folder.
+pub fn folder(roots: &Roots, root: Root, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        roots.base(root)
+    } else {
+        resolve(roots, root, rel)
+    }
+}
+
 /// An existing file path from history, kept only if it lies inside one of the roots.
 pub fn inside_roots(roots: &Roots, p: &Path) -> Option<PathBuf> {
     let real = p.canonicalize().ok()?;
@@ -108,15 +118,6 @@ pub fn inside_roots(roots: &Roots, p: &Path) -> Option<PathBuf> {
         .filter_map(|r| roots.base(*r).ok())
         .any(|b| real.starts_with(b))
         .then_some(real)
-}
-
-/// Folder to list: the root itself for an empty `rel`.
-fn resolve_dir(roots: &Roots, root: Root, rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty() {
-        roots.base(root)
-    } else {
-        resolve(roots, root, rel)
-    }
 }
 
 fn writable(root: Root) -> Result<(), String> {
@@ -136,12 +137,23 @@ fn not_busy(p: &Path, busy: Option<&Path>) -> Result<(), String> {
 
 /// Reads a program to load. The caller holds the lock an upload commits under, so an upload cannot replace the
 /// file between this read and the load being recorded. Drops a UTF-8 BOM (Windows editors write one): GRBL would
-/// get its bytes, and the browser, which drops it, would count one cleaned line less than the screen.
+/// get its bytes, and the browser, which drops it, would count one cleaned line less than the screen. Decodes lossily
+/// like the browser: an accent of another encoding in a comment never reaches GRBL, and outside one the replacement
+/// character is refused as forbidden.
 pub fn read_for_load(p: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(p).map_err(|e| format!("Lecture impossible : {e}"))?;
+    let bytes = std::fs::read(p).map_err(|e| format!("Lecture impossible : {e}"))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(match text.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_string(),
         None => text,
+    })
+}
+
+/// Fingerprint of a program's content (64-bit FNV-1a): stable across versions of the software, unlike the standard
+/// library's hasher. Saved with an interrupted job so a file regenerated under the same name gets no resume line.
+pub fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     })
 }
 
@@ -155,7 +167,7 @@ fn mtime(m: &std::fs::Metadata) -> u64 {
 
 /// Sub-folders and G-code files of a folder.
 pub fn list(roots: &Roots, root: Root, rel: &str) -> Result<Vec<Entry>, String> {
-    let dir = resolve_dir(roots, root, rel)?;
+    let dir = folder(roots, root, rel)?;
     let rd = std::fs::read_dir(&dir).map_err(|e| format!("Lecture impossible : {e}"))?;
     let mut out = Vec::new();
     for e in rd.flatten() {
@@ -204,7 +216,7 @@ pub fn delete(roots: &Roots, root: Root, rel: &str, busy: Option<&Path>) -> Resu
     r.map_err(|e| format!("Suppression impossible : {e}"))
 }
 
-/// An upload received into `<dest>.part`, waiting for `commit`; dropped, it removes the `.part`, so a cut upload
+/// An upload received into `<dest>.<n>.part`, waiting for `commit`; dropped, it removes the `.part`, so a cut upload
 /// never leaves a half file.
 pub struct Part {
     tmp: PathBuf,
@@ -226,7 +238,7 @@ impl Drop for Part {
     }
 }
 
-/// Streams `body` to `rel.part`. Refused early if `rel` exists and `replace` is off, or is the loaded program.
+/// Streams `body` to `rel.<n>.part`. Refused early if `rel` exists and `replace` is off, or is the loaded program.
 pub fn receive(
     roots: &Roots,
     rel: &str,
@@ -244,8 +256,13 @@ pub fn receive(
         }
         not_busy(&p, busy)?;
     }
+    // One name per upload: two uploads of the same file run on their own threads.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut tmp = p.clone().into_os_string();
-    tmp.push(".part");
+    tmp.push(format!(
+        ".{}.part",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let part = Part {
         tmp: PathBuf::from(tmp),
         dest: p,
@@ -289,6 +306,14 @@ mod tests {
         Roots { gcodes: dir, usb: None }
     }
 
+    /// No upload left half-written in `dir`.
+    fn no_part(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .all(|e| !e.file_name().to_string_lossy().ends_with(".part"))
+    }
+
     #[test]
     fn resolve_rejects_escape() {
         let r = roots("escape");
@@ -324,7 +349,7 @@ mod tests {
         let e = list.iter().find(|e| e.name == "b.nc").unwrap();
         assert_eq!(e.size, 5);
         assert!(!e.dir);
-        assert!(!r.gcodes.join("a/b.nc.part").exists());
+        assert!(no_part(&r.gcodes.join("a")));
     }
 
     #[test]
@@ -369,6 +394,23 @@ mod tests {
         assert_eq!(read_for_load(&p).unwrap(), "G0 X1\nG1 X2");
     }
 
+    /// A Windows-1252 accent in a comment never reaches GRBL: the file loads, as the browser shows it. Outside a
+    /// comment, the replacement character is refused later by the forbidden-character check.
+    #[test]
+    fn loading_accepts_a_non_utf8_comment() {
+        let r = roots("latin1");
+        let p = r.gcodes.join("latin1.nc");
+        std::fs::write(&p, b"(\xc9bauche)\nG0 X1").unwrap();
+        let text = read_for_load(&p).unwrap();
+        assert!(text.ends_with(")\nG0 X1"), "{text}");
+        assert_eq!(crate::machine::grbl::forbidden_char_line(&text), None);
+        std::fs::write(&p, b"G0 X1\xc9").unwrap();
+        assert_eq!(
+            crate::machine::grbl::forbidden_char_line(&read_for_load(&p).unwrap()),
+            Some(1)
+        );
+    }
+
     #[test]
     fn received_upload_is_not_committed_over_the_loaded_file() {
         let r = roots("commit-busy");
@@ -377,7 +419,22 @@ mod tests {
         let part = receive(&r, "job.nc", &mut "G0 X9".as_bytes(), true, None).unwrap();
         assert!(part.commit(Some(&p)).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "G0 X1");
-        assert!(!r.gcodes.join("job.nc.part").exists());
+        assert!(no_part(&r.gcodes));
+    }
+
+    /// Each upload runs on its own thread: two of the same name must not share a temporary file.
+    #[test]
+    fn overlapping_uploads_of_one_name_stay_whole() {
+        let r = roots("overlap");
+        let a = receive(&r, "job.nc", &mut "G0 X1 (ancienne)".as_bytes(), true, None).unwrap();
+        let b = receive(&r, "job.nc", &mut "G0 X2".as_bytes(), true, None).unwrap();
+        a.commit(None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(r.gcodes.join("job.nc")).unwrap(),
+            "G0 X1 (ancienne)"
+        );
+        b.commit(None).unwrap();
+        assert_eq!(std::fs::read_to_string(r.gcodes.join("job.nc")).unwrap(), "G0 X2");
     }
 
     #[test]

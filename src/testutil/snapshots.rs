@@ -1,24 +1,14 @@
 //! Offscreen renders of the 7" screen, to review the layout without opening a window.
 //! `cargo test screen_snapshots -- --ignored` writes one PPM per scene to `target/snapshots/`.
 
-use std::rc::Rc;
-
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::platform::{Platform, WindowAdapter};
-use slint::{ComponentHandle, ModelRc, PhysicalSize, PlatformError, Rgb8Pixel, SharedString, VecModel};
+use slint::{ComponentHandle, ModelRc, PhysicalSize, Rgb8Pixel, SharedString, VecModel};
 
+use super::Offscreen;
 use crate::{AppWindow, AxisInfo, FileEntry};
 
 const W: u32 = 1024;
 const H: u32 = 600;
-
-struct Offscreen(Rc<MinimalSoftwareWindow>);
-
-impl Platform for Offscreen {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        Ok(self.0.clone())
-    }
-}
 
 fn axes(x: &str, y: &str, z: &str) -> ModelRc<AxisInfo> {
     let row = |n: &str, v: &str| AxisInfo {
@@ -108,6 +98,16 @@ fn screen_snapshots() {
             ui.set_selected_file(2);
             ui.set_delete_armed(true);
         }),
+        ("pave-usinage", 2, |ui| {
+            running(ui);
+            ui.set_keypad_title("Reprendre à la ligne".into());
+            ui.set_keypad_open(true);
+        }),
+        ("pave-gcode", 3, |ui| {
+            ui.set_keypad_title("Commande G-code".into());
+            ui.set_keypad_alpha(true);
+            ui.set_keypad_open(true);
+        }),
         ("macros", 0, |ui| {
             let m: Vec<SharedString> = vec!["Parking".into(), "Au-dessus du zéro".into()];
             ui.set_macros(ModelRc::new(VecModel::from(m)));
@@ -148,6 +148,22 @@ fn screen_snapshots() {
                 })
                 .collect();
             ui.set_console(ModelRc::new(VecModel::from(lines)));
+        }),
+        // Changement d'outil (M6) : zéro X/Y, repère, origine et commandes $ refusés, donc grisés.
+        ("tableau-m6", 0, |ui| {
+            running(ui);
+            ui.set_job_suspended(true);
+            ui.set_state_kind(1);
+        }),
+        ("machine-m6", 4, |ui| {
+            running(ui);
+            ui.set_job_suspended(true);
+            ui.set_state_kind(1);
+        }),
+        ("console-m6", 3, |ui| {
+            running(ui);
+            ui.set_job_suspended(true);
+            ui.set_state_kind(1);
         }),
         ("usinage-repos", 2, loaded),
         ("usinage-en-cours", 2, running),

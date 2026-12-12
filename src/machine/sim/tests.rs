@@ -121,6 +121,55 @@ fn power_up_with_homing_enabled_is_locked() {
     assert!(drain(&mut s).contains("<Idle|"));
 }
 
+/// `$HZ` ends Idle like `$H` (`system.c`): it is how the screen clears an ALARM:5 after a missed probe.
+#[test]
+fn single_axis_homing_clears_the_alarm() {
+    let mut s = Sim::with(
+        SimOptions {
+            speed: 1000.0,
+            ..Default::default()
+        },
+        None,
+    );
+    drain(&mut s);
+    s.write_all(b"$HZ\n").unwrap();
+    settle(&mut s);
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("<Idle|"), "{st}");
+}
+
+/// A `$J=` without G90/G91 or G20/G21 takes the parser's modes (`gcode.c` copies `gc_state.modal`).
+#[test]
+fn jog_follows_the_modal_distance_and_units() {
+    let mut s = idle(SimOptions {
+        speed: 1000.0,
+        ..Default::default()
+    });
+    s.write_all(b"G91\n$J=X10F6000\n").unwrap();
+    settle(&mut s);
+    s.write_all(b"G90G20\n$J=G91X1F100\n").unwrap();
+    settle(&mut s);
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("MPos:35.400"), "{st}");
+}
+
+/// GRBL drops `/` from a line (`protocol.c`), like the link's `clean_gcode_line`.
+#[test]
+fn slash_is_dropped_from_a_line() {
+    let mut s = idle(SimOptions {
+        speed: 1000.0,
+        ..Default::default()
+    });
+    s.write_all(b"G0X1/0\n").unwrap();
+    let out = settle(&mut s);
+    assert!(!out.contains("error"), "{out}");
+    s.write_all(b"?").unwrap();
+    let st = drain(&mut s);
+    assert!(st.contains("MPos:10.000"), "{st}");
+}
+
 /// M0 (`gcode.c`): GRBL ends the moves before it, holds (Hold:0) and answers the line only once `~` resumes.
 #[test]
 fn m0_holds_until_resume() {
@@ -626,4 +675,133 @@ fn probe_follows_the_surface() {
     s.write_all(b"$X\nG90G0Z-1\nG91G38.2Z-2F50\n").unwrap();
     let out = drain(&mut s);
     assert!(out.contains("ALARM:5") && out.contains(":0]"), "{out}");
+}
+
+/// `gc_execute_line` checks the feed before looking at check mode: a G1 without F is error:22 under `$C` too, or
+/// TESTER would pass a file the board refuses at its first cut.
+#[test]
+fn a_cut_without_feed_is_refused_in_check_mode() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"$C\nG1X10\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("error:22"), "{out}");
+}
+
+/// M2/M30 put G1 G90 M5 back (`gcode.c`, program flow completed) and say `[MSG:Pgm End]`: a program ending in G91
+/// leaves the next one in G90 on the board.
+#[test]
+fn program_end_resets_the_modal_state() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"G91G0\nM3S1000\nM30\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("[MSG:Pgm End]"), "{out}");
+    s.write_all(b"$G\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("[GC:G1 G54 G17 G21 G90 G94 M5"), "{out}");
+}
+
+/// GRBL commits a block to its state only once every check passed: a refused line changes no mode.
+#[test]
+fn a_refused_line_changes_no_mode() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"G91G1X10S500M3\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("error:22"), "{out}");
+    s.write_all(b"$G\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("[GC:G0 G54 G17 G21 G90 G94 M5"), "{out}");
+}
+
+/// GRBL 1.1 (`RESTORE_OVERRIDES_AFTER_PROGRAM_END`) puts the overrides back to 100 % at M2/M30.
+#[test]
+fn program_end_restores_the_overrides() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(&[0x91, 0x91]).unwrap();
+    s.write_all(b"M30\n").unwrap();
+    drain(&mut s);
+    // The first report after the line carries the work offset, the next one the overrides.
+    let mut out = String::new();
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(250));
+        s.write_all(b"?").unwrap();
+        out += &drain(&mut s);
+    }
+    assert!(out.contains("Ov:100,100,100"), "{out}");
+}
+
+/// GRBL syncs the planner before M2/M30 (`protocol_buffer_synchronize`): the last moves keep the operator's overrides.
+#[test]
+fn program_end_waits_for_the_moves() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(&[0x91, 0x91]).unwrap();
+    s.write_all(b"G1X100F100\nM30\n").unwrap();
+    let mut out = drain(&mut s);
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(250));
+        s.write_all(b"?").unwrap();
+        out += &drain(&mut s);
+    }
+    assert!(out.contains("Ov:120,100,100"), "{out}");
+    assert!(!out.contains("Pgm End"), "{out}");
+}
+
+/// GRBL refuses any G-code while it jogs (error:9): an M2 after a jog does not wait for the jog's end.
+#[test]
+fn program_end_during_a_jog_is_refused() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"$J=G91G21X50F500\nM2\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("error:9"), "{out}");
+}
+
+/// GRBL syncs the planner before a spindle change (`spindle_sync`): an M5 after the last pass stops the spindle
+/// when the pass ends, not when the line is read.
+#[test]
+fn a_spindle_change_waits_for_the_moves() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"M3S1000\nG1X100F100\nM5\n").unwrap();
+    let mut out = drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"?").unwrap();
+    out += &drain(&mut s);
+    assert!(out.contains(",1000"), "{out}");
+}
+
+/// `$Nn=line` runs the block to check it, like GRBL (`system.c`), then `$N` shows it.
+#[test]
+fn a_startup_line_runs_and_is_stored() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"$N0=G1X5\n").unwrap();
+    assert!(drain(&mut s).contains("error:22"), "no feed");
+    // `gc_execute_line` checks it: a `$` command is no G-code (error:1), it is neither run nor stored.
+    s.write_all(b"$N0=$H\n").unwrap();
+    assert!(drain(&mut s).contains("error:1"), "$H run as a startup line");
+    // `$N` is refused while the machine moves (error:8): a line that does not move is read back at once.
+    s.write_all(b"$N1=G90\n$N\n").unwrap();
+    assert!(drain(&mut s).contains("$N1=G90"));
+    s.write_all(b"$N0=G0X50\n").unwrap();
+    drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"?").unwrap();
+    assert!(!drain(&mut s).contains("MPos:0.000,"), "the startup line did not move");
+}
+
+/// GRBL syncs a spindle command only when the spindle state changes (`spindle_sync`): an M3 repeated while it runs
+/// does not stop the motion, a new S while it runs does.
+#[test]
+fn only_a_spindle_change_waits_for_the_moves() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"M3S1000\nG1X100F100\nM3\nG1X0\n").unwrap();
+    let mut out = drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"$G\n").unwrap();
+    out += &drain(&mut s);
+    assert!(out.matches("ok").count() >= 4, "a repeated M3 waited: {out}");
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"M3S1000\nG1X100F100\nS5000\n").unwrap();
+    let mut out = drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"?").unwrap();
+    out += &drain(&mut s);
+    assert!(out.contains(",1000>") || out.contains(",1000|"), "{out}");
 }

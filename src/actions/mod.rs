@@ -180,13 +180,16 @@ fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
         if m.commands.iter().any(|c| c.contains(';') || forbidden_char(c)) {
             return Some(format!("{name} : {FORBIDDEN_CHAR}, ni ;"));
         }
-        if m.commands.iter().any(|c| c.trim().len() > LINE_MAX) {
-            return Some(format!("{name} : commande de plus de {LINE_MAX} caractères"));
-        }
-        if m.commands
+        // Mesurée comme à la console : GRBL reçoit la ligne sans commentaire ni espace.
+        let clean: Vec<String> = m
+            .commands
             .iter()
-            .any(|c| sets_volatile_offset(&clean_gcode_line(c).unwrap_or_default()))
-        {
+            .map(|c| clean_gcode_line(c).unwrap_or_default())
+            .collect();
+        if clean.iter().any(|c| c.len() > LINE_MAX) {
+            return Some(format!("{name} : commande de plus de {LINE_MAX} caractères utiles"));
+        }
+        if clean.iter().any(|c| sets_volatile_offset(c)) {
             return Some(format!("{name} : {VOLATILE_OFFSET}"));
         }
     }
@@ -220,6 +223,8 @@ pub struct Gate {
     pub map_valid: bool,
     /// A line that may move the work origin left less than a report ago: the offset checked is maybe the old one.
     pub origin_settling: bool,
+    /// The router runs on GRBL's spindle output (relay and M3/M4).
+    pub spindle_on: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -274,11 +279,22 @@ pub const GOTO_NOT_HOMED: &str = "Prise d'origine pas faite : à la mise sous te
 pub const HOMING_OFF: &str = "Prise d'origine désactivée ($22=0) : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Active-la ($22=1) et fais l'origine";
 pub const NO_PCB: &str = "Charge d'abord le programme du PCB : la grille couvre sa zone de coupe";
 pub const HOMING: &str = "Prise d'origine en cours : attends qu'elle se termine (STOP reste possible)";
+pub const CHECK_MODE: &str = "Impossible en mode test : quitte-le d'abord";
 pub const RESET_FIRST: &str = "Fin de course : GRBL n'accepte plus rien avant un reset du contrôleur (ou STOP)";
 pub const NO_HOME_Z: &str =
     "Prise d'origine de Z seul absente de ce firmware ($I sans l'option H) : utilise la prise d'origine complète";
 pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
+pub const DISCONNECT_WHILE_MOVING: &str =
+    "Machine en mouvement : utilise STOP d'abord. Une fois déconnecté, plus rien n'arrêterait le déplacement";
+pub const SPINDLE_BEFORE_CLOSING: &str =
+    "Broche en marche : arrête-la d'abord. Une fois déconnecté, plus rien ne l'arrêterait";
+
+/// The machine may be moving: closing the port now leaves nothing to stop it. During `$H`, the state is the last one
+/// read.
+pub fn moving(g: &Gate) -> bool {
+    g.connected && (g.homing || matches!(g.state, Kind::Run | Kind::Moving))
+}
 
 /// Jog step typed on the keypad or sent by the web: the jog line's resolution up to the machine's travel.
 pub const JOG_STEPS: std::ops::RangeInclusive<f64> = 0.001..=400.0;
@@ -353,9 +369,10 @@ fn sets_z_origin(w: &[(u8, f64)]) -> bool {
     g(921) || g(431) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| c == b'Z'))
 }
 
-/// Sets an offset a GRBL reset clears (G92, G43.1); `$` lines are left to their own checks.
+/// Sets an offset a GRBL reset clears (G92, G43.1); `$` lines are left to their own checks, except startup lines
+/// (`$N0=G92…`), which GRBL runs again after every reset.
 fn sets_volatile_offset(clean: &str) -> bool {
-    !clean.starts_with('$')
+    (!clean.starts_with('$') || clean.starts_with("$N"))
         && words(clean)
             .iter()
             .any(|&(c, v)| c == b'G' && matches!(code(v), 920 | 431))
@@ -464,6 +481,8 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
             "Machine déconnectée".to_string()
         } else if g.job_running && !g.job_suspended {
             "Impossible pendant un usinage".to_string()
+        } else if g.check_mode {
+            CHECK_MODE.to_string()
         } else {
             "Machine occupée, attends qu'elle soit à l'arrêt".to_string()
         })
@@ -493,8 +512,11 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         {
             Err(if g.limit_alarm { RESET_FIRST } else { HOMING }.into())
         }
-        Connect { .. } => ok(!g.job_running),
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
+        // Port fermé, plus de STOP : GRBL finirait le déplacement seul. Pendant `$H`, l'état reste le dernier lu.
+        Disconnect | Connect { .. } if moving(g) => Err(DISCONNECT_WHILE_MOVING.into()),
+        Disconnect | Connect { .. } if g.connected && g.spindle_on => Err(SPINDLE_BEFORE_CLOSING.into()),
+        Connect { .. } => ok(!g.job_running),
         Disconnect | Reset => ok(g.connected && !g.job_running),
         Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),
         JogStart { dx, dy, dz, feed, .. } if let Some(e) = jog_refusal([*dx, *dy, *dz], None, *feed) => Err(e),
@@ -512,21 +534,29 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Zero { x, y, .. } if g.job_suspended && (*x || *y) => Err(DURING_TOOL_CHANGE.into()),
         SetWork { axis, .. } if g.job_suspended && !axis.eq_ignore_ascii_case(&'z') => Err(DURING_TOOL_CHANGE.into()),
         Wcs { .. } if g.job_suspended => Err(DURING_TOOL_CHANGE.into()),
+        // Cibles et contrôle de course calculés avec la position et le WCO du dernier rapport.
+        Goto { .. } | Probe | ProbeGrid { .. } | CheckFlatness { .. } if g.origin_settling => {
+            Err(ORIGIN_SETTLING.into())
+        }
+        // Avec une carte, le zéro Z ajoute la hauteur trouvée avec ce même WCO.
+        Zero { z: true, .. } if g.origin_settling && g.map_valid => Err(ORIGIN_SETTLING.into()),
+        SetWork { axis, .. } if axis.eq_ignore_ascii_case(&'z') && g.origin_settling && g.map_valid => {
+            Err(ORIGIN_SETTLING.into())
+        }
         Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(not_homed(g).into()),
         Goto { to: self::Goto::Xy0 } if !g.homing_off && !(g.homed[0] && g.homed[1]) => Err(GOTO_NOT_HOMED.into()),
         Goto { to: self::Goto::Z0 } if !g.homing_off && !g.homed[2] => Err(GOTO_NOT_HOMED.into()),
         Zero { .. } | SetWork { .. } | Goto { .. } | Wcs { .. } | SpindleOn { .. } | Macro { .. } => ok(manual && idle),
         Probe if g.probe_contact => Err("La sonde touche déjà : vérifie la pince".into()),
-        Probe if g.check_mode => Err("Impossible en mode test : GRBL ne palpe pas".into()),
+        // Juste après `$C`, l'état lu peut encore être Idle.
+        Probe | ProbeGrid { .. } | CheckFlatness { .. } if g.check_mode => Err(CHECK_MODE.into()),
         Probe => ok(manual && idle),
         Mdi { line } if let Some(e) = line_refusal(line, g) => Err(e),
         SpindleOff | Mdi { .. } => ok(manual),
         Pause | Resume => ok(g.connected),
         CheckMode => ok(g.connected && !g.job_running && (idle || g.check_mode)),
         // Le chargement bloque le thread qui traite le relâchement d'un jog et l'homme mort du web.
-        LoadFile { .. } | ReloadResume | Surfacing => {
-            ok(!g.job_running && !matches!(g.state, Kind::Run | Kind::Moving))
-        }
+        LoadFile { .. } | ReloadResume | Surfacing => ok(!g.job_running && !moving(g)),
         StartJob { .. } | ResumeAt { .. } if !g.job_loaded => Err("Aucun programme chargé".into()),
         StartJob { load } | ResumeAt { load, .. } if *load != g.load_id => {
             Err("Le programme chargé a changé : vérifie-le avant de lancer".into())
@@ -545,9 +575,6 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         }
         ProbeGrid { .. } | CheckFlatness { .. } if g.probe_contact => {
             Err("La sonde touche déjà : vérifie la pince".into())
-        }
-        ProbeGrid { .. } | CheckFlatness { .. } if g.check_mode => {
-            Err("Impossible en mode test : GRBL ne palpe pas".into())
         }
         ProbeGrid { .. } | CheckFlatness { .. } => ok(g.connected && idle && !g.job_running),
         SetLeveling { .. } | ClearMap => ok(!g.job_running),
@@ -597,7 +624,7 @@ pub fn label(action: &Action) -> String {
         Probe => "palpage Z".into(),
         Mdi { line } => line.clone(),
         Macro { name: Some(name), .. } => format!("macro {name}"),
-        Macro { index, .. } => format!("macro n° {}", index + 1),
+        Macro { index, .. } => format!("macro n° {}", index.saturating_add(1)),
         SetMacros { .. } => "macros modifiées".into(),
         Override { .. } => "correction de vitesse".into(),
         Pause => "PAUSE".into(),
@@ -608,7 +635,7 @@ pub fn label(action: &Action) -> String {
         LoadFile { path } => format!("{} chargé", path.file_name().unwrap_or_default().to_string_lossy()),
         ReloadResume => "programme interrompu rechargé".into(),
         StartJob { .. } => "lancement de l'usinage".into(),
-        ResumeAt { line, .. } => format!("reprise à la ligne {}", line + 1),
+        ResumeAt { line, .. } => format!("reprise à la ligne {}", line.saturating_add(1)),
         ResumeToolChange => "reprise après changement d'outil".into(),
         ProbeGrid { .. } => "palpage de la grille".into(),
         CheckFlatness { .. } => "contrôle de planéité".into(),

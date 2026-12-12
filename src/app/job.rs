@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::AppWindow;
 use crate::actions;
@@ -11,7 +10,7 @@ use crate::job::{files, gcode};
 use crate::machine::grbl;
 use crate::settings;
 
-use super::format::fmt_duration;
+use super::format::fmt_estimate;
 use super::publish::set_msg;
 use super::{App, Travel};
 
@@ -153,7 +152,7 @@ pub(super) fn envelope(a: &App) -> Option<([f32; 3], [f32; 3])> {
 pub(super) fn toolpath_from_here(a: &mut App) {
     if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
         a.tp = toolpath::parse_from(lines, w);
-        a.cut_zone = gcode::cut_bounds(lines, w.map(f64::from));
+        a.cut_zone = a.tp.cut_bounds();
         a.est = a.tp.remaining_times(a.rates, a.accel);
         a.renderer.invalidate();
         a.path_dirty = true;
@@ -339,11 +338,7 @@ pub(super) fn inch_report_text(settings: &BTreeMap<u32, String>) -> String {
 
 pub(super) fn job_info(a: &App) -> String {
     match a.est.first() {
-        Some(&t) if t > 0.0 => format!(
-            "{}  ·  durée ≈ {}",
-            a.job_summary,
-            fmt_duration(Duration::from_secs_f32(t))
-        ),
+        Some(&t) if t > 0.0 => format!("{}  ·  durée ≈ {}", a.job_summary, fmt_estimate(t)),
         _ => a.job_summary.clone(),
     }
 }
@@ -352,19 +347,13 @@ pub(super) fn resume_file() -> PathBuf {
     settings::config_dir().join("reprise.txt")
 }
 
-/// Empreinte du contenu d'un programme (FNV-1a 64 bits) : stable d'une version du logiciel à l'autre, contrairement
-/// au hasher de la bibliothèque standard.
-pub(super) fn text_hash(text: &str) -> u64 {
-    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
-        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
+pub(super) use crate::job::files::text_hash;
 
 /// `hash` : empreinte du fichier, pour ne pas proposer la ligne dans un fichier régénéré sous le même nom.
 pub(super) fn save_resume(path: &Path, line: usize, hash: u64) {
     let _ = std::fs::create_dir_all(settings::config_dir());
     let text = format!("fichier={}\nligne={line}\nempreinte={hash:016x}\n", path.display());
-    let _ = std::fs::write(resume_file(), text);
+    let _ = settings::write_atomic(&resume_file(), &text);
 }
 
 pub(super) fn clear_resume() {
@@ -409,9 +398,12 @@ pub(super) fn resume_offer(
     path: &Path,
     hash: u64,
 ) -> ResumeOffer {
+    // Chemin relatif depuis la liste de l'écran, canonique depuis le web ou l'historique : même fichier.
     match pending {
-        Some((p, _)) if p == path && saved_hash.is_some_and(|h| h != hash) => ResumeOffer::Changed,
-        Some((p, l)) if p == path => ResumeOffer::Line(*l),
+        Some((p, l)) if super::file_list::same_file(p, path) => match saved_hash {
+            Some(h) if h != hash => ResumeOffer::Changed,
+            _ => ResumeOffer::Line(*l),
+        },
         _ => ResumeOffer::None,
     }
 }
@@ -466,12 +458,12 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(a.rates, a.accel);
     (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
-    a.cut_zone = gcode::cut_bounds(&lines, a.wpos.unwrap_or_default().map(f64::from));
+    a.cut_zone = a.tp.cut_bounds();
     a.prog_wcs = gcode::wcs_used(&lines);
     a.prog_machine = gcode::machine_moves(&lines);
     a.prog_open_modes = gcode::open_modes(&lines);
     ui.set_loaded_info(job_info(a).into());
-    ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
+    ui.set_progress_left(format!("≈ {}", fmt_estimate(a.est[0])).into());
     a.job_hash = text_hash(&text);
     a.resume_hint = match resume_offer(a.pending_resume.as_ref(), a.resume_hash, &path, a.job_hash) {
         ResumeOffer::Line(l) => Some(l),
@@ -485,7 +477,8 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
         }
         ResumeOffer::None => None,
     };
-    a.job_path = Some(path);
+    // Canonique : le web compare ce chemin à celui du dossier qu'il affiche.
+    a.job_path = Some(path.canonicalize().unwrap_or(path));
     a.renderer.invalidate();
     a.path_fit = true;
     a.path_dirty = true;

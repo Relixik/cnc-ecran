@@ -3,8 +3,8 @@
 
 use std::path::PathBuf;
 
-use crate::job::{gcode, toolpath};
-use crate::leveling::heightmap::{self, Grid, LEVEL_LIMIT, Map, ProbeParams, SPREAD_WARN, TOUCHES};
+use crate::job::toolpath::{self, Toolpath};
+use crate::leveling::heightmap::{self, DEPTH, Grid, HOP, LEVEL_LIMIT, Map, SAFE, SPREAD_WARN, TOUCHES};
 use crate::leveling::level::{self, Leveled};
 use crate::settings::{self, fmt_num};
 
@@ -118,7 +118,7 @@ pub fn grid(a: &App) -> Result<Grid, String> {
 }
 
 /// Probing program of `points`, checked against the machine travel like a job.
-fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> Result<Vec<String>, String> {
+fn program(a: &App, points: &[[f64; 2]], zero_first: bool) -> Result<Vec<String>, String> {
     let inches = inch_report_text(&a.grbl_settings);
     if !inches.is_empty() {
         return Err(inches);
@@ -130,13 +130,13 @@ fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> R
     let hi = points
         .iter()
         .fold([f64::MIN; 2], |m, q| [m[0].max(q[0]), m[1].max(q[1])]);
-    // The grid zero shifts the frame by the first contact, anywhere between the start height and -depth: the points
-    // after it go `LEVEL_LIMIT + 0.2` under that, and the end goes `safe` above it.
-    let start = p.safe.max(f64::from(w[2]));
+    // The grid zero shifts the frame by the first contact, anywhere between the start height and -DEPTH: the points
+    // after it go `LEVEL_LIMIT + 0.2` under that, and the end goes `SAFE` above it.
+    let start = SAFE.max(f64::from(w[2]));
     let (down, up) = if zero_first {
-        (p.depth + p.depth.min(LEVEL_LIMIT + 0.2), p.safe)
+        (DEPTH + DEPTH.min(LEVEL_LIMIT + 0.2), SAFE)
     } else {
-        (p.depth, p.hop)
+        (DEPTH, HOP)
     };
     if let Travel::Known(_, top) = travel(a)
         && start + up > f64::from(top[2]) + 0.01
@@ -155,17 +155,17 @@ fn program(a: &App, points: &[[f64; 2]], p: &ProbeParams, zero_first: bool) -> R
     if !problem.is_empty() {
         return Err(problem);
     }
-    Ok(heightmap::probe_program(points, p, f64::from(w[2]), zero_first))
+    Ok(heightmap::probe_program(points, f64::from(w[2]), zero_first))
 }
 
-/// Starts the grid probing: the old map goes, since the probing sets Z0 on the new reference point.
 /// The cutting zone from where the bit is now: a G91 program cuts from there, as the leveling reads it.
 fn cut_zone_from_here(a: &mut App) {
     if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
-        a.cut_zone = gcode::cut_bounds(lines, w.map(f64::from));
+        a.cut_zone = toolpath::parse_from(lines, w).cut_bounds();
     }
 }
 
+/// Program of the grid probing. The old map stays until it starts (`on_start`): a refused start moves nothing.
 pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
     cut_zone_from_here(a);
     let g = grid(a)?;
@@ -180,10 +180,7 @@ pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
         level::apply(lines, &flat, w.map(f64::from)).map_err(|e| format!("Autonivelage impossible, {e}"))?;
     }
     let points: Vec<[f64; 2]> = g.order().into_iter().map(|(i, j)| g.point(i, j)).collect();
-    let prog = program(a, &points, &ProbeParams::default(), true)?;
-    a.map = None;
-    a.level_on = false;
-    let _ = std::fs::remove_file(map_path());
+    let prog = program(a, &points, true)?;
     a.probe_run = Some(ProbeRun {
         kind: RunKind::Grid(g),
         contacts: Vec::new(),
@@ -197,7 +194,7 @@ pub fn start_flatness(a: &mut App) -> Result<Vec<String>, String> {
     let (lo, hi) = zone(a)?;
     let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     let points = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]], mid];
-    let prog = program(a, &points, &ProbeParams::default(), false)?;
+    let prog = program(a, &points, false)?;
     a.flat_text = String::new();
     a.probe_run = Some(ProbeRun {
         kind: RunKind::Flatness,
@@ -205,6 +202,18 @@ pub fn start_flatness(a: &mut App) -> Result<Vec<String>, String> {
         points: points.len(),
     });
     Ok(prog)
+}
+
+/// A probing started: a grid sets Z0 on its new reference point, so the old map goes.
+pub fn on_start(a: &mut App) {
+    if let Some(ProbeRun {
+        kind: RunKind::Grid(_), ..
+    }) = a.probe_run
+    {
+        a.map = None;
+        a.level_on = false;
+        let _ = std::fs::remove_file(map_path());
+    }
 }
 
 /// Records a contact of the running probing; false when no probing runs.
@@ -296,7 +305,9 @@ pub fn finish(a: &mut App, end: Result<(), String>) -> (String, bool) {
 }
 
 /// The loaded program corrected by the map, checked against the machine travel.
-pub fn leveled(a: &App, lines: &[String]) -> Result<Leveled, String> {
+/// The leveled program and its path (numbered by leveled line), once its travel is checked. The leveled program
+/// holds up to ten times more lines: it is walked once.
+pub fn leveled(a: &App, lines: &[String]) -> Result<(Leveled, Toolpath), String> {
     let map = valid_map(a).ok_or(
         "Autonivelage : la carte a été faite avec une autre origine X/Y. Refais la grille ou désactive l'autonivelage",
     )?;
@@ -307,7 +318,7 @@ pub fn leveled(a: &App, lines: &[String]) -> Result<Leveled, String> {
     if !problem.is_empty() {
         return Err(problem);
     }
-    Ok(lv)
+    Ok((lv, tp))
 }
 
 /// Texts of the autoleveling panel: zone, map, map state (0 none, 1 ok, 2 warning, 3 not usable), probing.
@@ -319,7 +330,6 @@ pub struct Panel {
 }
 
 pub fn panel(a: &App) -> Panel {
-    let params = ProbeParams::default();
     let zone = match grid(a) {
         Ok(g) => {
             let [w, h] = g.size();
@@ -328,7 +338,7 @@ pub fn panel(a: &App) -> Panel {
                 g.nx,
                 g.ny,
                 g.len(),
-                (heightmap::probe_seconds(g.len(), &params) / 60.0).ceil()
+                (heightmap::probe_seconds(g.len()) / 60.0).ceil()
             )
         }
         Err(e) => e,

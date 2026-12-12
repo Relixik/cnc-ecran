@@ -9,6 +9,8 @@ import { ConsoleLine } from "../types.slint";
 export component ConsolePage inherits VerticalLayout {
     in property <[ConsoleLine]> console;
     in property <bool> manual;
+    // Commandes `$` : refusées pendant un changement d'outil.
+    in property <bool> manual-setup;
     in property <bool> hide-ok;
     // Vide, ou pourquoi les commandes saisies ne sont pas contrôlées ($20=0).
     in property <string> soft-limits-warning;
@@ -72,10 +74,10 @@ export component ConsolePage inherits VerticalLayout {
                 height: 48px;
                 spacing: 6px;
                 Btn { horizontal-stretch: 2; text: "SAISIR G-CODE"; icon: Icons.keyboard; bg: Pal.primary; enabled: root.manual; clicked => { root.edit(20); } }
-                Btn { text: "$$"; enabled: root.manual; clicked => { root.command("$$"); } }
-                Btn { text: "$#"; enabled: root.manual; clicked => { root.command("$#"); } }
-                Btn { text: "$G"; enabled: root.manual; clicked => { root.command("$G"); } }
-                Btn { text: "$I"; enabled: root.manual; clicked => { root.command("$I"); } }
+                Btn { text: "$$"; enabled: root.manual-setup; clicked => { root.command("$$"); } }
+                Btn { text: "$#"; enabled: root.manual-setup; clicked => { root.command("$#"); } }
+                Btn { text: "$G"; enabled: root.manual-setup; clicked => { root.command("$G"); } }
+                Btn { text: "$I"; enabled: root.manual-setup; clicked => { root.command("$I"); } }
                 Btn { text: root.hide-ok ? "AFFICHER OK" : "MASQUER OK"; bg: root.hide-ok ? Pal.info : Pal.btn; clicked => { root.toggle-hide-ok(); } }
                 Btn { text: "EFFACER"; icon: Icons.close; clicked => { root.clear-console(); } }
             }

@@ -196,6 +196,7 @@ fn screen_buttons_map_to_guarded_actions() {
         include_str!("../../ui/pages/probe.slint"),
         include_str!("../../ui/pages/surfacing.slint"),
     ];
+    let widgets = include_str!("../../ui/widgets.slint");
     let quoted = |s: &str| s.split('"').skip(1).step_by(2).map(str::to_string).collect::<Vec<_>>();
     let mut commands = Vec::new();
     for slint in sources {
@@ -217,12 +218,15 @@ fn screen_buttons_map_to_guarded_actions() {
             } else if arg.contains('"') {
                 commands.extend(quoted(arg));
             } else {
-                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus.
+                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus, ou dans le widget dont
+                // le rappel la transmet (`WcsRow`).
+                let looped = |f: &&str| f.contains(&format!("for {arg} in ["));
                 let list = slint
                     .lines()
                     .take(i)
-                    .filter(|f| f.contains(&format!("for {arg} in [")))
-                    .last();
+                    .filter(looped)
+                    .last()
+                    .or_else(|| widgets.lines().find(looped));
                 commands.extend(quoted(list.expect("valeurs de la boucle")));
             }
         }
@@ -472,6 +476,29 @@ fn the_resume_line_is_offered_only_for_the_same_content() {
     );
 }
 
+/// The screen's list gives relative paths, the web and the history canonical ones: the same file must get its
+/// resume line, and its fingerprint check, whichever way it was opened.
+#[test]
+fn the_resume_line_follows_the_file_not_the_spelling_of_its_path() {
+    let dir = std::path::PathBuf::from(format!("target/cnc-resume-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rel = dir.join("plaque.nc");
+    std::fs::write(&rel, "G0X1\n").unwrap();
+    let canon = rel.canonicalize().unwrap();
+    assert_ne!(rel, canon);
+    let hash = Some(text_hash("G0X1\n"));
+    let pending = Some((rel.clone(), 121));
+    assert_eq!(
+        resume_offer(pending.as_ref(), hash, &canon, text_hash("G0X1\n")),
+        ResumeOffer::Line(121)
+    );
+    assert_eq!(
+        resume_offer(pending.as_ref(), hash, &canon, text_hash("G0X2\n")),
+        ResumeOffer::Changed
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Without homing (`$22=0`) the resume raises to the program's top in work Z. A program that clears its clamps with
 /// G53/G28/G30 never climbs that high in work Z: the approach would skim the clamps.
 #[test]
@@ -600,6 +627,8 @@ fn screen_moves_and_zeros_read_the_modal_state_again() {
             z: true,
         },
         Action::SetWork { axis: 'Z', value: 1.0 },
+        // PALPER Z sends G21 G90 G94.
+        Action::Probe,
     ] {
         assert!(action_rereads_modal(&act), "{act:?}");
     }
@@ -699,6 +728,11 @@ fn pad_stop_also_stops_a_go_to() {
     assert_eq!(sent(&mut a, "Jog", false), 0);
     // A job (or its tool-change pause) is stopped with STOP, not by a jog release.
     assert_eq!(sent(&mut a, "Run", true), 0);
+    // Right after « ALLER À », the last report may still say Idle: the G0 must stop all the same.
+    a.motion_sent = Some(Instant::now());
+    assert_eq!(sent(&mut a, "Idle", false), 1);
+    a.motion_sent = None;
+    assert_eq!(sent(&mut a, "Idle", false), 0);
 }
 
 /// GRBL takes `!` during a jog as a cancel, not a hold: the next jog must not start from the target the cancelled
@@ -1065,7 +1099,7 @@ fn pcb_app(lines: &[&str]) -> App {
     };
     a.wpos = Some([0.0, 0.0, 10.0]);
     let lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-    a.cut_zone = crate::job::gcode::cut_bounds(&lines, [0.0, 0.0, 10.0]);
+    a.cut_zone = crate::job::toolpath::parse_from(&lines, [0.0, 0.0, 10.0]).cut_bounds();
     a.job = Some(("pcb.nc".into(), lines));
     a
 }
@@ -1133,10 +1167,586 @@ fn grid_is_refused_for_a_program_the_leveling_refuses() {
 #[test]
 fn a_z_zero_keeps_the_map_frame_while_the_map_holds() {
     let a = mapped_app([6.0, 0.0, 0.0]);
-    assert_eq!(zero_line(&a, false, false, true).unwrap(), "G21 G10 L20 P0 Z0.07");
+    assert_eq!(zero_line(&a, false, false, true).unwrap().0, "G21 G10 L20 P0 Z0.07");
     // Zeroing X here moves the origin: the map no longer holds.
-    assert_eq!(zero_line(&a, true, true, true).unwrap(), "G21 G10 L20 P0 X0 Y0 Z0");
+    assert_eq!(zero_line(&a, true, true, true).unwrap().0, "G21 G10 L20 P0 X0 Y0 Z0");
     // ZÉRO XYZ right after « aller à X0 Y0 »: the origin stays, the map holds.
     let a = mapped_app([0.0, 0.0, 0.0]);
-    assert_eq!(zero_line(&a, true, true, true).unwrap(), "G21 G10 L20 P0 X0 Y0 Z0.01");
+    assert_eq!(zero_line(&a, true, true, true).unwrap().0, "G21 G10 L20 P0 X0 Y0 Z0.01");
+}
+
+fn grid_run(a: &App) -> super::autolevel::ProbeRun {
+    let g = a
+        .map
+        .as_ref()
+        .map(|m| m.grid)
+        .unwrap_or_else(|| Grid::over([0.0; 2], [9.0; 2], 0.0, 5.0));
+    super::autolevel::ProbeRun {
+        kind: super::autolevel::RunKind::Grid(g),
+        contacts: Vec::new(),
+        points: g.len(),
+    }
+}
+
+/// STOP is a full stop, locked screen included: PAUSE is the pause.
+#[test]
+fn stop_stops_even_on_a_locked_screen() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    a.job_running = true;
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_connected(true);
+    ui.set_locked(true);
+    ui.invoke_stop();
+    let sent: Vec<Cmd> = rx.try_iter().collect();
+    assert!(sent.iter().any(|c| matches!(c, Cmd::Stop)), "no stop sent");
+    assert!(!sent.iter().any(|c| matches!(c, Cmd::Pause)), "pause sent");
+}
+
+/// CHARGER opens the job page only on success: a refused file leaves the previous program loaded, and the page would
+/// offer to start it as if it were the new one.
+#[test]
+fn a_refused_load_stays_on_the_files_page() {
+    let ui = crate::testutil::window();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let dir = std::env::temp_dir().join(format!("cnc-load-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (bad, good) = (dir.join("bad.nc"), dir.join("good.nc"));
+    std::fs::write(&bad, "G21\n$H\n").unwrap();
+    std::fs::write(&good, "G21 G90\nG0 X1\n").unwrap();
+    let app = Rc::new(std::cell::RefCell::new(App::new(tx, Rc::new(VecModel::default()))));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    app.borrow_mut().files = vec![bad, good];
+    ui.set_page(3);
+    ui.invoke_load_file(0);
+    assert_eq!(ui.get_page(), 3, "{}", ui.get_message());
+    ui.invoke_load_file(1);
+    assert_eq!(ui.get_page(), 2, "{}", ui.get_message());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A dry run ($C) cuts nothing: it must neither replace the resume point of a real job nor leave one.
+#[test]
+fn a_check_mode_run_keeps_the_resume_point() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("a.nc".into(), vec!["G1X1F100".into(); 900]));
+    a.job_path = Some(PathBuf::from("a.nc"));
+    let before = Some((PathBuf::from("a.nc"), 500));
+    a.pending_resume = before.clone();
+    a.resume_hint = Some(500);
+    ui.set_check_mode(true);
+    for end in [Ev::JobAborted("error:15".into()), Ev::JobDone] {
+        super::events::on_event(&ui, &mut a, Ev::JobStarted(900));
+        a.sent_line = 800;
+        super::events::on_event(&ui, &mut a, end);
+        assert_eq!(a.pending_resume, before);
+        assert_eq!(a.resume_hint, Some(500));
+    }
+}
+
+/// A grid whose start the link dropped (port closed under it) must not turn the next job into a probing.
+#[test]
+fn a_disconnection_ends_a_probing_never_started() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.probe_run = Some(grid_run(&a));
+    super::events::on_event(&ui, &mut a, Ev::Disconnected(None));
+    assert!(a.probe_run.is_none());
+}
+
+/// A refused start sent nothing: Z0 did not move, so the map stays and the message says only why.
+#[test]
+fn a_refused_grid_keeps_the_map() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = mapped_app([6.0, 0.0, 0.0]);
+    a.level_on = true;
+    a.probe_run = Some(grid_run(&a));
+    super::events::on_event(&ui, &mut a, Ev::JobRefused("arrêt en cours".into()));
+    assert!(a.probe_run.is_none() && a.map.is_some() && a.level_on);
+    assert_eq!(ui.get_message(), "arrêt en cours");
+    // Once started, the probing moves Z0: the old map goes.
+    a.probe_run = Some(grid_run(&a));
+    super::events::on_event(&ui, &mut a, Ev::JobStarted(10));
+    assert!(a.map.is_none() && !a.level_on);
+}
+
+/// Touches the screen at `(x, y)` without lifting the finger.
+fn press(ui: &crate::AppWindow, x: f32, y: f32) {
+    use slint::ComponentHandle;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    ui.window().set_size(slint::PhysicalSize::new(1024, 600));
+    let position = slint::LogicalPosition::new(x, y);
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+}
+
+fn release(ui: &crate::AppWindow, x: f32, y: f32) {
+    use slint::ComponentHandle;
+    use slint::platform::{PointerEventButton, WindowEvent};
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position: slint::LogicalPosition::new(x, y),
+        button: PointerEventButton::Left,
+    });
+}
+
+/// STOP fires on the press: a panicked finger that slides off the button before lifting must still stop.
+#[test]
+fn stop_fires_on_the_press() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_connected(true);
+    press(&ui, 1024.0 - 64.0, 30.0);
+    assert!(rx.try_iter().any(|c| matches!(c, Cmd::Stop)), "no stop on press");
+}
+
+/// PAUSE fires on the press like STOP. REPRISE stays on the release, and only from a press that began on it: a Hold
+/// reached during the press (M0, door, the web) does not turn a PAUSE into a resume.
+#[test]
+fn pause_fires_on_the_press() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    a.state = "Run".into();
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_connected(true);
+    ui.set_state_kind(2);
+    press(&ui, 1024.0 - 196.0, 30.0);
+    assert!(rx.try_iter().any(|c| matches!(c, Cmd::Pause)), "no pause on press");
+    ui.set_state_kind(3);
+    release(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        !rx.try_iter().any(|c| matches!(c, Cmd::Resume)),
+        "a PAUSE press resumed"
+    );
+    press(&ui, 1024.0 - 196.0, 30.0);
+    release(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        rx.try_iter().any(|c| matches!(c, Cmd::Resume)),
+        "REPRISE does not resume"
+    );
+}
+
+/// GRBL says Idle during a G4, and the app puts G4 P3 before every return to the cut (surfacing, resume, M6): the
+/// operator must still be able to hold the job there.
+#[test]
+fn pause_works_during_a_job_dwell() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    a.state = "Idle".into();
+    a.job_running = true;
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_connected(true);
+    ui.set_job_running(true);
+    ui.set_state_kind(1);
+    press(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        rx.try_iter().any(|c| matches!(c, Cmd::Pause)),
+        "PAUSE greyed during a dwell"
+    );
+    // Same for a dwell in a macro, or a move still reported Idle: GRBL takes `!` in any state.
+    ui.set_job_running(false);
+    press(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        rx.try_iter().any(|c| matches!(c, Cmd::Pause)),
+        "PAUSE greyed outside a job"
+    );
+}
+
+/// Power-off and restart close the port: while the machine moves, nothing could stop it any more.
+#[test]
+fn power_off_waits_for_the_machine_to_stop() {
+    let ui = crate::testutil::window();
+    let app = Rc::new(std::cell::RefCell::new(homed_app("VZH", 3, [100.0, 100.0, -10.0])));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    for (state, homing) in [("Jog", false), ("Run", false), ("Idle", true)] {
+        app.borrow_mut().state = state.into();
+        app.borrow_mut().homing = homing;
+        ui.set_message("".into());
+        ui.invoke_power_off();
+        assert_eq!(ui.get_message(), actions::DISCONNECT_WHILE_MOVING, "{state} {homing}");
+    }
+}
+
+/// The preview reads and parses the whole file on the screen thread: not while a job or a move needs that thread.
+#[test]
+fn no_preview_while_the_machine_moves() {
+    let ui = crate::testutil::window();
+    let dir = std::env::temp_dir().join(format!("cnc-preview-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("a.nc");
+    std::fs::write(&f, "G21 G90\nG0 X1\n").unwrap();
+    let app = Rc::new(std::cell::RefCell::new(homed_app("VZH", 3, [100.0, 100.0, -10.0])));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    app.borrow_mut().files = vec![f];
+    for (state, running) in [("Jog", false), ("Idle", true)] {
+        app.borrow_mut().state = state.into();
+        app.borrow_mut().job_running = running;
+        ui.invoke_select_file(0);
+        assert_eq!(
+            ui.get_selected_detail(),
+            "Aperçu indisponible pendant un mouvement",
+            "{state}"
+        );
+    }
+    app.borrow_mut().job_running = false;
+    app.borrow_mut().state = "Idle".into();
+    ui.invoke_select_file(0);
+    assert!(ui.get_selected_detail().contains("mm"), "{}", ui.get_selected_detail());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A damaged file with an absurd coordinate gives an infinite time estimate: shown as unknown, never a panic that
+/// would kill the screen mid-job.
+#[test]
+fn an_absurd_coordinate_does_not_crash_the_estimate() {
+    let lines = vec!["G21G90".to_string(), "G1X100000000000000000000F100".to_string()];
+    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    let detail = super::file_list::file_detail(Some(&(lines.len(), tp)), [1000.0; 3], [10.0; 3]);
+    assert!(detail.ends_with("durée ≈ ?"), "{detail}");
+}
+
+/// GRBL sends no status during `$H`: the state stays the last one read, so the web needs the homing flag itself to
+/// let Escape stop it.
+#[test]
+fn the_web_knows_a_homing_is_running() {
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.homing = true;
+    let panel = || super::autolevel::Panel {
+        zone: String::new(),
+        map: String::new(),
+        kind: 0,
+        run: String::new(),
+    };
+    super::publish::publish(&ui, &a, panel(), String::new());
+    let json = serde_json::to_value(&a.shared.lock().unwrap().snap).unwrap();
+    assert_eq!(json["homing"], true);
+    // The app's own closing rule, for the deploy script: no restart while the machine moves.
+    assert_eq!(json["closing_refused"], true);
+    // Nor while the router runs on the relay; once the port is gone, nothing is left to refuse.
+    a.homing = false;
+    a.settings.spindle_relay = true;
+    ui.set_spindle_running(true);
+    super::publish::publish(&ui, &a, panel(), String::new());
+    assert!(a.shared.lock().unwrap().snap.closing_refused);
+    a.connected = false;
+    super::publish::publish(&ui, &a, panel(), String::new());
+    assert!(!a.shared.lock().unwrap().snap.closing_refused);
+}
+
+/// The screen locks itself for the job; the M6 banner needs it unlocked, so resuming locks it again.
+#[test]
+fn resuming_after_a_tool_change_locks_the_screen_again() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("a.nc".into(), vec!["G1X1F100".into(); 10]));
+    super::events::on_event(&ui, &mut a, Ev::JobStarted(10));
+    assert!(ui.get_locked());
+    super::events::on_event(&ui, &mut a, Ev::ToolChange { tool: Some(2), line: 5 });
+    ui.set_locked(false);
+    super::events::on_event(&ui, &mut a, Ev::JobResumed);
+    assert!(ui.get_locked());
+}
+
+/// A screen locked during a grid probing is not left locked once it ends.
+#[test]
+fn the_end_of_a_probing_unlocks_the_screen() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    for end in [Ev::JobDone, Ev::JobAborted("STOP".into())] {
+        let mut a = mapped_app([6.0, 0.0, 0.0]);
+        // A flatness check: a grid's start would delete the simulator's map file.
+        a.probe_run = Some(super::autolevel::ProbeRun {
+            kind: super::autolevel::RunKind::Flatness,
+            contacts: Vec::new(),
+            points: 5,
+        });
+        super::events::on_event(&ui, &mut a, Ev::JobStarted(10));
+        ui.set_locked(true);
+        super::events::on_event(&ui, &mut a, end);
+        assert!(!ui.get_locked());
+    }
+}
+
+/// A resume with autoleveling starts in the leveled program at the first line made from the chosen one: the link's
+/// line numbers (`source`) must match the lines sent one for one, or the progress and the next resume point drift.
+#[test]
+fn a_leveled_resume_starts_at_the_chosen_line() {
+    use crate::actions::Origin;
+    use crate::machine::link::{ADDED, Cmd};
+    let ui = crate::testutil::window();
+    let mut a = mapped_app([6.0, 0.0, 1.0]);
+    // Machine X/Y go negative from the homing corner: the work zero inside the travel, the map made under it.
+    a.wco = crate::machine::grbl::Pos {
+        x: -200.0,
+        y: -200.0,
+        z: -40.0,
+    };
+    a.map.as_mut().unwrap().wco = [-200.0, -200.0];
+    a.mpos = [-194.0, -200.0, -39.0];
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.tx = tx;
+    a.level_on = true;
+    let prog = [
+        "G21G90",
+        "G0Z1",
+        "G0X0Y0",
+        "G1Z-0.1F100",
+        "G1X8",
+        "G1Y8",
+        "G1X0",
+        "G0Z1",
+    ];
+    a.job = Some(("a.nc".into(), prog.iter().map(|s| s.to_string()).collect()));
+    ui.set_job_loaded(true);
+    let load = a.load_id;
+    let r = super::perform::perform(&ui, &mut a, Action::ResumeAt { load, line: 5 }, Origin::Screen);
+    assert_eq!(r, Ok(()), "{}", travel_warning(&a, false));
+    let Some(Cmd::StartJob(job)) = rx.try_iter().find(|c| matches!(c, Cmd::StartJob(_))) else {
+        panic!("no job sent");
+    };
+    assert_eq!(job.lines.len(), job.source.len());
+    let first = job.source.iter().position(|&s| s != ADDED).unwrap();
+    assert!(job.source[..first].iter().all(|&s| s == ADDED));
+    assert_eq!(job.source[first], 5, "{:?}", job.lines);
+    assert!(
+        job.lines[first].starts_with("G1") && job.lines[first].contains("Y"),
+        "{}",
+        job.lines[first]
+    );
+    // Every later line comes from the program, in order.
+    assert!(job.source[first..].windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(*job.source.last().unwrap(), 7);
+    assert_eq!((a.job_first, a.sent_line), (5, 5));
+    assert!(a.level_tp.is_some());
+}
+
+/// A load blocks the UI thread: a load arriving in the same tick as a continuous jog, before any status report,
+/// is refused, or the jog would run without its release nor the web's dead-man switch.
+#[test]
+fn a_load_right_after_a_jog_start_is_refused() {
+    use crate::actions::Origin;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let jog = Action::JogStart {
+        dx: 1,
+        dy: 0,
+        dz: 0,
+        feed: 1000.0,
+        hold: 1,
+    };
+    assert_eq!(super::perform::perform(&ui, &mut a, jog, Origin::Web), Ok(()));
+    let load = Action::LoadFile {
+        path: PathBuf::from("a.nc"),
+    };
+    let r = super::perform::perform(&ui, &mut a, load, Origin::Web);
+    assert_eq!(r.unwrap_err(), "Machine occupée, attends qu'elle soit à l'arrêt");
+}
+
+/// GRBL reports every 200 ms: a second PALPER Z in that time would still see Idle, and its target, computed in the
+/// old frame, would run after the first one's G10 L20. Any move just sent counts as one, like a jog.
+#[test]
+fn a_move_just_sent_counts_as_moving() {
+    use crate::actions::Origin;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(super::perform::perform(&ui, &mut a, Action::Probe, Origin::Web), Ok(()));
+    assert!(super::perform::perform(&ui, &mut a, Action::Probe, Origin::Web).is_err());
+    // Check mode is read from the reports too: a probe right after `$C` would write a G10 L20 from a target GRBL
+    // only pretended to reach.
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    assert_eq!(
+        super::perform::perform(&ui, &mut a, Action::CheckMode, Origin::Web),
+        Ok(())
+    );
+    assert!(super::perform::perform(&ui, &mut a, Action::Probe, Origin::Web).is_err());
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let goto = Action::Goto { to: Goto::ZTop };
+    assert_eq!(super::perform::perform(&ui, &mut a, goto, Origin::Web), Ok(()));
+    let load = Action::LoadFile {
+        path: PathBuf::from("a.nc"),
+    };
+    let r = super::perform::perform(&ui, &mut a, load, Origin::Web);
+    assert_eq!(r.unwrap_err(), "Machine occupée, attends qu'elle soit à l'arrêt");
+}
+
+/// The toolpath is rebuilt from the whole program on the UI thread, which also runs the jog's dead-man switch: not
+/// for a start the machine refuses anyway.
+#[test]
+fn a_refused_start_does_not_walk_the_program() {
+    use crate::actions::Origin;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("t.nc".into(), vec!["G0X1".into()]));
+    let goto = Action::Goto { to: Goto::ZTop };
+    assert_eq!(super::perform::perform(&ui, &mut a, goto, Origin::Web), Ok(()));
+    let start = Action::StartJob { load: a.load_id };
+    assert!(super::perform::perform(&ui, &mut a, start, Origin::Web).is_err());
+    assert!(a.tp.segs.is_empty(), "toolpath rebuilt for a refused start");
+}
+
+/// A new axes model at each report makes Slint rebuild the rows: a tap on an axis « 0 » spanning a report (every
+/// 200 ms) lands its release on a new button that never saw the press, and the zero is lost without a word.
+#[test]
+fn status_reports_keep_the_axis_rows() {
+    use crate::machine::grbl::parse_status;
+    use crate::machine::link::Ev;
+    use slint::Model;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let report = |z: &str| Ev::Status(parse_status(&format!("<Idle|MPos:1.000,2.000,{z}|FS:0,0>")).unwrap());
+    super::events::on_event(&ui, &mut a, report("-3.000"));
+    let first = ui.get_axes();
+    super::events::on_event(&ui, &mut a, report("-4.000"));
+    assert!(first == ui.get_axes(), "axes model replaced");
+    assert_eq!(first.row_data(2).unwrap().machine, "-4.000");
+}
+
+/// A request whose browser stopped waiting (504 « L'écran ne répond pas ») must not run once the screen is free:
+/// three Z- taps answered as failed would plunge 30 mm. Stopping actions still run.
+#[test]
+fn a_web_request_answered_as_failed_does_nothing() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.tx = tx;
+    let late = std::time::Instant::now() - std::time::Duration::from_secs(1);
+    let req = |action| {
+        let (reply, answer) = std::sync::mpsc::channel();
+        (
+            crate::web::WebReq {
+                action,
+                reply,
+                deadline: late,
+            },
+            answer,
+        )
+    };
+    let jog = Action::Jog {
+        dx: 0,
+        dy: 0,
+        dz: -1,
+        step: 10.0,
+        feed: 500.0,
+    };
+    let (r, answer) = req(jog);
+    super::events::web_request(&ui, &mut a, r);
+    assert!(answer.recv().unwrap().is_err());
+    assert!(rx.try_iter().next().is_none(), "late jog sent");
+    let (r, _answer) = req(Action::Stop);
+    super::events::web_request(&ui, &mut a, r);
+    assert!(rx.try_iter().any(|c| matches!(c, Cmd::Stop)), "late STOP dropped");
+}
+
+/// Lines waiting in the link (behind a dwell, GRBL Idle) count as a move, and so does the report lag after the last
+/// one left.
+#[test]
+fn manual_lines_in_the_link_count_as_moving() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let now = Instant::now();
+    use crate::machine::grbl::Kind;
+    super::events::on_event(&ui, &mut a, Ev::ManualQueued(true));
+    assert_eq!(
+        super::perform::gate_state(&a, now + Duration::from_secs(5)),
+        Kind::Moving
+    );
+    super::events::on_event(&ui, &mut a, Ev::ManualQueued(false));
+    assert_eq!(super::perform::gate_state(&a, Instant::now()), Kind::Moving);
+}
+
+/// `perform` walks the program from the start position before sending it: `JobStarted` arrives with the machine on
+/// its way, and walking it again there would hold STOP's thread for nothing.
+#[test]
+fn job_started_does_not_walk_the_program_again() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("t.nc".into(), vec!["G0X1".into()]));
+    super::events::on_event(&ui, &mut a, Ev::JobStarted(1));
+    assert!(a.tp.segs.is_empty(), "toolpath walked again at JobStarted");
+}
+
+/// A step jog starts from the last report, or from the previous jog's target: never from where a macro, a goto or a
+/// console line still in the link will leave the machine. GRBL would take it once that line's dwell or M5 ends.
+#[test]
+fn a_step_jog_waits_for_a_manual_move() {
+    use crate::actions::Origin;
+    use crate::machine::link::{Cmd, Ev};
+    let ui = crate::testutil::window();
+    let jog = || Action::Jog {
+        dx: 0,
+        dy: 0,
+        dz: -1,
+        step: 10.0,
+        feed: 500.0,
+    };
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.tx = tx;
+    super::events::on_event(&ui, &mut a, Ev::ManualQueued(true));
+    assert!(super::perform::perform(&ui, &mut a, jog(), Origin::Screen).is_err());
+    assert!(
+        !rx.try_iter().any(|c| matches!(c, Cmd::Send(_))),
+        "jog sent behind a manual line"
+    );
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let goto = Action::Goto { to: Goto::ZTop };
+    assert_eq!(super::perform::perform(&ui, &mut a, goto, Origin::Screen), Ok(()));
+    assert!(super::perform::perform(&ui, &mut a, jog(), Origin::Screen).is_err());
+}
+
+/// Power-off and restart close the port too: not with the router running on its relay.
+#[test]
+fn power_off_waits_for_the_spindle_to_stop() {
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.settings.spindle_relay = true;
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_spindle_running(true);
+    ui.set_message("".into());
+    ui.invoke_power_off();
+    assert_eq!(ui.get_message(), actions::SPINDLE_BEFORE_CLOSING);
+}
+
+/// The line comes straight from the web's JSON: an absurd one is refused, not a debug overflow panic.
+#[test]
+fn resume_at_takes_any_line() {
+    use crate::actions::Origin;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("t.nc".into(), vec!["G0X1".into(), "G1X2F100".into()]));
+    ui.set_job_loaded(true);
+    let r = Action::ResumeAt {
+        line: usize::MAX,
+        load: a.load_id,
+    };
+    assert!(super::perform::perform(&ui, &mut a, r, Origin::Web).is_err());
 }

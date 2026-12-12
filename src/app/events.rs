@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 
 use super::autolevel;
-use crate::actions::Origin;
-use crate::job::{gcode, toolpath};
+use crate::actions::{Action, Origin};
+use crate::job::gcode;
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, Ev, SIM_PORT};
 use crate::settings::fmt_num;
@@ -16,10 +16,10 @@ use crate::web::WebReq;
 use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
-use super::format::{fmt_duration, unix_now};
+use super::format::{fmt_duration, fmt_estimate, unix_now};
 use super::job::{clear_resume, grbl_modes, job_info, save_resume, soft_limits_text, tool_change_text, travel_warning};
 use super::path_view::render_path;
-use super::perform::{cancel_jog, jog_queued, jog_report, perform};
+use super::perform::{cancel_jog, jog_queued, jog_report, manual_queued, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
 use super::settings_view::settings_rows;
 use super::{App, AppRef};
@@ -45,6 +45,21 @@ pub fn start(
     timer
 }
 
+/// Demande du navigateur. Arrivée après son délai, le navigateur a déjà lu « L'écran ne répond pas » : seuls les
+/// arrêts partent encore, sinon trois appuis sur Z− « en échec » feraient trois descentes une fois l'écran libre.
+pub(super) fn web_request(ui: &AppWindow, a: &mut App, r: WebReq) {
+    let stops = matches!(
+        r.action,
+        Action::Stop | Action::JogStop | Action::Pause | Action::SpindleOff
+    );
+    let res = if Instant::now() > r.deadline && !stops {
+        Err("Demande arrivée trop tard, l'écran était occupé : rien n'a été fait".into())
+    } else {
+        perform(ui, a, r.action, Origin::Web).map(|()| a.load_id)
+    };
+    let _ = r.reply.send(res);
+}
+
 fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebReq>, refresh_ports: &dyn Fn()) {
     let mut a = app.borrow_mut();
     let files_dirty = a
@@ -57,8 +72,7 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     }
     // Demandes du navigateur : mêmes garde-fous que l'écran.
     while let Ok(r) = web_rx.try_recv() {
-        let res = perform(ui, &mut a, r.action, Origin::Web).map(|()| a.load_id);
-        let _ = r.reply.send(res);
+        web_request(ui, &mut a, r);
     }
 
     if a.jog_guard.expired(Instant::now()) {
@@ -72,7 +86,7 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     track_job(ui, &mut a);
     refresh_panels(ui, &mut a);
 
-    // Branchement à chaud : connexion automatique à l'unique port USB détecté.
+    // Machine branchée après le démarrage : connexion à l'unique port USB détecté.
     let due = !a.connected && a.auto_connect && a.last_scan.elapsed() > Duration::from_secs(3);
     if due {
         a.last_scan = Instant::now();
@@ -117,7 +131,7 @@ pub(super) fn ends_probe(ev: &Ev) -> bool {
     )
 }
 
-fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
+pub(super) fn on_event(ui: &AppWindow, a: &mut App, ev: Ev) {
     // Après le traitement : ALARM:4/5 lit encore la descente du bouton.
     let ends = ends_probe(&ev);
     on_event_inner(ui, a, ev);
@@ -137,6 +151,7 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
         }
         Ev::Homing(h) => a.homing = h,
         Ev::JogQueued(q) => jog_queued(a, q, Instant::now()),
+        Ev::ManualQueued(q) => manual_queued(a, q, Instant::now()),
         Ev::Options(o) => {
             a.build_opts = Some(o);
             ui.set_home_z(a.build_opt('H'));
@@ -154,8 +169,11 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             remember_lost_wcs(a);
             a.wcs.clear();
             a.job_starting = false;
+            // Un palpage encore attendu ici n'est jamais parti : la liaison l'a jeté, port fermé.
+            a.probe_run = None;
             a.jog_guard.stop();
             a.jog_in_link = false;
+            a.manual_in_link = false;
             a.jog_cancel = None;
             a.wpos = None;
             a.has_wco = false;
@@ -191,7 +209,16 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
                     machine: format!("{mv:.3}").into(),
                 })
                 .collect();
-            ui.set_axes(ModelRc::new(VecModel::from(axes)));
+            // Lignes mises à jour sur place : un modèle neuf recréerait les boutons « 0 », et un appui à cheval sur
+            // un rapport perdrait son clic.
+            let model = ui.get_axes();
+            if model.row_count() == axes.len() {
+                for (i, ax) in axes.into_iter().enumerate() {
+                    model.set_row_data(i, ax);
+                }
+            } else {
+                ui.set_axes(ModelRc::new(VecModel::from(axes)));
+            }
             let mpos = [m.x as f32, m.y as f32, m.z as f32];
             if boot && lost_at_boot(&st.state, a.mpos, mpos) {
                 a.homed = [false; 3];
@@ -204,7 +231,6 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             ui.set_spindle_text(format!("{:.0}", st.spindle.unwrap_or(0.0)).into());
             ui.set_probe_contact(st.pins.as_deref().is_some_and(|p| p.contains('P')));
             a.pins = st.pins.unwrap_or_default();
-            ui.set_pins(a.pins.clone().into());
             ui.set_check_mode(st.state == "Check");
             if let Some((f, r, s)) = st.ov {
                 ui.set_ov_rapid(format!("{r}%").into());
@@ -309,12 +335,17 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
         }
         Ev::JobStarted(_) if a.probe_run.is_some() => {
+            autolevel::on_start(a);
+            a.start_notice = None;
+            a.level_tp = None;
             a.job_running = true;
             a.job_starting = false;
             ui.set_job_running(true);
         }
         Ev::JobStarted(total) => {
             a.job_running = true;
+            // Relu maintenant : à la fin, un arrêt aura déjà réinitialisé GRBL.
+            a.job_test = ui.get_check_mode();
             a.job_starting = false;
             a.stop_requested = false;
             a.tool_change_line = None;
@@ -324,19 +355,25 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.job_start = Some(Instant::now());
             a.job_end = None;
             a.progress = (0, total);
-            // Le premier trajet part de la position réelle de la fraise.
-            if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
-                a.tp = toolpath::parse_from(lines, w);
+            // `perform` a déjà parcouru le programme depuis la position de départ ; avec l'autonivelage, la fraise suit
+            // le parcours corrigé.
+            if let Some(tp) = a.level_tp.take() {
+                a.tp = tp;
                 a.est = a.tp.remaining_times(a.rates, a.accel);
             }
             // Reprise : tout ce qui précède la ligne de départ est déjà usiné.
             let first = a.job_first;
             a.exec_seg = a.tp.segs.iter().position(|s| s.line as usize >= first).unwrap_or(0);
+            a.start_seg = a.exec_seg;
             a.renderer.invalidate();
             ui.set_locked(true);
             ui.set_job_running(true);
             ui.set_page(2);
-            set_msg(ui, "Usinage en cours", false);
+            let (msg, error) = a
+                .start_notice
+                .take()
+                .unwrap_or_else(|| ("Usinage en cours".into(), false));
+            set_msg(ui, &msg, error);
         }
         Ev::JobProgress { .. } if a.probe_run.is_some() => {}
         Ev::JobProgress { acked, total, line } => {
@@ -371,19 +408,20 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.tool_change_line = None;
             a.tool_change_z = None;
             ui.set_job_suspended(false);
+            // Déverrouillé pour la bannière du M6 : la suite du programme est protégée comme son début.
+            ui.set_locked(true);
             set_msg(ui, "Usinage repris", false);
         }
         Ev::LineRefused(why) | Ev::Notice(why) => set_msg(ui, &why, true),
+        // Rien n'a été envoyé : ni le zéro Z ni la carte n'ont bougé.
         Ev::JobRefused(why) => {
             a.job_starting = false;
-            let (text, error) = match a.probe_run {
-                Some(_) => autolevel::finish(a, Err(why)),
-                None => (why, true),
-            };
-            set_msg(ui, &text, error);
+            a.probe_run = None;
+            set_msg(ui, &why, true);
         }
         Ev::JobDone | Ev::JobAborted(_) if a.probe_run.is_some() => {
             a.job_running = false;
+            ui.set_locked(false);
             ui.set_job_running(false);
             let end = match ev {
                 Ev::JobAborted(why) => Err(why),
@@ -396,13 +434,17 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.job_running = false;
             a.exec_seg = a.tp.segs.len();
             ui.set_locked(false);
-            a.resume_hint = None;
-            a.pending_resume = None;
-            clear_resume();
             ui.set_job_suspended(false);
             a.job_end = Some(Instant::now());
             ui.set_job_running(false);
             let t = a.job_start.map(|s| fmt_duration(s.elapsed())).unwrap_or_default();
+            if a.job_test {
+                set_msg(ui, &format!("Test terminé en {t} : aucune erreur"), false);
+                return;
+            }
+            a.resume_hint = None;
+            a.pending_resume = None;
+            clear_resume();
             set_msg(ui, &format!("Usinage terminé en {t}"), false);
             record_history(a, "terminé", "", None);
         }
@@ -412,15 +454,19 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             let line = resume_line(a);
             a.tool_change_line = None;
             a.tool_change_z = None;
+            ui.set_job_suspended(false);
+            a.job_end = Some(Instant::now());
+            ui.set_job_running(false);
+            if a.job_test {
+                set_msg(ui, &format!("Test interrompu à la ligne {} : {why}", line + 1), true);
+                return;
+            }
             a.resume_hint = Some(line);
             if let Some(p) = a.job_path.clone() {
                 save_resume(&p, line, a.job_hash);
                 a.pending_resume = Some((p, line));
                 a.resume_hash = Some(a.job_hash);
             }
-            ui.set_job_suspended(false);
-            a.job_end = Some(Instant::now());
-            ui.set_job_running(false);
             set_msg(
                 ui,
                 &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1),
@@ -494,14 +540,14 @@ pub(super) fn resume_line(a: &App) -> usize {
 
 /// Où en est la fraise sur le parcours (GRBL accepte les lignes en avance), point de reprise et avancement affiché.
 fn track_job(ui: &AppWindow, a: &mut App) {
-    if a.job_running && a.probe_run.is_none() {
+    if a.job_running && a.probe_run.is_none() && !a.job_test {
         let sent = a.sent_line;
         if let Some(t) = a.wpos
             && let Some(i) = a.tp.locate(t, a.exec_seg, sent)
         {
             a.exec_seg = i;
         }
-        // Mémorise régulièrement où on en est, pour reprendre après une coupure.
+        // Pour reprendre après une coupure de courant.
         let line = resume_line(a);
         if a.last_resume_save.0.elapsed() > Duration::from_secs(2) && a.last_resume_save.1 != line {
             if let Some(p) = a.job_path.clone() {
@@ -533,20 +579,15 @@ fn track_job(ui: &AppWindow, a: &mut App) {
         } else if !a.job_running && a.job_end.is_some() && !a.tp.is_empty() && a.exec_seg >= a.tp.segs.len() {
             "terminé".to_string()
         } else if a.job_running && !a.est.is_empty() {
-            // Estimation corrigée par la vitesse réellement observée depuis le début.
-            let start_seg =
-                a.tp.segs
-                    .iter()
-                    .position(|s| s.line as usize >= a.job_first)
-                    .unwrap_or(0);
+            // Corrigée par la vitesse observée : la surcharge d'avance change la vitesse réelle.
             let left = a.est[a.exec_seg.min(a.est.len() - 1)];
-            let done_est = a.est[start_seg] - left;
+            let done_est = a.est[a.start_seg.min(a.est.len() - 1)] - left;
             let ratio = if done_est > 5.0 {
                 (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0)
             } else {
                 1.0
             };
-            format!("≈ {}", fmt_duration(Duration::from_secs_f32(left * ratio)))
+            format!("≈ {}", fmt_estimate(left * ratio))
         } else {
             "-".to_string()
         };
@@ -569,14 +610,15 @@ fn refresh_panels(ui: &AppWindow, a: &mut App) {
         ui.set_probe_result_kind(kind);
     }
     let level = autolevel::panel(a);
-    ui.set_level_zone(level.zone.into());
-    ui.set_level_map(level.map.into());
+    let badge = autolevel::badge(a);
+    ui.set_level_zone(level.zone.as_str().into());
+    ui.set_level_map(level.map.as_str().into());
     ui.set_level_map_kind(level.kind);
-    ui.set_level_run(level.run.into());
+    ui.set_level_run(level.run.as_str().into());
     ui.set_level_flat(a.flat_text.clone().into());
     ui.set_level_on(a.level_on);
-    ui.set_level_badge(autolevel::badge(a).into());
-    publish(ui, a);
+    ui.set_level_badge(badge.as_str().into());
+    publish(ui, a, level, badge);
 }
 
 fn auto_connect(ui: &AppWindow, app: &AppRef, refresh_ports: &dyn Fn()) {
@@ -592,11 +634,9 @@ fn auto_connect(ui: &AppWindow, app: &AppRef, refresh_ports: &dyn Fn()) {
         Some(p) => {
             let _ = a.tx.send(Cmd::Connect(p));
         }
-        None if real.is_empty() => {
-            if !ui.get_message_error() {
-                set_msg(ui, "Branchez la CNC en USB : connexion automatique", false);
-            }
-        }
+        // Repassé toutes les 3 s : une erreur affichée reste.
+        None if ui.get_message_error() => {}
+        None if real.is_empty() => set_msg(ui, "Branchez la CNC en USB : connexion automatique", false),
         None => set_msg(ui, "Plusieurs ports USB : choisissez dans l'onglet Machine", false),
     }
 }

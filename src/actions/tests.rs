@@ -94,6 +94,10 @@ fn check_set_macros_refuses_what_macros_txt_cannot_hold() {
         assert!(set(vec![bad.clone()]).is_err(), "{bad:?}");
     }
     assert!(set((0..7).map(|i| m(&format!("M{i}"), &["G0 Z5"])).collect()).is_err());
+    // 79 useful characters, as at the console: GRBL gets the line without its comment and spaces.
+    let long_comment = "G53 G0 Z-1 (remonte tout en haut de la course avant de deplacer X et Y vers le zero)";
+    assert!(set(vec![m("Haut", &[long_comment])]).is_ok());
+    assert!(set(vec![m("Long", &[&format!("G0 X{}", "1".repeat(80))])]).is_err());
 }
 
 #[test]
@@ -460,6 +464,16 @@ fn check_homing_in_progress_refuses_every_line_but_stop_works() {
     for a in [Action::Stop, Action::Pause, Action::JogStop, Action::Reset] {
         assert!(check(&a, &g).is_ok(), "{a:?}");
     }
+    // Closing the port would leave homing without STOP; a load would hold the thread STOP runs on.
+    for a in [
+        Action::Disconnect,
+        Action::Connect { port: "COM3".into() },
+        Action::LoadFile { path: "a.nc".into() },
+        Action::ReloadResume,
+        Action::Surfacing,
+    ] {
+        assert!(check(&a, &g).is_err(), "{a:?}");
+    }
 }
 
 /// After ALARM:1/2 GRBL takes no line until a reset, which also clears its serial buffer: a `$H` sent then is
@@ -542,6 +556,94 @@ fn check_reset_refused_while_moving() {
     for state in [Kind::Idle, Kind::Alarm, Kind::Hold] {
         assert!(check(&Action::Reset, &Gate { state, ..idle() }).is_ok(), "{state:?}");
     }
+}
+
+/// Closing the port during a G0 or a macro leaves the move running with no STOP on the screen.
+#[test]
+fn check_disconnect_refused_while_moving() {
+    let connect = Action::Connect { port: "COM3".into() };
+    for state in [Kind::Run, Kind::Moving] {
+        let g = Gate { state, ..idle() };
+        assert_eq!(check(&Action::Disconnect, &g).unwrap_err(), DISCONNECT_WHILE_MOVING);
+        assert_eq!(check(&connect, &g).unwrap_err(), DISCONNECT_WHILE_MOVING);
+    }
+    for state in [Kind::Idle, Kind::Alarm, Kind::Hold] {
+        assert!(
+            check(&Action::Disconnect, &Gate { state, ..idle() }).is_ok(),
+            "{state:?}"
+        );
+        assert!(check(&connect, &Gate { state, ..idle() }).is_ok(), "{state:?}");
+    }
+    let offline = Gate {
+        connected: false,
+        ..Default::default()
+    };
+    assert!(check(&connect, &offline).is_ok());
+}
+
+/// Right after a zero, the last report still holds the old position and WCO: a probe target or a travel check
+/// computed from it is wrong.
+#[test]
+fn check_probes_and_gotos_wait_for_the_new_origin() {
+    let g = Gate {
+        origin_settling: true,
+        ..idle()
+    };
+    for a in [
+        Action::Probe,
+        Action::ProbeGrid { load: 0 },
+        Action::CheckFlatness { load: 0 },
+        Action::Goto { to: Goto::Xy0 },
+        Action::Goto { to: Goto::Z0 },
+    ] {
+        assert_eq!(check(&a, &g).unwrap_err(), ORIGIN_SETTLING, "{a:?}");
+        assert!(
+            check(
+                &a,
+                &Gate {
+                    homing_off: true,
+                    ..idle()
+                }
+            )
+            .is_ok(),
+            "{a:?}"
+        );
+    }
+}
+
+/// With a valid map, a Z zero adds the map height found with the last reported origin: just after an X/Y zero, that
+/// origin is the old one and Z0 would be off by the map's height there.
+#[test]
+fn check_z_zeros_wait_for_the_new_origin_with_a_map() {
+    let g = Gate {
+        origin_settling: true,
+        map_valid: true,
+        ..idle()
+    };
+    for a in [
+        Action::Zero {
+            x: false,
+            y: false,
+            z: true,
+        },
+        Action::Zero {
+            x: true,
+            y: true,
+            z: true,
+        },
+        Action::SetWork { axis: 'z', value: 0.0 },
+    ] {
+        assert_eq!(check(&a, &g).unwrap_err(), ORIGIN_SETTLING, "{a:?}");
+        let no_map = Gate { map_valid: false, ..g };
+        assert!(check(&a, &no_map).is_ok(), "{a:?}");
+    }
+    let xy = Action::Zero {
+        x: true,
+        y: true,
+        z: false,
+    };
+    assert!(check(&xy, &g).is_ok());
+    assert!(check(&Action::SetWork { axis: 'X', value: 0.0 }, &g).is_ok());
 }
 
 #[test]
@@ -772,6 +874,24 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
     assert!(check(&mdi("G38.2 Z-10 F20"), &test).is_ok());
     // « Machine occupée » would make the user wait for nothing: the state stays Check.
     assert!(check(&Action::Probe, &test).is_err_and(|e| e.contains("mode test")));
+    for a in [
+        Action::Jog {
+            dx: 1,
+            dy: 0,
+            dz: 0,
+            step: 1.0,
+            feed: 500.0,
+        },
+        Action::Zero {
+            x: true,
+            y: false,
+            z: false,
+        },
+        Action::Home,
+        Action::ProbeGrid { load: 0 },
+    ] {
+        assert!(check(&a, &test).is_err_and(|e| e.contains("mode test")), "{a:?}");
+    }
     let job = ["G21", "G0 X10", "G28.1"].map(String::from);
     assert!(check_mode_job_refusal(&job).is_some());
     assert!(check_mode_job_refusal(&job[..2]).is_none());
@@ -782,7 +902,7 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
 #[test]
 fn offsets_a_reset_clears_are_refused_by_hand() {
     let mdi = |l: &str| check(&Action::Mdi { line: l.into() }, &idle());
-    for bad in ["G92 X0 Y0 Z0", "g92z0", "G43.1 Z0.1"] {
+    for bad in ["G92 X0 Y0 Z0", "g92z0", "G43.1 Z0.1", "$N0=G92Z0", "$N1=G43.1Z1"] {
         assert_eq!(mdi(bad).unwrap_err(), VOLATILE_OFFSET, "{bad}");
     }
     for good in ["G10 L20 P0 X0 Y0 Z0", "G92.1", "G49"] {
@@ -867,4 +987,32 @@ fn a_tool_offset_typed_by_hand_is_refused() {
         assert!(e.contains("G43.1"), "{l}: {e}");
     }
     assert!(check(&mdi("G49"), &idle()).is_ok());
+}
+
+/// Indexes come straight from the web's JSON: the label of an accepted action must not overflow (debug panic).
+#[test]
+fn label_takes_any_index() {
+    let m = Action::Macro {
+        index: usize::MAX,
+        name: None,
+    };
+    assert!(label(&m).starts_with("macro"));
+    let r = Action::ResumeAt {
+        line: usize::MAX,
+        load: 0,
+    };
+    assert!(label(&r).starts_with("reprise"));
+}
+
+/// With a relay, the router runs on GRBL's M3: once the port is closed, nothing on the screen could stop it.
+#[test]
+fn check_disconnect_refused_while_the_spindle_runs() {
+    let g = Gate {
+        spindle_on: true,
+        ..idle()
+    };
+    assert_eq!(check(&Action::Disconnect, &g).unwrap_err(), SPINDLE_BEFORE_CLOSING);
+    let connect = Action::Connect { port: "COM3".into() };
+    assert_eq!(check(&connect, &g).unwrap_err(), SPINDLE_BEFORE_CLOSING);
+    assert!(check(&Action::SpindleOff, &g).is_ok());
 }

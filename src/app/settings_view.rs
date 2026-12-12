@@ -95,7 +95,6 @@ pub(super) fn show_macros(ui: &AppWindow, macros: &[(String, Vec<String>)]) {
     ui.set_macros(ModelRc::new(VecModel::from(names)));
 }
 
-/// `$110=3000.000` → (110, "3000.000").
 /// Libellé des réglages GRBL courants (les autres restent affichés avec leur seul numéro).
 pub(super) fn grbl_setting_label(n: u32) -> &'static str {
     match n {

@@ -8,7 +8,6 @@ use slint::Model;
 use super::autolevel;
 use crate::AppWindow;
 use crate::actions::{self, Action, Gate, Goto, Origin};
-use crate::job::toolpath;
 use crate::job::{files, gcode, resume};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, JobLines, rt};
@@ -58,6 +57,7 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         homing_off: a.grbl_settings.get(&22).is_some_and(|v| v.trim() == "0"),
         map_valid: autolevel::valid_map(a).is_some(),
         origin_settling: origin_settling(a, Instant::now()),
+        spindle_on: a.settings.spindle_relay && ui.get_spindle_running(),
     }
 }
 
@@ -84,12 +84,12 @@ pub(super) fn rereads_modal(line: &str) -> bool {
     !line.trim_start().starts_with('$')
 }
 
-/// « Aller à », « Z en haut » et les zéros envoient G90 ou G21 : l'état modal est relu après, sinon un G91 ou un G20
-/// cru à tort refuserait le lancement suivant.
+/// « Aller à », « Z en haut », les zéros et PALPER Z envoient G90 ou G21 : l'état modal est relu après, sinon un G91
+/// ou un G20 cru à tort refuserait le lancement suivant.
 pub(super) fn action_rereads_modal(action: &Action) -> bool {
     matches!(
         action,
-        Action::Goto { .. } | Action::Zero { .. } | Action::SetWork { .. }
+        Action::Goto { .. } | Action::Zero { .. } | Action::SetWork { .. } | Action::Probe
     )
 }
 
@@ -119,10 +119,11 @@ pub(super) fn cancel_jog(a: &mut App, now: Instant) {
 }
 
 /// Bouton ARRÊT du pavé, relâchement d'un jog continu. GRBL ignore 0x85 hors d'un jog : un « ALLER À… » (G0, état
-/// Run) s'arrête par l'arrêt sûr. Un usinage, même suspendu, ne s'arrête que par STOP.
+/// Run, ou parti depuis le dernier rapport) s'arrête par l'arrêt sûr. Un usinage, même suspendu, ne s'arrête que par
+/// STOP.
 pub(super) fn jog_stop(a: &mut App, now: Instant) {
     cancel_jog(a, now);
-    if a.state == "Run" && !a.job_running && !a.job_starting {
+    if (a.state == "Run" || a.manual_in_link || motion_recent(a, now)) && !a.job_running && !a.job_starting {
         let _ = a.tx.send(Cmd::Stop);
     }
 }
@@ -143,6 +144,14 @@ pub(super) fn pause(a: &mut App, now: Instant) {
 pub(super) fn forget_pad_jog(a: &mut App, line: &str) {
     if line.trim().to_ascii_uppercase().starts_with("$J=") {
         a.jog_target = None;
+    }
+}
+
+/// `Ev::ManualQueued` reçu à `now` : la dernière ligne lâchée par la liaison n'apparaît qu'au rapport suivant.
+pub(super) fn manual_queued(a: &mut App, queued: bool, now: Instant) {
+    a.manual_in_link = queued;
+    if !queued {
+        a.motion_sent = Some(now);
     }
 }
 
@@ -186,14 +195,18 @@ pub(super) fn origin_settling(a: &App, now: Instant) -> bool {
         .is_some_and(|sent| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
 }
 
-/// État vu par les garde-fous : un jog parti ou annulé depuis le dernier rapport compte comme un mouvement.
+/// Déplacement hors jog envoyé depuis trop peu de temps pour paraître dans le dernier rapport.
+fn motion_recent(a: &App, now: Instant) -> bool {
+    a.motion_sent
+        .is_some_and(|sent| now.saturating_duration_since(sent) < JOG_REPORT_LAG)
+}
+
+/// État vu par les garde-fous : un jog ou un déplacement parti, ou un jog annulé, depuis le dernier rapport compte
+/// comme un mouvement.
 pub(super) fn gate_state(a: &App, now: Instant) -> Kind {
     let kind = grbl::state_kind(&a.state);
-    if kind == Kind::Idle && (jog_recent(a, now) || a.jog_cancel.is_some()) {
-        Kind::Moving
-    } else {
-        kind
-    }
+    let busy = jog_recent(a, now) || a.manual_in_link || motion_recent(a, now) || a.jog_cancel.is_some();
+    if kind == Kind::Idle && busy { Kind::Moving } else { kind }
 }
 
 /// Remontée avant de reprendre un programme : en haut de la course, ou sans prise d'origine (G53 ne désigne alors
@@ -237,8 +250,8 @@ pub(super) fn set_origin_line(axes: &str) -> String {
     format!("G21 G10 L20 P0 {axes}")
 }
 
-/// Ligne du bouton ZÉRO sur les axes demandés.
-pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<String, String> {
+/// Ligne du bouton ZÉRO sur les axes demandés, et la hauteur de carte prise pour Z (0 sans carte).
+pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<(String, f64), String> {
     let surface = if z { autolevel::zero_surface(a, x, y)? } else { 0.0 };
     let z0 = format!("Z{}", fmt_num(surface));
     let axes: Vec<&str> = [(x, "X0"), (y, "Y0"), (z, z0.as_str())]
@@ -246,12 +259,14 @@ pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<String, St
         .filter(|(on, _)| *on)
         .map(|(_, w)| *w)
         .collect();
-    Ok(set_origin_line(&axes.join(" ")))
+    Ok((set_origin_line(&axes.join(" ")), surface))
 }
 
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
 pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
-    if a.jog_cancel.is_some() {
+    // Un jog part du dernier rapport ou de la cible du jog d'avant, jamais d'où une ligne manuelle encore en vol
+    // (aller à, macro, console) laissera la machine.
+    if a.jog_cancel.is_some() || a.manual_in_link || motion_recent(a, Instant::now()) {
         return Err(JOG_SETTLING.into());
     }
     // La coupe à la course lirait les pouces comme des mm.
@@ -410,15 +425,36 @@ pub(super) fn screen_act(ui: &AppWindow, app: &RefCell<App>, action: Action) -> 
 /// Chemin unique d'une action (écran ou web) vers la liaison série : garde-fou, puis exécution.
 pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origin) -> Result<(), String> {
     if matches!(action, Action::StartJob { .. } | Action::ResumeAt { .. }) && !a.job_running {
+        // Le parcours se recalcule sur tout le programme, sur le thread de l'écran : pas pour un lancement déjà refusé
+        // (sans la course, qui dépend de ce parcours, il ne refuse que ce que le contrôle complet refuse aussi).
+        let g = gate(ui, a);
+        actions::check(
+            &action,
+            &actions::Gate {
+                out_of_limits: false,
+                ..g
+            },
+        )?;
         toolpath_from_here(a);
     }
     actions::check(&action, &gate(ui, a))?;
     let label = actions::label(&action);
     let moves_origin = matches!(
         action,
-        Action::Zero { .. } | Action::SetWork { .. } | Action::Wcs { .. } | Action::Mdi { .. } | Action::Macro { .. }
+        Action::Zero { .. }
+            | Action::SetWork { .. }
+            | Action::Wcs { .. }
+            | Action::Mdi { .. }
+            | Action::Macro { .. }
+            | Action::Probe
+    );
+    // Ce que le prochain rapport seul montrera : un déplacement, ou le mode test (`$C`).
+    let moves = matches!(
+        action,
+        Action::Goto { .. } | Action::Probe | Action::Mdi { .. } | Action::Macro { .. } | Action::CheckMode
     );
     let rereads = action_rereads_modal(&action);
+    let msg_before = ui.get_message();
     let tx = a.tx.clone();
     let send = |s: &str| {
         let _ = tx.send(Cmd::Send(s.to_string()));
@@ -460,9 +496,10 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         }
         Action::Unlock => send("$X"),
         Action::Zero { x, y, z } => {
-            send(&zero_line(a, x, y, z)?);
+            let (line, surface) = zero_line(a, x, y, z)?;
+            send(&line);
             if z {
-                zero_note(ui, a, autolevel::zero_surface(a, x, y)?);
+                zero_note(ui, a, surface);
             }
         }
         Action::SetWork { axis, value } => {
@@ -590,9 +627,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err(e);
             }
             let mut note = None;
+            let mut level_tp = None;
             let job = match &a.job {
                 Some((_, lines)) if a.level_on => {
-                    let lv = autolevel::leveled(a, lines)?;
+                    let (lv, tp) = autolevel::leveled(a, lines)?;
+                    level_tp = Some(lv.track(tp));
                     if lv.outside > 0 {
                         note = Some(format!(
                             "Autonivelage : {} lignes hors de la carte, hauteur du bord utilisée",
@@ -611,16 +650,17 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 let _ = tx.send(Cmd::StartJob(job));
                 a.job_starting = true;
             }
+            a.level_tp = level_tp;
             a.job_first = 0;
             a.sent_line = 0;
-            if travel(a) == Travel::NoHoming {
-                set_msg(ui, NO_HOMING_NOTICE, true);
-            } else if let Some(n) = note {
-                set_msg(ui, &n, true);
-            }
+            a.start_notice = if travel(a) == Travel::NoHoming {
+                Some((NO_HOMING_NOTICE.into(), true))
+            } else {
+                note.map(|n| (n, true))
+            };
         }
         Action::ResumeAt { line, .. } => {
-            let n = line + 1;
+            let n = line.saturating_add(1);
             let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0);
             if n < 2 || n > total {
                 return Err(format!("Ligne à choisir entre 2 et {total}"));
@@ -629,14 +669,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err("Aucun programme chargé".into());
             };
             // Autonivelage : la reprise part du programme corrigé, à sa première ligne issue de la ligne choisie.
-            let lv = if a.level_on {
-                Some(autolevel::leveled(a, lines)?)
+            let (lv, tp_lv) = if a.level_on {
+                let (l, t) = autolevel::leveled(a, lines)?;
+                (Some(l), Some(t))
             } else {
-                None
+                (None, None)
             };
-            let tp_lv = lv
-                .as_ref()
-                .map(|l| toolpath::parse_from(&l.lines, a.wpos.unwrap_or_default()));
             let (prog, tp) = match (&lv, &tp_lv) {
                 (Some(l), Some(t)) => (&l.lines, t),
                 _ => (lines, &a.tp),
@@ -657,14 +695,15 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 None => (at as u32..prog.len() as u32).collect(),
             };
             let source = std::iter::repeat_n(link::ADDED, r.preamble).chain(after).collect();
+            a.level_tp = lv.as_ref().zip(tp_lv).map(|(l, t)| l.track(t));
             a.job_first = line;
             a.sent_line = line;
             let _ = tx.send(Cmd::StartJob(JobLines { lines: r.lines, source }));
             a.job_starting = true;
-            match travel(a) {
-                Travel::NoHoming => set_msg(ui, NO_HOMING_NOTICE, true),
-                _ => set_msg(ui, &format!("Reprise à la ligne {n}"), false),
-            }
+            a.start_notice = Some(match travel(a) {
+                Travel::NoHoming => (NO_HOMING_NOTICE.into(), true),
+                _ => (format!("Reprise à la ligne {n}"), false),
+            });
         }
         Action::ResumeToolChange => {
             let raise = tool_change_raise(a).line();
@@ -757,10 +796,14 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
     if moves_origin {
         a.origin_sent = Some(Instant::now());
     }
+    if moves {
+        a.motion_sent = Some(Instant::now());
+    }
     if rereads {
         let _ = a.tx.send(Cmd::Send("$G".into()));
     }
-    if origin == Origin::Web {
+    // Un message posé par l'action (avertissement de chargement, palpage…) passe avant l'origine de la demande.
+    if origin == Origin::Web && ui.get_message() == msg_before {
         set_msg(ui, &format!("Depuis le PC : {label}"), false);
     }
     Ok(())

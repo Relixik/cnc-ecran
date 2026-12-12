@@ -12,7 +12,7 @@ const GCODE = (() => {
       if (c === "(") paren = true;
       else if (c === ")") paren = false;
       else if (c === ";" && !paren) break;
-      else if (paren || /\s/.test(c)) continue;
+      else if (paren || /\s/.test(c) || c === "/") continue;
       else out += c >= "a" && c <= "z" ? c.toUpperCase() : c;
     }
     return out === "" || out === "%" ? null : out;
@@ -225,3 +225,25 @@ const GCODE = (() => {
 
   return { clean, parse, duration };
 })();
+
+// Loaded as a Web Worker by app.js: a big file parsed on the page's thread would freeze it, STOP key included, for
+// seconds. Fetches the file, parses it, and hands back the arrays without copying them.
+// A request replaces the running one of its `kind`: the browser opens 6 connections per host, and downloads nobody
+// waits for any more must not leave STOP's request queued behind them.
+if (typeof importScripts === "function") {
+  const running = {};
+  onmessage = async (e) => {
+    const { id, kind, url, start, withDuration, rates, accel } = e.data;
+    running[kind]?.abort();
+    const ctl = (running[kind] = new AbortController());
+    try {
+      const r = await fetch(url, { signal: ctl.signal });
+      if (!r.ok) return postMessage({ id, ok: false });
+      const tp = GCODE.parse(await r.text(), start);
+      const duration = withDuration ? GCODE.duration(tp, rates, accel) : null;
+      postMessage({ id, ok: true, tp, duration }, [tp.segs.buffer, tp.rapid.buffer, tp.line.buffer, tp.feed.buffer]);
+    } catch {
+      postMessage({ id, ok: false, aborted: ctl.signal.aborted });
+    }
+  };
+}

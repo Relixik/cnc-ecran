@@ -563,8 +563,7 @@ fn warped(x: f64, y: f64) -> f64 {
 
 /// Probes the grid through the link and returns the `[PRB]` contacts, and the events.
 fn probe_grid(w: &mut Worker, rx: &Receiver<Ev>, points: &[[f64; 2]]) -> (Vec<[f64; 3]>, Vec<Ev>) {
-    let p = crate::leveling::heightmap::ProbeParams::default();
-    let prog = crate::leveling::heightmap::probe_program(points, &p, 0.0, true);
+    let prog = crate::leveling::heightmap::probe_program(points, 0.0, true);
     w.handle_cmd(Cmd::StartJob(prog.into()));
     let evs = run_job(w, rx, Duration::from_secs(20));
     let contacts = evs
@@ -600,7 +599,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
         prog.push(format!("G1X30Y{}", 2 + i));
     }
     prog.extend(["G0Z5".to_string(), "G0X0Y0".into()]);
-    let (lo, hi) = crate::job::gcode::cut_bounds(&prog, [0.0; 3]).unwrap();
+    let (lo, hi) = crate::job::toolpath::parse_from(&prog, [0.0; 3]).cut_bounds().unwrap();
     let grid = Grid::over(lo, hi, 0.5, 5.0);
     let points: Vec<[f64; 2]> = grid.order().into_iter().map(|(i, j)| grid.point(i, j)).collect();
     let (contacts, evs) = probe_grid(&mut w, &rx, &points);
@@ -790,6 +789,46 @@ fn jog_cancel_waits_for_a_jog_not_read_yet() {
     w.pump().unwrap();
     let sent = port.sent.lock().unwrap().clone();
     assert!(sent[before..].contains(&rt::JOG_CANCEL), "no cancel after the jog's ok");
+}
+
+/// A macro `G4 P5` then `G0 X0 Y0`: GRBL says Idle during the dwell, and the G0 waits in the link for its answer.
+/// The app is told, or it would accept a probe or a start from a position the G0 is about to leave. Reads do not
+/// count.
+#[test]
+fn a_manual_line_waiting_in_the_link_is_published() {
+    let queued = |rx: &Receiver<Ev>| {
+        rx.try_iter()
+            .filter_map(|e| match e {
+                Ev::ManualQueued(q) => Some(q),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$G".into()));
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), Vec::<bool>::new());
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("G4 P5".into()));
+    w.handle_cmd(Cmd::Send("G0 X0 Y0".into()));
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), [true]);
+    for _ in 0..2 {
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+    }
+    assert_eq!(queued(&rx), [false]);
+    // Port lost with a line waiting: the screen forgets it on `Disconnected`, the next session publishes again.
+    w.handle_cmd(Cmd::Send("G4 P5".into()));
+    w.pump().unwrap();
+    w.close(None);
+    w.attach(Box::new(port.clone()), "test");
+    port.answer(WELCOME);
+    w.pump().unwrap();
+    w.handle_cmd(Cmd::Send("G4 P5".into()));
+    w.pump().unwrap();
+    assert_eq!(queued(&rx), [true, true]);
 }
 
 /// A `$J=` waits behind a dwell (`G4 P2`): GRBL stays Idle, then adds the jog to the ones queued after it. The app
@@ -1344,6 +1383,30 @@ fn board_found_running_is_reset_once_at_rest() {
     assert!(port.sent.lock().unwrap().contains(&rt::RESET));
 }
 
+/// Door:0 (closed, waiting for a resume) and Door:1 (open, parked) are at rest: a board found there is reset like at
+/// Idle, or the link waits for a welcome that never comes, and a STOP waits its 5 s fallback.
+#[test]
+fn board_found_at_the_door_is_reset() {
+    for door in ["Door:0", "Door:1"] {
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Worker::new(tx);
+        let port = ScriptPort::default();
+        w.attach(Box::new(port.clone()), "test");
+        port.answer(&format!("<{door}|MPos:0.000,0.000,0.000|FS:0,0>\r\n"));
+        w.pump().unwrap();
+        assert!(port.sent.lock().unwrap().contains(&rt::RESET), "{door}: not reset");
+    }
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.stopping = w.stopping.map(|t| t - Duration::from_millis(200));
+    port.answer("<Door:1|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(
+        port.sent.lock().unwrap().contains(&rt::RESET),
+        "STOP waits at an open door"
+    );
+}
+
 /// A link lost mid-job cannot send its hold through a dead port: a board that does not reset on port open still
 /// runs its buffered blocks, or a jog whose release was lost. The link holds it on connect, before anything else;
 /// `!` does nothing in Alarm, Check or `$H`, and a board at rest goes to Hold:0, which the reset then clears.
@@ -1667,7 +1730,34 @@ fn disconnect_during_a_stop_waits_for_the_reset() {
     w.pump().unwrap();
     assert!(port.sent.lock().unwrap().contains(&rt::RESET));
     assert!(w.port.is_none());
-    assert!(rx.try_iter().any(|e| matches!(e, Ev::Disconnected(None))));
+    let evs: Vec<Ev> = rx.try_iter().collect();
+    let closed = evs.iter().position(|e| matches!(e, Ev::Disconnected(None)));
+    let closed = closed.expect("no Disconnected event");
+    assert!(
+        !evs[closed..].iter().any(|e| matches!(e, Ev::Status(_))),
+        "the old board's report followed the disconnection"
+    );
+}
+
+/// CONNECTER right after STOP: the report that ends the stop belongs to the old board. It must not be published
+/// after the connection, nor make the link reset a new board it has not heard yet.
+#[test]
+fn connect_during_a_stop_ignores_the_old_report() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.handle_cmd(Cmd::Connect(SIM_PORT.into()));
+    settle_stop(&mut w);
+    port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET), "old board not reset");
+    assert!(w.reset_at.is_none(), "new board reset before it was heard");
+    let evs: Vec<Ev> = rx.try_iter().collect();
+    let opened = evs.iter().position(|e| matches!(e, Ev::Connected(_)));
+    let opened = opened.expect("no Connected event");
+    assert!(
+        !evs[opened..].iter().any(|e| matches!(e, Ev::Status(_))),
+        "old report published"
+    );
 }
 
 /// Wrong port or wrong speed: bytes come, but never a status report nor a welcome. The link gives up with a
@@ -1781,7 +1871,8 @@ fn a_startup_line_that_moves_is_reported() {
         w.pump().unwrap();
     }
     assert_eq!(port.lines().last().map(String::as_str), Some("$N"));
-    port.answer("$N0=G54G21\r\n$N1=G0X10\r\nok\r\n");
+    // A startup line that starts the spindle is as dangerous after a STOP as one that moves.
+    port.answer("$N0=G54G21\r\n$N1=G0X10\r\n$N2=M3S1000\r\nok\r\n");
     w.pump().unwrap();
     let notes: Vec<String> = rx
         .try_iter()
@@ -1790,8 +1881,20 @@ fn a_startup_line_that_moves_is_reported() {
             _ => None,
         })
         .collect();
-    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].contains("$N1=G0X10"), "{notes:?}");
+    assert!(notes[1].contains("$N2=M3S1000"), "{notes:?}");
+}
+
+/// A startup line written during the session runs at the next STOP: it is read back like any other setting write.
+#[test]
+fn a_startup_line_written_now_is_read_back() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$N0=M3S1000".into()));
+    w.pump().unwrap();
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    assert!(!w.config_seen, "$N not read back after a write");
 }
 
 /// Suspends a scripted job on its M6 and resumes it: returns the lines sent before the resume.

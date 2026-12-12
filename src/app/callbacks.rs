@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::actions::Action;
+use crate::actions::{self, Action};
 use crate::job::files;
 use crate::job::toolpath;
 use crate::machine::link::{self, SIM_PORT, rt};
@@ -13,8 +13,8 @@ use crate::settings::fmt_num;
 use crate::{AppWindow, ConsoleLine};
 
 use super::AppRef;
-use super::file_list::{file_detail, file_preview, gcodes_relative, refresh_files};
-use super::perform::{free_step, jog_params, power_off, screen_act, screen_command};
+use super::file_list::{file_detail, file_preview, gcodes_relative, read_program, refresh_files};
+use super::perform::{free_step, gate, jog_params, power_off, screen_act, screen_command};
 use super::publish::set_msg;
 use super::settings_view::{edit_title, setting_field, surf_values};
 
@@ -146,18 +146,11 @@ fn commands(ui: &AppWindow, app: &AppRef) {
             act(Action::Resume);
         }
     });
+    // STOP arrête, écran verrouillé ou non : PAUSE est le bouton de la pause.
     ui.on_stop({
-        let (weak, act) = (ui.as_weak(), act.clone());
+        let act = act.clone();
         move || {
-            let Some(ui) = weak.upgrade() else { return };
-            // Écran verrouillé pendant l'usinage : STOP devient PAUSE (le web n'est pas concerné).
-            if ui.get_locked() {
-                if act(Action::Pause) {
-                    set_msg(&ui, "Pause. Maintiens DÉVERROUILLER pour arrêter ou reprendre.", false);
-                }
-            } else {
-                act(Action::Stop);
-            }
+            act(Action::Stop);
         }
     });
     ui.on_locked_touch({
@@ -414,14 +407,17 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
         }
     });
 
+    // Page Usinage seulement si le chargement réussit : refusé, l'ancien programme reste chargé.
     ui.on_load_file({
         let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
         move |i| {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_files_root() != 2 {
                 let path = app.borrow().files.get(i as usize).cloned();
-                if let Some(path) = path {
-                    act(Action::LoadFile { path });
+                if let Some(path) = path
+                    && act(Action::LoadFile { path })
+                {
+                    ui.set_page(2);
                 }
                 return;
             }
@@ -433,8 +429,15 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                 set_msg(&ui, "Fichier introuvable dans les dossiers G-code", true);
                 return;
             };
-            if act(Action::LoadFile { path }) && record.result != "terminé" {
-                app.borrow_mut().resume_hint = record.line.map(|l| l.saturating_sub(1));
+            // Ligne de l'historique seulement dans le même contenu ; sinon, celle que `load_file` a contrôlée.
+            if act(Action::LoadFile { path }) {
+                {
+                    let mut a = app.borrow_mut();
+                    if let Some(l) = record.resume_line(a.job_hash) {
+                        a.resume_hint = Some(l.saturating_sub(1));
+                    }
+                }
+                ui.set_page(2);
             }
         }
     });
@@ -443,8 +446,21 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
         move |i| {
             let Some(ui) = weak.upgrade() else { return };
             let a = app.borrow();
-            let detail = match (ui.get_files_root(), a.files.get(i as usize), a.history.get(i as usize)) {
-                (2, _, Some(r)) => {
+            // Lire et analyser le fichier bloque ce thread, qui traite le STOP et l'homme mort du jog web.
+            let g = gate(&ui, &a);
+            if g.job_running || actions::moving(&g) {
+                ui.set_selected_detail("Aperçu indisponible pendant un mouvement".into());
+                ui.set_preview_image(slint::Image::default());
+                return;
+            }
+            let history = ui.get_files_root() == 2;
+            let path = match history {
+                true => a.history.get(i as usize).map(|r| PathBuf::from(&r.path)),
+                false => a.files.get(i as usize).cloned(),
+            };
+            let prog = path.as_deref().and_then(read_program);
+            let detail = match (history, a.history.get(i as usize)) {
+                (true, Some(r)) => {
                     let why = if r.reason.is_empty() {
                         String::new()
                     } else {
@@ -452,15 +468,11 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                     };
                     format!("{}{why}", r.path)
                 }
-                (_, Some(p), _) => file_detail(p, a.rates, a.accel),
+                (false, _) if path.is_some() => file_detail(prog.as_ref(), a.rates, a.accel),
                 _ => String::new(),
             };
             ui.set_selected_detail(detail.into());
-            let path = match ui.get_files_root() {
-                2 => a.history.get(i as usize).map(|r| PathBuf::from(&r.path)),
-                _ => a.files.get(i as usize).cloned(),
-            };
-            let img = path.and_then(|p| file_preview(&p, 300, 220));
+            let img = prog.as_ref().and_then(|(_, tp)| file_preview(tp, 300, 220));
             ui.set_preview_image(img.map(slint::Image::from_rgb8).unwrap_or_default());
         }
     });
@@ -468,8 +480,8 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            if app.borrow().job_running {
-                set_msg(&ui, "Impossible pendant un usinage", true);
+            if let Some(e) = closing_refusal(&ui, &app.borrow()) {
+                set_msg(&ui, e, true);
                 return;
             }
             match power_off() {
@@ -518,10 +530,9 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
     ui.on_restart_app({
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
-            if app.borrow().job_running {
-                if let Some(ui) = weak.upgrade() {
-                    set_msg(&ui, "Impossible pendant un usinage", true);
-                }
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(e) = closing_refusal(&ui, &app.borrow()) {
+                set_msg(&ui, e, true);
                 return;
             }
             std::process::exit(0);
@@ -534,6 +545,20 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
             act(Action::StartJob { load });
         }
     });
+}
+
+/// Why the app must not close the serial port now (restart, power-off).
+pub(super) fn closing_refusal(ui: &AppWindow, a: &super::App) -> Option<&'static str> {
+    let g = gate(ui, a);
+    if g.job_running {
+        Some("Impossible pendant un usinage")
+    } else if actions::moving(&g) {
+        Some(actions::DISCONNECT_WHILE_MOVING)
+    } else if g.connected && g.spindle_on {
+        Some(actions::SPINDLE_BEFORE_CLOSING)
+    } else {
+        None
+    }
 }
 
 fn path_view(ui: &AppWindow, app: &AppRef) {

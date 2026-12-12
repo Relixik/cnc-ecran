@@ -2,7 +2,7 @@
 
 import { Icons } from "../icons.slint";
 import { Pal } from "../theme.slint";
-import { Icon, Btn, Panel, Caption } from "../widgets.slint";
+import { Icon, Btn, Panel, Caption, WcsRow } from "../widgets.slint";
 
 export component MachinePage inherits HorizontalLayout {
     in property <bool> connected;
@@ -13,8 +13,9 @@ export component MachinePage inherits HorizontalLayout {
     in-out property <bool> restart-armed;
     in-out property <bool> power-armed;
     in property <string> wcs;
-    in property <bool> can-cmd;
-    in property <bool> manual;
+    // Repère et prise d'origine : refusés pendant un changement d'outil.
+    in property <bool> can-setup;
+    in property <bool> manual-setup;
     in property <int> state-kind;
     in property <bool> check-mode;
     in property <bool> idle;
@@ -144,15 +145,12 @@ export component MachinePage inherits HorizontalLayout {
                 padding: 12px;
                 spacing: 8px;
                 Caption { text: "Le zéro et le palpage s'appliquent au repère actif."; wrap: word-wrap; height: 20px; }
-                HorizontalLayout {
+                WcsRow {
                     height: 44px;
                     spacing: 4px;
-                    for w in ["G54", "G55", "G56", "G57", "G58", "G59"]: Btn {
-                        text: w;
-                        bg: w == root.wcs ? Pal.primary : Pal.btn;
-                        enabled: root.can-cmd;
-                        clicked => { root.command(w); }
-                    }
+                    wcs: root.wcs;
+                    enabled: root.can-setup;
+                    picked(w) => { root.command(w); }
                 }
             }
         }
@@ -167,13 +165,13 @@ export component MachinePage inherits HorizontalLayout {
                 Btn {
                     text: "PRISE D'ORIGINE ($H)";
                     icon: Icons.home;
-                    enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
+                    enabled: root.manual-setup && (root.state-kind == 1 || root.state-kind == 4);
                     clicked => { root.command("$H"); }
                 }
                 if root.home-z: Btn {
                     text: "PRISE D'ORIGINE Z";
                     icon: Icons.zup;
-                    enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
+                    enabled: root.manual-setup && (root.state-kind == 1 || root.state-kind == 4);
                     clicked => { root.command("$HZ"); }
                 }
             }
