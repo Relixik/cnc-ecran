@@ -185,7 +185,8 @@ Page **Tableau** :
    sur **CONFIRMER LA SUPPRESSION** dans les 4 secondes ; le fichier chargé est protégé.
    Les badges signalent le fichier **chargé** et celui **interrompu** (avec sa ligne).
    Onglets : **Dossier gcodes**, **Clé USB** (si une clé est branchée) et **Historique**
-   (un usinage interrompu se recharge, la reprise à une ligne propose la ligne enregistrée).
+   (un usinage interrompu se recharge, la reprise à une ligne propose la ligne enregistrée,
+   sauf si le fichier a été modifié entre-temps : choisis alors la ligne toi-même).
 2. Regarde la **vue du parcours** :
    - bleu = coupes, pointillés gris = déplacements rapides ;
    - les axes X (rouge) / Y (vert) / Z (bleu) marquent **ton zéro** ;
@@ -236,9 +237,13 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 4. Retire la plaque, **rallume la défonceuse**, puis **Usinage** → **REPRENDRE** →
    **CONFIRMER** (second appui : il confirme que la fraise tourne ; sur le PC, une question
    le demande). L'écran remonte d'abord Z en haut de la course (sans prise d'origine : au
-   plus haut du programme), puis remet l'état du programme (G0/G1, avance, G90…) que le
-   palpage a modifié : le premier déplacement ne frôle pas les brides.
+   plus haut du programme, et jamais plus bas que la fraise au moment du M6), revient en X/Y là où le programme avait laissé la fraise (tu
+   as pu déplacer la machine pendant le changement), puis remet l'état du programme (G0/G1,
+   avance, G90…) que le palpage a modifié : le premier déplacement ne frôle pas les brides.
 
+> Si la nouvelle fraise est bien plus longue, son zéro Z peut faire sortir le programme de la
+> course : l'avertissement orange réapparaît et **REPRENDRE** est refusé.
+>
 > Pendant le changement d'outil, l'écran refuse la prise d'origine, les zéros X/Y, le
 > changement de repère (G54 à G59) et les commandes `$` : ils décaleraient la suite de
 > l'usinage.
@@ -285,6 +290,8 @@ sans avoir bougé, et le zéro serait faux ensuite. Pour en sortir :
 | « $23 changé (ou $3, $100…, $130…) : refais la prise d'origine » | Le côté d'origine, le sens d'un axe, les pas par mm ou la course ont changé : la position machine ne correspond plus. **PRISE D'ORIGINE**. |
 | « Reprise impossible : depuis ce zéro Z, le programme sort de la course » (changement d'outil) | Le nouvel outil est plus long : avec ce zéro Z, le programme monterait au-dessus du haut de la machine. Refais le zéro Z sur la pièce (**ZÉRO Z** ou **PALPER Z**), ou sors moins l'outil de la pince. |
 | « Zéro ou commande tout juste envoyé : relance dans un instant » | Le contrôle de course attend le rapport de GRBL avec le nouveau zéro (moins d'une seconde). Rappuie sur **LANCER**. |
+| « Ligne N du fichier : changement d'outil (M6) dans un programme en relatif (G91) » | Après un changement d'outil, l'écran repart du point du programme, qu'il ne peut pas retrouver dans un programme en relatif. Régénère le fichier en absolu (G90) en FAO. |
+| « Reprise impossible … se dégage en cotes machine » | Sans prise d'origine, l'écran ne sait pas à quelle hauteur le programme passait au-dessus des brides (`G53`, `G28`, `G30`). Active la prise d'origine (`$22=1`) et fais-la avant de reprendre. |
 | « Palpage : aucun contact » | La plaque n'a pas été touchée : la pince était-elle branchée ? Descente maximale trop courte ? |
 | « Fraise hors de la carte de hauteurs » | Une carte d'autonivelage existe : le zéro Z et le palpage se font au-dessus du PCB. Sinon, **EFFACER LA CARTE** (Palpage › Autonivelage PCB). |
 | « Carte faite avec une autre origine X/Y » | Le zéro X/Y a bougé depuis la grille : refais la grille. |
@@ -309,7 +316,7 @@ Exemple fourni : *Au-dessus du zéro*. Six macros au plus. Les macros ne sont pa
 contrôlées par rapport à la course : n'y mets pas `G53 G0 X0 Y0` ni `G28`, qui vont sur
 les contacts d'origine avec une carte GRBL standard. Commence une macro qui bouge par
 `G21 G90` : après un programme en pouces ou un `G91` tapé en console, GRBL reste en pouces
-ou en relatif.
+ou en relatif (pendant un changement d'outil, l'écran les remet déjà).
 
 ---
 
@@ -421,8 +428,8 @@ Ne refais **pas** la grille : **Palpage** → plaque posée **au-dessus de la zo
 compte de la hauteur du cuivre sous la plaque, et l'affiche dans le message. Même chose pour
 **ZÉRO Z** au Tableau, et pour **ZÉRO XYZ** fait en X0 Y0. Hors de cette zone, ces boutons
 sont refusés tant qu'une carte existe. En console et dans les
-macros, un zéro Z tapé à la main (G10 ou G92 avec Z, G92.1, G43.1) est refusé tant que la
-carte est valable : il ne tiendrait pas compte de la carte.
+macros, un zéro Z tapé à la main (G10 avec Z, G92.1) est refusé tant que la carte est
+valable : il ne tiendrait pas compte de la carte. `G92` et `G43.1` sont toujours refusés.
 
 ### Contrôle de planéité
 

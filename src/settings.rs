@@ -213,21 +213,19 @@ impl Settings {
         }
     }
 
-    /// Séquence de palpage Z, identique au mode « WCS » de CNCjs :
-    /// descente relative jusqu'au contact, le dessus de la plaque devient Z = épaisseur
-    /// dans le repère actif, puis dégagement.
-    /// `surface` : Z pièce de la surface sous la plaque (0, ou la hauteur de la carte d'autonivelage) ;
-    /// `depth` : descente maximale, coupée au bas de la course ; `retract` : dégagement, coupé au haut. G94 : en G93
-    /// (laissé par un programme pendant un M6), GRBL lirait F comme un temps inverse et descendrait bien plus vite.
-    pub fn probe_lines_at(&self, surface: f64, depth: f64, retract: f64) -> Vec<String> {
+    /// Séquence de palpage Z : descente jusqu'au contact, le dessus de la plaque devient Z = épaisseur dans le repère
+    /// actif, puis dégagement.
+    /// `surface` : Z pièce de la surface sous la plaque (0, ou la hauteur de la carte d'autonivelage). `z` : Z pièce
+    /// actuel de la fraise, en mm. `depth` : descente maximale, coupée au bas de la course ; `retract` : dégagement,
+    /// coupé au haut. Cibles absolues : un palpage raté (ALARM:4/5) ne laisse pas GRBL en G91. G94 : en G93 (laissé
+    /// par un programme pendant un M6), GRBL lirait F comme un temps inverse et descendrait bien plus vite.
+    pub fn probe_lines_at(&self, surface: f64, z: f64, depth: f64, retract: f64) -> Vec<String> {
+        let top = self.plate + surface;
         vec![
-            "G21 G91 G94".into(),
-            format!("G38.2 Z-{} F{}", fmt_num(depth), fmt_num(self.feed)),
-            "G90".into(),
-            format!("G10 L20 P0 Z{}", fmt_num(self.plate + surface)),
-            "G91".into(),
-            format!("G0 Z{}", fmt_num(retract)),
-            "G90".into(),
+            "G21 G90 G94".into(),
+            format!("G38.2 Z{} F{}", fmt_num(z - depth), fmt_num(self.feed)),
+            format!("G10 L20 P0 Z{}", fmt_num(top)),
+            format!("G0 Z{}", fmt_num(top + retract)),
         ]
     }
 }
@@ -292,8 +290,10 @@ pub fn save_macros(macros: &[(String, Vec<String>)]) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// Absolute targets from the bit's Z: a probe that fails (ALARM:4/5) leaves GRBL in G90, not G91, and G94 keeps
+    /// a program's G93 from reading F20 as inverse time during an M6.
     #[test]
-    fn probe_sequence_like_cncjs() {
+    fn probe_sequence_is_absolute() {
         let s = Settings {
             plate: 15.35,
             depth: 10.0,
@@ -303,18 +303,14 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            s.probe_lines_at(0.0, s.depth, s.retract),
-            [
-                "G21 G91 G94",
-                "G38.2 Z-10 F20",
-                "G90",
-                "G10 L20 P0 Z15.35",
-                "G91",
-                "G0 Z4",
-                "G90"
-            ]
+            s.probe_lines_at(0.0, 3.2, s.depth, s.retract),
+            ["G21 G90 G94", "G38.2 Z-6.8 F20", "G10 L20 P0 Z15.35", "G0 Z19.35"]
         );
-        assert_eq!(s.probe_lines_at(-0.05, s.depth, s.retract)[3], "G10 L20 P0 Z15.3");
+        let l = s.probe_lines_at(-0.05, 3.2, s.depth, s.retract);
+        assert_eq!(l[2..], ["G10 L20 P0 Z15.3", "G0 Z19.3"]);
+        // Descente et dégagement déjà coupés par la course.
+        assert_eq!(s.probe_lines_at(0.0, 3.2, 2.0, 1.5)[1], "G38.2 Z1.2 F20");
+        assert_eq!(s.probe_lines_at(0.0, 3.2, 2.0, 1.5)[3], "G0 Z16.85");
     }
 
     #[test]

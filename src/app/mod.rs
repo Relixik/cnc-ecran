@@ -119,7 +119,15 @@ pub(super) struct App {
     resume_hint: Option<usize>,
     /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
     pending_resume: Option<(PathBuf, usize)>,
+    /// Empreinte du fichier de `pending_resume` ; `None` pour un point enregistré avant l'empreinte.
+    resume_hash: Option<u64>,
+    /// Empreinte du programme chargé (`job::text_hash`).
+    job_hash: u64,
     last_resume_save: (Instant, usize),
+    /// Ligne du M6 en attente (index à partir de 0) : point de reprise tant que l'usinage est suspendu.
+    tool_change_line: Option<usize>,
+    /// Z machine de la fraise quand le M6 a suspendu l'usinage : le programme était dégagé à cette hauteur.
+    tool_change_z: Option<f32>,
     /// Avertissement « hors limites » affiché sur la page Usinage.
     job_warning: String,
     /// Segment du parcours où se trouve la fraise pendant l'usinage.
@@ -199,6 +207,7 @@ pub(super) enum Travel {
 
 impl App {
     pub fn new(tx: Sender<Cmd>, console: Rc<VecModel<ConsoleLine>>) -> Self {
+        let saved = load_resume();
         App {
             tx,
             connected: false,
@@ -253,8 +262,12 @@ impl App {
             wcs: String::new(),
             wcs_lost: String::new(),
             resume_hint: None,
-            pending_resume: load_resume(),
+            pending_resume: saved.as_ref().map(|(p, l, _)| (p.clone(), *l)),
+            resume_hash: saved.and_then(|(_, _, h)| h),
+            job_hash: 0,
             last_resume_save: (Instant::now(), usize::MAX),
+            tool_change_line: None,
+            tool_change_z: None,
             wpos: None,
             has_wco: false,
             travel: [None; 3],

@@ -622,8 +622,24 @@ impl Sim {
             .filter(|&&(c, _)| c == 'G')
             .map(|&(_, v)| (v * 10.0).round() as i32)
             .collect();
+        // Comme `gcode.c` : sous G80, tout mot d'axe est refusé, même sur G28/G30/G10/G92 (error:31) ; G2/G3 écrit sans
+        // axe est refusé (error:26). La ligne entière est alors ignorée.
+        let named: Vec<usize> = w.iter().filter_map(|&(c, _)| Self::axis(c)).collect();
+        let motion = gs
+            .iter()
+            .rev()
+            .find(|g| matches!(g, 0 | 10 | 20 | 30 | 382..=385 | 800))
+            .copied()
+            .unwrap_or(self.motion);
+        if motion == 800 && !named.is_empty() {
+            return Err(31);
+        }
+        if gs.iter().any(|g| matches!(g, 20 | 30)) && named.is_empty() {
+            return Err(26);
+        }
         let mut target = self.planned;
         let mut has_axis = false;
+        let mut home = false;
         for &g in &gs {
             match g {
                 0 | 10 | 20 | 30 | 382 | 383 | 384 | 385 | 800 => self.motion = g,
@@ -631,10 +647,7 @@ impl Sim {
                 910 => self.absolute = false,
                 200 => self.inches = true,
                 210 => self.inches = false,
-                280 => {
-                    target = [0.0; 3];
-                    has_axis = true;
-                }
+                280 => home = true,
                 _ => {}
             }
         }
@@ -689,10 +702,20 @@ impl Sim {
                 };
             }
         }
-        if !has_axis || self.motion == 800 {
+        // G28 : en rapide à la position mémorisée (0 machine), sur les axes nommés ou sur tous sans axe ; le point
+        // intermédiaire n'est pas simulé.
+        if home {
+            for (i, t) in target.iter_mut().enumerate() {
+                if named.is_empty() || named.contains(&i) {
+                    *t = 0.0;
+                }
+            }
+            has_axis = true;
+        }
+        if !has_axis || (self.motion == 800 && !home) {
             return Ok(());
         }
-        if (382..=385).contains(&self.motion) {
+        if (382..=385).contains(&self.motion) && !home {
             return self.probe(target);
         }
         if self.check {
@@ -701,7 +724,8 @@ impl Sim {
             self.planned = target;
             return Ok(());
         }
-        let feed = if self.motion == 0 { RAPID } else { self.feed };
+        let rapid = self.motion == 0 || home;
+        let feed = if rapid { RAPID } else { self.feed };
         if feed <= 0.0 {
             return Err(22);
         }
@@ -709,20 +733,10 @@ impl Sim {
         self.moves.push_back(Move {
             target: t,
             feed,
-            kind: if self.motion == 0 {
-                MoveKind::Rapid
-            } else {
-                MoveKind::Normal
-            },
+            kind: if rapid { MoveKind::Rapid } else { MoveKind::Normal },
             to_switch,
         });
-        self.record(|l| {
-            l.moves.push(SimMove {
-                target: t,
-                feed,
-                rapid: self.motion == 0,
-            })
-        });
+        self.record(|l| l.moves.push(SimMove { target: t, feed, rapid }));
         self.planned = t;
         Ok(())
     }

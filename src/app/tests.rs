@@ -10,13 +10,13 @@ use crate::job::toolpath;
 
 use super::format::fmt_ago;
 use super::job::{
-    axis_range, inch_report_text, job_summary, limits_text, machine_text, soft_limits_text, tool_change_text,
-    wcs_reset_text, wcs_text,
+    ResumeOffer, axis_range, inch_report_text, job_summary, limits_text, machine_text, resume_offer, soft_limits_text,
+    text_hash, tool_change_text, travel_warning, wcs_reset_text, wcs_text,
 };
 use super::perform::{
     JOG_SETTLING, cancel_jog, capped_feed, cont_dist, forget_pad_jog, free_step, gate_state, goto_line, jog_from,
-    jog_line, jog_queued, jog_report, jog_stop, pause, probe_depth, probe_retract, screen_command, set_origin_line,
-    zero_line,
+    jog_line, jog_queued, jog_report, jog_stop, pause, probe_depth, probe_retract, resume_raise, screen_command,
+    set_origin_line, tool_change_raise, zero_line,
 };
 use super::publish::{connected_msg, probe_summary};
 use super::settings_view::edit_title;
@@ -401,6 +401,128 @@ fn travel_side_before_build_options_ignores_the_position() {
         panic!("travel unknown");
     };
     assert_eq!((lo[0], hi[0]), (-399.0, 0.0));
+}
+
+/// During an M6 the resume point is the M6 line: the last segment seen is often a cut before a G53 retract (no
+/// segment), and resuming there would cut it again with the new tool.
+#[test]
+fn the_resume_point_is_the_m6_line_during_a_tool_change() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -10.0]);
+    let lines: Vec<String> = [
+        "G21G90",
+        "G0X0Y0Z5",
+        "G1Z-1F100",
+        "G1X10",
+        "G53G0Z-1",
+        "M5",
+        "T2M6",
+        "G0X20",
+    ]
+    .map(String::from)
+    .to_vec();
+    a.tp = toolpath::parse_from(&lines, [0.0; 3]);
+    a.exec_seg = a.tp.segs.iter().position(|s| s.line == 3).unwrap();
+    assert_eq!(super::events::resume_line(&a), 3);
+    a.tool_change_line = Some(6);
+    assert_eq!(super::events::resume_line(&a), 6);
+}
+
+/// The travel check runs again during an M6: the new tool's Z zero can push the program's top past the travel.
+/// While the job runs it stays quiet (the zero cannot change then).
+#[test]
+fn the_travel_is_checked_again_during_a_tool_change() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -10.0]);
+    let lines: Vec<String> = ["G21G90", "G0Z15", "G1Z-1F100"].map(String::from).to_vec();
+    a.tp = toolpath::parse_from(&lines, [0.0, 0.0, -10.0]);
+    a.job = Some(("t.nc".into(), lines));
+    a.job_running = true;
+    a.wco.z = -40.0;
+    assert_eq!(travel_warning(&a, true), "");
+    // Longer tool: the zero set by the probe is 30 mm higher, Z15 is now past the top of the travel.
+    a.wco.z = -10.0;
+    assert!(
+        travel_warning(&a, true).starts_with("Z :"),
+        "{}",
+        travel_warning(&a, true)
+    );
+    assert_eq!(travel_warning(&a, false), "", "running, not suspended");
+}
+
+/// A file regenerated in CAM under the same name: the saved line now points into another part of the program, and
+/// offering it would skip part of the job without a word.
+#[test]
+fn the_resume_line_is_offered_only_for_the_same_content() {
+    let saved = super::job::parse_resume(&format!(
+        "fichier=/g/plaque.nc\nligne=5000\nempreinte={:016x}\n",
+        text_hash("G0X1\nG1Z-1\n")
+    ));
+    let (path, line, hash) = saved.clone().unwrap();
+    assert_eq!((path.to_str(), line), (Some("/g/plaque.nc"), 5000));
+    let pending = Some((path.clone(), line));
+    let offer = |p: &str, text: &str| resume_offer(pending.as_ref(), hash, std::path::Path::new(p), text_hash(text));
+    assert_eq!(offer("/g/plaque.nc", "G0X1\nG1Z-1\n"), ResumeOffer::Line(5000));
+    assert_eq!(offer("/g/plaque.nc", "G0X2\nG1Z-1\n"), ResumeOffer::Changed);
+    assert_eq!(offer("/g/autre.nc", "G0X1\nG1Z-1\n"), ResumeOffer::None);
+    // A point saved before the fingerprint existed keeps the old behaviour.
+    let old = super::job::parse_resume("fichier=/g/plaque.nc\nligne=7\n").unwrap();
+    assert_eq!(old.2, None);
+    assert_eq!(
+        resume_offer(Some(&(old.0, old.1)), None, std::path::Path::new("/g/plaque.nc"), 1),
+        ResumeOffer::Line(7)
+    );
+}
+
+/// Without homing (`$22=0`) the resume raises to the program's top in work Z. A program that clears its clamps with
+/// G53/G28/G30 never climbs that high in work Z: the approach would skim the clamps.
+#[test]
+fn resume_without_homing_refuses_a_program_that_clears_in_machine_z() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -1.0]);
+    a.grbl_settings.insert(22, "0".into());
+    a.homed = [false; 3];
+    let prog: Vec<String> = [
+        "G21G90",
+        "G0X0Y0Z1",
+        "G1Z-1F100",
+        "G1X10",
+        "G53G0Z0",
+        "G0X100Y0",
+        "G0Z1",
+    ]
+    .map(String::from)
+    .to_vec();
+    let e = resume_raise(&a, &prog, 1.0).unwrap_err();
+    assert!(e.contains("ligne 5"), "{e}");
+    assert_eq!(
+        resume_raise(&a, &prog[..4], 1.0).map(|r| r.line()).as_deref(),
+        Ok("G21 G90 G0 Z1")
+    );
+    a.homed = [true; 3];
+    assert!(resume_raise(&a, &prog, 1.0).is_ok(), "homed: G53 to the top");
+}
+
+/// Without Z homing, REPRENDRE after an M6 goes back over the clamps at least as high as the program had cleared in
+/// machine Z before the M6, not at the work height left by the probe of the new tool.
+#[test]
+fn tool_change_resume_without_homing_stays_as_high_as_the_m6() {
+    let mut a = homed_app("VZH", 3, [0.0, 0.0, -2.0]);
+    a.grbl_settings.insert(22, "0".into());
+    a.homed = [false; 3];
+    let lines: Vec<String> = ["G21G90", "G0Z1", "G1Z-1F100", "G1X10", "G53G0Z-2", "T2M6", "G0X20"]
+        .map(String::from)
+        .to_vec();
+    a.tp = toolpath::parse_from(&lines, [0.0; 3]);
+    a.tool_change_z = Some(-2.0);
+    // New tool probed lower down: work Z 10 is machine Z -30.
+    a.mpos = [0.0, 0.0, -30.0];
+    a.wpos = Some([0.0, 0.0, 10.0]);
+    assert_eq!(tool_change_raise(&a).line(), "G21 G53 G0 Z-2");
+    // The program's top is higher than the M6 point: that one wins, in machine Z.
+    a.wpos = Some([0.0, 0.0, -10.0]);
+    a.tp = toolpath::parse_from(&["G0Z45".to_string()], [0.0; 3]);
+    assert_eq!(tool_change_raise(&a).line(), "G21 G53 G0 Z25");
+    a.homed = [true; 3];
+    let top = resume_raise(&a, &[], a.tp.max[2]).map(|r| r.line());
+    assert_eq!(Ok(tool_change_raise(&a).line()), top, "homed: top of the travel");
 }
 
 /// A relative program (G91) moves from where the bit is at start, not where it was at load.

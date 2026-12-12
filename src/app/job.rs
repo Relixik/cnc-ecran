@@ -237,6 +237,16 @@ pub(super) fn modes_text((units, distance): (bool, bool), inches: bool, relative
     out.join("\n")
 }
 
+/// Avertissement de course affiché et vérifié avant de lancer ou de reprendre. Pendant un changement d'outil aussi :
+/// le zéro Z du nouvel outil peut faire sortir le programme de la course.
+pub(super) fn travel_warning(a: &App, suspended: bool) -> String {
+    match (a.job_running, suspended) {
+        (true, true) => travel_problem(a),
+        (true, false) => String::new(),
+        (false, _) => limits_problem(a),
+    }
+}
+
 /// Le contrôle de course se fait avec le décalage du repère actif : un programme qui passe dans un autre repère
 /// usinerait ailleurs que ce qui a été vérifié.
 pub(super) fn wcs_text(used: &[String], active: &str) -> String {
@@ -342,19 +352,34 @@ pub(super) fn resume_file() -> PathBuf {
     settings::config_dir().join("reprise.txt")
 }
 
-pub(super) fn save_resume(path: &Path, line: usize) {
+/// Empreinte du contenu d'un programme (FNV-1a 64 bits) : stable d'une version du logiciel à l'autre, contrairement
+/// au hasher de la bibliothèque standard.
+pub(super) fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `hash` : empreinte du fichier, pour ne pas proposer la ligne dans un fichier régénéré sous le même nom.
+pub(super) fn save_resume(path: &Path, line: usize, hash: u64) {
     let _ = std::fs::create_dir_all(settings::config_dir());
-    let _ = std::fs::write(resume_file(), format!("fichier={}\nligne={}\n", path.display(), line));
+    let text = format!("fichier={}\nligne={line}\nempreinte={hash:016x}\n", path.display());
+    let _ = std::fs::write(resume_file(), text);
 }
 
 pub(super) fn clear_resume() {
     let _ = std::fs::remove_file(resume_file());
 }
 
-pub(super) fn load_resume() -> Option<(PathBuf, usize)> {
-    let text = std::fs::read_to_string(resume_file()).ok()?;
+pub(super) fn load_resume() -> Option<(PathBuf, usize, Option<u64>)> {
+    parse_resume(&std::fs::read_to_string(resume_file()).ok()?)
+}
+
+/// Fichier, ligne et empreinte ; un point enregistré avant l'empreinte n'en a pas.
+pub(super) fn parse_resume(text: &str) -> Option<(PathBuf, usize, Option<u64>)> {
     let mut file = None;
     let mut line = None;
+    let mut hash = None;
     for l in text.lines() {
         if let Some(v) = l.strip_prefix("fichier=") {
             file = Some(PathBuf::from(v));
@@ -362,8 +387,33 @@ pub(super) fn load_resume() -> Option<(PathBuf, usize)> {
         if let Some(v) = l.strip_prefix("ligne=") {
             line = v.trim().parse().ok();
         }
+        if let Some(v) = l.strip_prefix("empreinte=") {
+            hash = u64::from_str_radix(v.trim(), 16).ok();
+        }
     }
-    Some((file?, line?))
+    Some((file?, line?, hash))
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum ResumeOffer {
+    None,
+    Line(usize),
+    /// Même chemin, contenu différent.
+    Changed,
+}
+
+/// Reprise proposée au chargement du fichier `path` d'empreinte `hash`.
+pub(super) fn resume_offer(
+    pending: Option<&(PathBuf, usize)>,
+    saved_hash: Option<u64>,
+    path: &Path,
+    hash: u64,
+) -> ResumeOffer {
+    match pending {
+        Some((p, _)) if p == path && saved_hash.is_some_and(|h| h != hash) => ResumeOffer::Changed,
+        Some((p, l)) if p == path => ResumeOffer::Line(*l),
+        _ => ResumeOffer::None,
+    }
 }
 
 pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
@@ -393,6 +443,11 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
                 gcode::g_word(g)
             ));
         }
+        if let Some(n) = gcode::relative_tool_change_line(&text) {
+            return Err(format!(
+                "Ligne {n} du fichier : changement d'outil (M6) dans un programme en relatif (G91), la reprise ne saurait pas où repartir. Régénère le fichier en absolu (G90) en FAO."
+            ));
+        }
         if let Some(s) = shared.as_mut() {
             s.job_file = Some(path.clone());
         }
@@ -417,9 +472,18 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     a.prog_open_modes = gcode::open_modes(&lines);
     ui.set_loaded_info(job_info(a).into());
     ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
-    a.resume_hint = match &a.pending_resume {
-        Some((p, l)) if *p == path => Some(*l),
-        _ => None,
+    a.job_hash = text_hash(&text);
+    a.resume_hint = match resume_offer(a.pending_resume.as_ref(), a.resume_hash, &path, a.job_hash) {
+        ResumeOffer::Line(l) => Some(l),
+        ResumeOffer::Changed => {
+            set_msg(
+                ui,
+                &format!("{name} a changé depuis l'interruption : choisis toi-même la ligne de reprise"),
+                true,
+            );
+            None
+        }
+        ResumeOffer::None => None,
     };
     a.job_path = Some(path);
     a.renderer.invalidate();

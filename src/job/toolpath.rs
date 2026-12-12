@@ -193,7 +193,7 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
                 _ => {}
             }
         }
-        let feed = (t.modal.feed.unwrap_or(0.0) * scale) as f32;
+        let feed = t.modal.feed.unwrap_or(0.0) as f32;
         // Plan d'arc (G17/G18/G19) : axes du plan puis axe linéaire, comme GRBL.
         let plane = match t.modal.plane {
             180 => (2, 0, 1),

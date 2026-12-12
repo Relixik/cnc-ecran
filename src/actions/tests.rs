@@ -200,6 +200,26 @@ fn check_out_of_limits_blocks_start() {
     assert_eq!(e, OUT_OF_LIMITS);
 }
 
+/// A new tool gets a new Z zero: the rest of the program may now leave the travel.
+#[test]
+fn check_out_of_limits_blocks_the_tool_change_resume() {
+    let suspended = Gate {
+        state: Kind::Idle,
+        job_suspended: true,
+        ..running()
+    };
+    assert!(check(&Action::ResumeToolChange, &suspended).is_ok());
+    let e = check(
+        &Action::ResumeToolChange,
+        &Gate {
+            out_of_limits: true,
+            ..suspended
+        },
+    )
+    .unwrap_err();
+    assert_eq!(e, RESUME_OUT_OF_LIMITS);
+}
+
 #[test]
 fn check_disconnected_refuses_motion() {
     assert!(
@@ -774,6 +794,25 @@ fn offsets_a_reset_clears_are_refused_by_hand() {
     }];
     let err = check(&Action::SetMacros { macros }, &idle()).unwrap_err();
     assert!(err.contains(VOLATILE_OFFSET), "{err}");
+}
+
+/// GRBL clears G92 and G43.1 on every reset (STOP, reconnect): a zero typed that way vanishes before a resume and
+/// the rest cuts as deep as the tool length difference. The persistent G10 L20 stays allowed.
+#[test]
+fn offsets_lost_on_reset_are_refused_by_hand() {
+    let suspended = Gate {
+        state: Kind::Idle,
+        job_suspended: true,
+        ..running()
+    };
+    let mdi = |l: &str| Action::Mdi { line: l.into() };
+    for l in ["G92 Z0", "g92x0y0z0", "G43.1 Z5", "G0 G43.1 Z-8"] {
+        assert_eq!(check(&mdi(l), &idle()).unwrap_err(), VOLATILE_OFFSET, "{l}");
+        assert!(check(&mdi(l), &suspended).is_err(), "{l} pendant M6");
+    }
+    for l in ["G10 L20 P0 Z0", "G92.1", "G49", "G0 Z5"] {
+        assert!(check(&mdi(l), &idle()).is_ok(), "{l}");
+    }
 }
 
 /// A height map is relative to the Z0 the grid set on its reference point. ZÉRO Z and PALPER Z add the map height

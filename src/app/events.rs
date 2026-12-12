@@ -17,9 +17,7 @@ use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
 use super::format::{fmt_duration, unix_now};
-use super::job::{
-    clear_resume, grbl_modes, job_info, limits_problem, save_resume, soft_limits_text, tool_change_text, travel_problem,
-};
+use super::job::{clear_resume, grbl_modes, job_info, save_resume, soft_limits_text, tool_change_text, travel_warning};
 use super::path_view::render_path;
 use super::perform::{cancel_jog, jog_queued, jog_report, perform};
 use super::publish::{connected_msg, probe_summary, publish, set_msg};
@@ -319,6 +317,8 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.job_running = true;
             a.job_starting = false;
             a.stop_requested = false;
+            a.tool_change_line = None;
+            a.tool_change_z = None;
             a.job_started_at = unix_now();
             a.job_id += 1;
             a.job_start = Some(Instant::now());
@@ -354,12 +354,22 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
         }
         Ev::ToolChange { tool, line } => {
             let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
+            // Un arrêt pendant le changement reprend au M6, pas à la dernière coupe vue.
+            let at = line.saturating_sub(1);
+            a.tool_change_line = Some(at);
+            a.tool_change_z = Some(a.mpos[2]);
+            if let Some(p) = a.job_path.clone() {
+                save_resume(&p, at, a.job_hash);
+            }
+            a.last_resume_save = (Instant::now(), at);
             ui.set_job_suspended(true);
             ui.set_tool_change_text(tool_change_text(tool, line).into());
             ui.set_page(2);
             set_msg(ui, &format!("Changement d'outil : installez l'outil {t}"), false);
         }
         Ev::JobResumed => {
+            a.tool_change_line = None;
+            a.tool_change_z = None;
             ui.set_job_suspended(false);
             set_msg(ui, "Usinage repris", false);
         }
@@ -399,15 +409,14 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
         Ev::JobAborted(why) => {
             a.job_running = false;
             ui.set_locked(false);
-            let line =
-                a.tp.segs
-                    .get(a.exec_seg)
-                    .map(|s| s.line as usize)
-                    .unwrap_or(a.job_first);
+            let line = resume_line(a);
+            a.tool_change_line = None;
+            a.tool_change_z = None;
             a.resume_hint = Some(line);
             if let Some(p) = a.job_path.clone() {
-                save_resume(&p, line);
+                save_resume(&p, line, a.job_hash);
                 a.pending_resume = Some((p, line));
+                a.resume_hash = Some(a.job_hash);
             }
             ui.set_job_suspended(false);
             a.job_end = Some(Instant::now());
@@ -473,6 +482,16 @@ fn remember_lost_wcs(a: &mut App) {
     }
 }
 
+/// Ligne de reprise (index à partir de 0) si l'usinage s'arrête maintenant.
+pub(super) fn resume_line(a: &App) -> usize {
+    a.tool_change_line.unwrap_or_else(|| {
+        a.tp.segs
+            .get(a.exec_seg)
+            .map(|s| s.line as usize)
+            .unwrap_or(a.job_first)
+    })
+}
+
 /// Où en est la fraise sur le parcours (GRBL accepte les lignes en avance), point de reprise et avancement affiché.
 fn track_job(ui: &AppWindow, a: &mut App) {
     if a.job_running && a.probe_run.is_none() {
@@ -483,10 +502,10 @@ fn track_job(ui: &AppWindow, a: &mut App) {
             a.exec_seg = i;
         }
         // Mémorise régulièrement où on en est, pour reprendre après une coupure.
-        let line = a.tp.segs.get(a.exec_seg).map(|s| s.line as usize).unwrap_or(0);
+        let line = resume_line(a);
         if a.last_resume_save.0.elapsed() > Duration::from_secs(2) && a.last_resume_save.1 != line {
             if let Some(p) = a.job_path.clone() {
-                save_resume(&p, line);
+                save_resume(&p, line, a.job_hash);
             }
             a.last_resume_save = (Instant::now(), line);
         }
@@ -536,12 +555,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
 }
 
 fn refresh_panels(ui: &AppWindow, a: &mut App) {
-    // Pendant un changement d'outil, le nouveau zéro Z peut faire sortir la suite du programme de la course.
-    let warn = match (a.job_running, ui.get_job_suspended()) {
-        (true, true) => travel_problem(a),
-        (true, false) => String::new(),
-        (false, _) => limits_problem(a),
-    };
+    let warn = travel_warning(a, ui.get_job_suspended());
     if warn != a.job_warning {
         ui.set_job_warning(warn.clone().into());
         a.job_warning = warn;

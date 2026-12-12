@@ -15,7 +15,7 @@ use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
 
 use super::file_list::refresh_files;
-use super::job::{inch_report_text, limits_problem, load_file, toolpath_from_here, travel, travel_problem, z_top};
+use super::job::{inch_report_text, load_file, toolpath_from_here, travel, travel_warning, z_top};
 use super::publish::set_msg;
 use super::settings_view::{apply_settings, show_macros};
 use super::{App, Travel};
@@ -49,6 +49,7 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         },
         check_mode: ui.get_check_mode(),
         probe_contact: ui.get_probe_contact(),
+        // Recalculé ici : l'avertissement affiché n'est rafraîchi qu'en fin de tick, après les demandes du web.
         out_of_limits: out_of_limits(a, ui.get_job_suspended()),
         homed: a.homed,
         homing: a.homing,
@@ -175,11 +176,7 @@ pub(super) fn jog_report(a: &mut App, state: &str, now: Instant) {
 /// qu'en fin de tick, après les demandes du web. En cours d'usinage, seule la reprise après un changement d'outil
 /// (`suspended`, nouveau zéro Z possible) en dépend, et seulement par la course.
 pub(super) fn out_of_limits(a: &App, suspended: bool) -> bool {
-    if a.job_running {
-        suspended && !travel_problem(a).is_empty()
-    } else {
-        !limits_problem(a).is_empty()
-    }
+    !travel_warning(a, suspended).is_empty()
 }
 
 /// Une ligne qui peut déplacer l'origine pièce (zéro, repère, console, macro) est partie il y a moins d'un rapport :
@@ -206,6 +203,32 @@ fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
         resume::Raise::Machine(z_top(a))
     } else {
         resume::Raise::Work(prog_top.max(a.wpos.map_or(f32::MIN, |w| w[2])))
+    }
+}
+
+/// Remontée de la reprise à une ligne du programme `prog`. Sans origine Z, le plus haut du programme n'est pas sûr
+/// s'il se dégage en cotes machine : il passait au-dessus des brides à une hauteur que l'écran ne connaît pas.
+pub(super) fn resume_raise(a: &App, prog: &[String], prog_top: f32) -> Result<resume::Raise, String> {
+    if !a.homed[2]
+        && let Some(m) = gcode::machine_moves(prog).iter().find(|m| m.target[2].is_some())
+    {
+        return Err(format!(
+            "ligne {} : le programme se dégage en cotes machine ({}), hauteur sûre inconnue sans prise d'origine. Active et fais la prise d'origine.",
+            m.line + 1,
+            gcode::g_word(m.code)
+        ));
+    }
+    Ok(raise_z(a, prog_top))
+}
+
+/// Remontée de REPRENDRE après un changement d'outil. Sans origine Z, jamais sous la hauteur machine du M6 : le
+/// programme a pu s'y dégager en G53/G28, au-dessus du plus haut du programme. Le palpage du nouvel outil a pu
+/// déplacer le zéro pièce : les deux hauteurs se comparent en cotes machine, valables tant que GRBL n'a pas perdu sa
+/// position.
+pub(super) fn tool_change_raise(a: &App) -> resume::Raise {
+    match (raise_z(a, a.tp.max[2]), a.tool_change_z, a.wpos) {
+        (resume::Raise::Work(z), Some(m6_z), Some(w)) => resume::Raise::Machine((z + a.mpos[2] - w[2]).max(m6_z)),
+        (r, ..) => r,
     }
 }
 
@@ -478,10 +501,17 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             send("$G");
         }
         Action::Probe => {
+            if !inch_report_text(&a.grbl_settings).is_empty() {
+                return Err(INCH_MOVE.into());
+            }
+            let z = a.wpos.ok_or("Position de la fraise inconnue")?[2];
             let depth = probe_depth(a)?;
             let surface = autolevel::surface_offset(a)?;
             a.probe_zero = Some((depth, surface));
-            for l in a.settings.probe_lines_at(surface, depth, probe_retract(a)) {
+            for l in a
+                .settings
+                .probe_lines_at(surface, f64::from(z), depth, probe_retract(a))
+            {
                 send(&l);
             }
             let note = autolevel::map_note(a, surface);
@@ -615,10 +645,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 Some(l) => l.source.iter().position(|&s| s as usize >= line),
                 None => Some(line),
             };
-            let raise = raise_z(a, tp.max[2]);
-            let (at, r) = at
-                .ok_or_else(|| "aucun déplacement avant".to_string())
-                .and_then(|at| resume::build(prog, tp, at, raise).map(|r| (at, r)))
+            let (at, r) = resume_raise(a, prog, tp.max[2])
+                .and_then(|raise| {
+                    at.ok_or_else(|| "aucun déplacement avant".to_string())
+                        .map(|at| (at, raise))
+                })
+                .and_then(|(at, raise)| resume::build(prog, tp, at, raise).map(|r| (at, r)))
                 .map_err(|e| format!("Reprise impossible à la ligne {n} : {e}"))?;
             let after: Vec<u32> = match &lv {
                 Some(l) => l.source[at..].to_vec(),
@@ -635,7 +667,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             }
         }
         Action::ResumeToolChange => {
-            let raise = raise_z(a, a.tp.max[2]).line();
+            let raise = tool_change_raise(a).line();
             let _ = tx.send(Cmd::ResumeJob { raise });
         }
         Action::ProbeGrid { .. } | Action::CheckFlatness { .. } => {

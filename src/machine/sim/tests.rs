@@ -335,6 +335,26 @@ fn grbl_limits_and_unsupported_codes() {
     assert!(drain(&mut s).contains("ok"));
 }
 
+/// Like `gcode.c`: axis words under G80 are refused even on G28 (error:31), an explicit G2/G3 needs an axis word
+/// (error:26); G28 moves only the named axes to the stored position.
+#[test]
+fn motion_mode_errors_like_grbl() {
+    let (mut s, log) = logged(SimOptions::default());
+    for (line, answer) in [
+        ("G80\n", "ok"),
+        ("G91G28Z0\n", "error:31"),
+        ("G0\n", "ok"),
+        ("G2\n", "error:26"),
+        ("G0X10Y20Z-5\n", "ok"),
+        ("G91G28Z0\n", "ok"),
+    ] {
+        s.write_all(line.as_bytes()).unwrap();
+        assert!(drain(&mut s).contains(answer), "{line}");
+    }
+    let l = log.lock().unwrap();
+    assert_eq!(l.moves.last().map(|m| m.target), Some([10.0, 20.0, 0.0]));
+}
+
 /// Octets envoyés pendant le démarrage perdus, puis message d'accueil.
 #[test]
 fn boot_drops_bytes_then_welcomes() {

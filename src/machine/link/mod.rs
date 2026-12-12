@@ -9,7 +9,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::job::gcode::{Modal, code, raw_words, words};
+use crate::job::gcode::{self, Modal, code, raw_words, words};
 use crate::machine::grbl::{self, Line, Status};
 use crate::machine::sim::Sim;
 
@@ -448,9 +448,14 @@ impl Worker {
                     j.suspended = false;
                     self.user_q.push_back(raise);
                     // Le palpage ou une commande manuelle a pu changer l'état modal (G0, F, G91…) : on remet
-                    // celui du programme, puis la broche coupée pour le changement.
-                    let modal = Modal::after(&j.lines[..j.next]);
-                    self.user_q.push_back(modal.restore_line());
+                    // celui du programme, puis la broche coupée pour le changement. La machine a été déplacée
+                    // pendant le changement : retour au X/Y du M6, en haut, avant la suite.
+                    let before = &j.lines[..j.next];
+                    let modal = Modal::after(before);
+                    self.user_q
+                        .extend(gcode::xy_return_line(&modal, gcode::xy_after(before)));
+                    let next = j.lines.get(j.next).map_or("", |l| l.as_str());
+                    self.user_q.push_back(modal.restore_line(next));
                     self.user_q.extend(modal.spindle_lines());
                     self.emit(Ev::JobResumed);
                 }
@@ -989,7 +994,9 @@ impl Worker {
                     _ => None,
                 };
                 if let Some((tool, line)) = tool_change {
-                    self.user_q.push_back("M5".into());
+                    // Les commandes manuelles et macros du changement sont écrites en mm et en absolu ; la
+                    // reprise remet l'état modal du programme.
+                    self.user_q.push_back("M5 G21 G90 G94".into());
                     self.emit(Ev::ToolChange { tool, line });
                 }
                 if self.job.as_ref().is_some_and(|j| j.draining) && idle {

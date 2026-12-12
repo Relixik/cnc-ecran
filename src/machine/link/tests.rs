@@ -217,6 +217,54 @@ fn tool_number_on_its_own_line_is_shown() {
     );
 }
 
+/// Manual lines and macros during a tool change are written in mm and absolute: the suspension leaves the
+/// program's G20/G91/G93 behind; the resume restores them.
+#[test]
+fn a_tool_change_leaves_the_program_units_and_distance_behind() {
+    let (mut w, rx, _) = sim_worker(fast());
+    w.handle_cmd(Cmd::StartJob(
+        ["G20G91", "G0X0.1Y0.1", "T2M6", "G0X0.1"]
+            .map(String::from)
+            .to_vec()
+            .into(),
+    ));
+    run_for(&mut w, Duration::from_secs(2));
+    let evs: Vec<Ev> = rx.try_iter().collect();
+    assert!(evs.iter().any(|e| matches!(e, Ev::ToolChange { .. })));
+    let sent: Vec<String> = evs
+        .iter()
+        .filter_map(|e| match e {
+            Ev::Console { text, out: true } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        sent.iter().any(|t| t.starts_with("M5") && t.contains("G21 G90 G94")),
+        "{sent:?}"
+    );
+}
+
+/// In check mode ($C) there is no tool to change: an M6 neither suspends the job nor stops the spindle.
+#[test]
+fn check_mode_runs_through_a_tool_change() {
+    let (mut w, rx, _) = sim_worker(fast());
+    w.handle_cmd(Cmd::Send("$C".into()));
+    run_for(&mut w, Duration::from_millis(100));
+    w.handle_cmd(Cmd::StartJob(
+        ["G21G90", "M3S1000", "T2M6", "G0X1"].map(String::from).to_vec().into(),
+    ));
+    let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+    assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+    assert!(
+        !evs.iter().any(|e| matches!(e, Ev::ToolChange { .. })),
+        "suspendu en mode test"
+    );
+    let sent = evs
+        .iter()
+        .any(|e| matches!(e, Ev::Console { text, out: true } if text.starts_with("M5")));
+    assert!(!sent, "M5 envoyé en mode test");
+}
+
 /// STOP pendant un mouvement : pause, puis reset une fois arrêté, sans alarme.
 #[test]
 fn stop_while_moving_has_no_alarm() {
@@ -351,6 +399,51 @@ fn tool_change_restores_the_program_modal_state() {
         after.iter().all(|m| !m.rapid && m.feed == 100.0),
         "après le changement d'outil : {after:?}"
     );
+}
+
+/// A resume on a G28 line right after an arc: the restore line must leave GRBL in a motion mode that accepts the
+/// line's axis word (G80 refuses it with error:31, even on G28).
+#[test]
+fn a_resume_on_a_retract_after_an_arc_runs() {
+    use crate::job::{resume, toolpath};
+    let (mut w, rx, _) = sim_worker(fast());
+    let lines: Vec<String> = [
+        "G21G90",
+        "G0X0Y0Z1",
+        "G1Z-1F100",
+        "G2X10Y0I5J0",
+        "G91G28Z0",
+        "G90",
+        "G0X20Y20",
+    ]
+    .map(String::from)
+    .to_vec();
+    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    let r = resume::build(&lines, &tp, 4, resume::Raise::Machine(-1.0)).unwrap();
+    w.handle_cmd(Cmd::StartJob(r.lines.into()));
+    let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+    assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+}
+
+/// The user moves the machine to reach the collet or lay the plate; a plunge right after the M6 must land where the
+/// program left the bit, not where the user did.
+#[test]
+fn resume_after_tool_change_goes_back_to_the_m6_point() {
+    let (mut w, rx, log) = sim_worker(fast());
+    let job = ["G21G90", "G0X5Y5Z2", "T2M6", "G1Z-0.1F100"];
+    w.handle_cmd(Cmd::StartJob(job.map(String::from).to_vec().into()));
+    run_for(&mut w, Duration::from_millis(500));
+    assert!(rx.try_iter().any(|e| matches!(e, Ev::ToolChange { .. })));
+    w.handle_cmd(Cmd::Send("$J=G91X50Y20F3000".into()));
+    run_for(&mut w, Duration::from_millis(300));
+    w.handle_cmd(Cmd::ResumeJob {
+        raise: "G53 G0 Z-1".into(),
+    });
+    let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+    assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+    let l = log.lock().unwrap();
+    let plunge = l.moves.last().unwrap();
+    assert_eq!(plunge.target, [105.0, 105.0, STOCK_TOP - 0.1], "{:?}", l.lines);
 }
 
 /// After the probe the tool sits a few mm above the stock where the user probed; the next program line is often
