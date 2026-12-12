@@ -180,6 +180,27 @@ fn screen_snapshots() {
         }),
         ("machine-reset-arme", 4, |ui| ui.set_reset_armed(true)),
         ("machine-extinction-armee", 4, |ui| ui.set_power_armed(true)),
+        ("autonivelage", 5, |ui| ui.set_probe_tab(1)),
+        ("surfacage", 6, |_| {}),
+        ("usinage-vide", 2, |_| {}),
+        ("usinage-m6", 2, |ui| {
+            running(ui);
+            ui.set_job_suspended(true);
+            ui.set_state_kind(1);
+            ui.set_tool_change_text("Changement d'outil (T2) à la ligne 120. Coupe la défonceuse à son interrupteur, change la fraise, refais le palpage Z, rallume-la, puis Reprendre.".into());
+        }),
+        ("usinage-avertissement", 2, |ui| {
+            loaded(ui);
+            ui.set_job_warning("X va de -5.000 à 420.000 : la course est de 0 à 400.".into());
+        }),
+        ("tableau-message-refus", 0, |ui| {
+            ui.set_message("Broche en marche : arrête-la d'abord (bouton Arrêt du panneau Broche), puis relance la prise d'origine.".into());
+            ui.set_message_error(true);
+        }),
+        ("verrouille", 2, |ui| {
+            running(ui);
+            ui.set_locked(true);
+        }),
     ];
     for (name, page, setup) in scenes {
         let ui = AppWindow::new().unwrap();

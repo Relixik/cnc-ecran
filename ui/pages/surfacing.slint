@@ -1,8 +1,8 @@
 // Surfaçage : génération du programme.
 
 import { Icons } from "../icons.slint";
-import { Pal } from "../theme.slint";
-import { Btn, Panel, Caption, Field } from "../widgets.slint";
+import { Pal, Type, Space } from "../theme.slint";
+import { Btn, BtnRole, Panel, Caption, Field } from "../widgets.slint";
 
 export component SurfacingPage inherits HorizontalLayout {
     in property <[string]> surf-values;
@@ -11,38 +11,38 @@ export component SurfacingPage inherits HorizontalLayout {
     callback edit(int);
     callback make-surfacing();
 
-    padding: 8px;
-    spacing: 8px;
+    padding: Space.md;
+    spacing: Space.md;
     Panel {
-        title: "Surfaçage — programme généré";
+        title: "Surfaçage";
         icon: Icons.ruler;
         VerticalLayout {
-            padding: 12px;
-            spacing: 10px;
+            padding: Space.lg;
+            spacing: Space.md;
             HorizontalLayout {
-                spacing: 8px;
+                spacing: Space.md;
                 Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Longueur de la zone (X)"; value: root.surf-values[0]; unit: "mm"; clicked => { root.edit(50); } }
                 Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Largeur de la zone (Y)"; value: root.surf-values[1]; unit: "mm"; clicked => { root.edit(51); } }
             }
             HorizontalLayout {
-                spacing: 8px;
+                spacing: Space.md;
                 Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Diamètre de la fraise"; value: root.surf-values[2]; unit: "mm"; clicked => { root.edit(52); } }
                 Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Recouvrement des rangées"; value: root.surf-values[3]; unit: "%"; clicked => { root.edit(53); } }
             }
             HorizontalLayout {
-                spacing: 8px;
+                spacing: Space.md;
                 Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Profondeur totale"; value: root.surf-values[4]; unit: "mm"; clicked => { root.edit(54); } }
                 Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Profondeur par passe"; value: root.surf-values[5]; unit: "mm"; clicked => { root.edit(55); } }
             }
             Field { label: "Avance"; value: root.surf-values[6]; unit: "mm/min"; clicked => { root.edit(56); } }
-            Caption { text: root.surf-summary; color: Pal.text; wrap: word-wrap; }
+            Text { text: root.surf-summary; color: Pal.text; font-size: Type.label; wrap: word-wrap; }
             Rectangle { }
             Btn {
-                height: 60px;
-                text: "CRÉER ET CHARGER LE PROGRAMME";
+                height: Space.stop;
+                text: "Créer et charger le programme";
                 icon: Icons.job;
-                size: 16px;
-                bg: Pal.primary;
+                big: true;
+                role: BtnRole.primary;
                 enabled: !root.job-running;
                 clicked => { root.make-surfacing(); }
             }
@@ -53,14 +53,14 @@ export component SurfacingPage inherits HorizontalLayout {
         title: "Déroulement";
         icon: Icons.info;
         VerticalLayout {
-            padding: 12px;
-            spacing: 6px;
-            Caption { text: "1. Mesure la zone à surfacer et règle les valeurs"; wrap: word-wrap; }
-            Caption { text: "2. CRÉER ET CHARGER : le fichier va dans le dossier gcodes, la vue 3D le montre"; wrap: word-wrap; }
-            Caption { text: "3. Zéro X/Y au coin avant gauche de la zone"; wrap: word-wrap; }
-            Caption { text: "4. Zéro Z sur le point le plus haut de la pièce"; wrap: word-wrap; }
-            Caption { text: "5. DÉMARRER. La fraise plonge hors de la pièce et la dépasse de son rayon + 1 mm de chaque côté en X"; wrap: word-wrap; }
-            Caption { text: "Pour une pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."; color: Pal.text; wrap: word-wrap; }
+            padding: Space.lg;
+            spacing: Space.xs;
+            Caption { text: "1. Mesure la zone à surfacer et règle les valeurs"; }
+            Caption { text: "2. Créer et charger : le fichier va dans le dossier gcodes, la page Usinage montre son parcours"; }
+            Caption { text: "3. Zéro X/Y au coin avant gauche de la zone"; }
+            Caption { text: "4. Zéro Z sur le point le plus haut de la pièce"; }
+            Caption { text: "5. Démarrer (page Usinage). La fraise plonge hors de la pièce et la dépasse de son rayon + 1 mm de chaque côté en X"; }
+            Caption { text: "Pour une pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."; color: Pal.text; }
             Rectangle { }
         }
     }

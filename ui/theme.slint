@@ -1,4 +1,4 @@
-// Palette du thème sombre.
+// Jetons du système de design (DESIGN.md) : couleurs, tailles de texte, espacements, dimensions.
 
 export global Pal {
     out property <color> bg: #121212;
@@ -11,13 +11,59 @@ export global Pal {
     out property <color> text: #e8e8e8;
     out property <color> dim: #9e9e9e;
     out property <color> faint: #616161;
+    // Texte sur un fond plein primary, success, info, error, purple.
+    out property <color> on-color: #ffffff;
     out property <color> primary: #d41216;
-    out property <color> success: #43a047;
+    out property <color> success: #2e7d32;
+    // Texte sur warning : `bg` (le blanc y est illisible).
     out property <color> warning: #fb8c00;
-    out property <color> info: #1e88e5;
-    out property <color> error: #e53935;
+    out property <color> info: #1565c0;
+    out property <color> error: #d32f2f;
     out property <color> purple: #8e24aa;
+    // Teintes claires pour du texte d'état sur fond sombre.
+    out property <color> error-text: #ff8a80;
+    out property <color> success-text: #a5d6a7;
+    out property <color> warning-text: #ffcc80;
+    out property <color> info-text: #90caf9;
+    out property <color> scrim: #000000b0;
     out property <color> ax-x: #ef5350;
     out property <color> ax-y: #66bb6a;
     out property <color> ax-z: #42a5f5;
+    // Parcours (mêmes valeurs que src/job/toolpath.rs et web/view3d.js).
+    out property <color> path-bg: #161616;
+    out property <color> path-rapid: #808080;
+    out property <color> path-done: #ffa726;
+    out property <color> path-cut-low: #1e6fd0;
+    out property <color> path-cut-high: #9ce0ff;
+    out property <color> path-tool: #ffffff;
+}
+
+export global Type {
+    out property <length> caption: 12px;
+    out property <length> label: 13px;
+    out property <length> body: 15px;
+    out property <length> button: 15px;
+    out property <length> button-lg: 17px;
+    out property <length> title: 18px;
+    out property <length> value-md: 24px;
+    out property <length> value-lg: 28px;
+    out property <length> stop: 18px;
+    out property <length> mono: 13px;
+}
+
+export global Space {
+    out property <length> xxs: 2px;
+    out property <length> xs: 4px;
+    out property <length> sm: 6px;
+    out property <length> md: 8px;
+    out property <length> md-lg: 10px;
+    out property <length> lg: 12px;
+    out property <length> xl: 16px;
+    out property <length> radius: 4px;
+    out property <length> target-min: 44px;
+    out property <length> target: 48px;
+    out property <length> stop: 56px;
+    out property <length> panel-header: 44px;
+    out property <length> top-bar: 60px;
+    out property <length> nav-rail: 88px;
 }
