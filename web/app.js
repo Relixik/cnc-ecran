@@ -2,6 +2,11 @@
 // Web interface of the CNC screen: live state (SSE) and actions (POST /api/action).
 
 const $ = (id) => document.getElementById(id);
+// A browser blocking site data throws on any storage access: the page, and its STOP, must work without it.
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch {} },
+};
 const KIND = { idle: 1, run: 2, hold: 3, alarm: 4, moving: 5 };
 // Pill colour per GRBL state, so the pill shows the controller's own state.
 const STATE_COLORS = { Idle: "var(--success)", Run: "var(--info)", Hold: "var(--warning)", Door: "var(--warning)", Jog: "var(--purple)", Home: "var(--purple)", Alarm: "var(--error)", Check: "var(--info)" };
@@ -24,7 +29,8 @@ function toast(text) {
 const num = (text) => parseFloat(String(text).trim().replace(",", "."));
 
 /** Fetches and parses a G-code file in a worker (`gcode.js`), off the page's thread: STOP and Escape stay live.
- * Resolves to `{ ok, tp, duration }`; `duration` only when `withDuration`. */
+ * Resolves to `{ ok, tp, duration }`; `duration` only when `withDuration`. A new request of the same `kind`
+ * cancels the running one, which resolves `{ ok: false, aborted: true }`. */
 const parseFile = (() => {
   const worker = new Worker("/gcode.js");
   const waiting = new Map();
@@ -33,11 +39,11 @@ const parseFile = (() => {
     waiting.get(e.data.id)?.(e.data);
     waiting.delete(e.data.id);
   };
-  return (url, { start, withDuration, rates, accel } = {}) =>
+  return (url, { kind, start, withDuration, rates, accel } = {}) =>
     new Promise((resolve) => {
       const id = ++next;
       waiting.set(id, resolve);
-      worker.postMessage({ id, url, start, withDuration, rates, accel });
+      worker.postMessage({ id, kind, url, start, withDuration, rates, accel });
     });
 })();
 
@@ -56,6 +62,11 @@ async function act(action) {
     return false;
   }
 }
+
+// Wired before anything else can throw; `setupHeader` adds its greying later.
+$("stop").onclick = () => act({ action: "stop" });
+// A file dropped outside the drop zone would make the browser open it in place of the page, STOP included.
+for (const type of ["dragover", "drop"]) document.addEventListener(type, (e) => e.preventDefault());
 
 // Same rules as `actions::check` to grey out buttons; the server stays the judge.
 const can = {
@@ -234,7 +245,7 @@ function drawNotice(s) {
 }
 
 /** Console options, remembered in the browser. */
-const consoleOpts = { hideOk: localStorage.getItem("cnc-console-hide-ok") === "1", follow: localStorage.getItem("cnc-console-follow") !== "0" };
+const consoleOpts = { hideOk: store.get("cnc-console-hide-ok") === "1", follow: store.get("cnc-console-follow") !== "0" };
 function appendConsole(lines) {
   const c = $("console");
   for (const l of lines) {
@@ -259,7 +270,7 @@ function setupConsoleTools() {
     };
     b.onclick = () => {
       consoleOpts[key] = !consoleOpts[key];
-      localStorage.setItem(key === "hideOk" ? "cnc-console-hide-ok" : "cnc-console-follow", consoleOpts[key] ? "1" : "0");
+      store.set(key === "hideOk" ? "cnc-console-hide-ok" : "cnc-console-follow", consoleOpts[key] ? "1" : "0");
       draw();
     };
     draw();
@@ -276,19 +287,52 @@ function setupConsoleTools() {
 
 // Kept across reloads of this tab: the server swaps this tab's old stream instead of evicting another browser.
 // (crypto.randomUUID needs HTTPS.)
-const pageId = (sessionStorage.cncPage ||= Math.random().toString(36).slice(2));
+const pageId = (() => {
+  try {
+    return (sessionStorage.cncPage ||= Math.random().toString(36).slice(2));
+  } catch {
+    return "";
+  }
+})();
+// One per page load: EventSource reconnects by itself with the same URL, and the server drops that load's dead stream.
+const loadId = Math.random().toString(36).slice(2);
 
 function connectEvents() {
-  const es = new EventSource(`/api/events?page=${pageId}`);
-  es.addEventListener("state", (e) => render(JSON.parse(e.data)));
-  es.addEventListener("console", (e) => appendConsole(JSON.parse(e.data)));
+  const es = new EventSource(`/api/events?page=${pageId}&inst=${loadId}`);
+  // The server pings every 5 s: a stream silent for 15 s is dead without the browser knowing (CB1 power cut, Wi-Fi
+  // gone), and the page would keep showing a stale state.
+  let quiet;
+  const retry = (ms) => {
+    clearTimeout(quiet);
+    es.close();
+    setTimeout(connectEvents, ms);
+  };
+  const alive = () => {
+    clearTimeout(quiet);
+    quiet = setTimeout(() => {
+      $("lost").hidden = false;
+      retry(0);
+    }, 15000);
+  };
+  alive();
+  es.addEventListener("ping", alive);
+  es.addEventListener("state", (e) => {
+    alive();
+    render(JSON.parse(e.data));
+  });
+  es.addEventListener("console", (e) => {
+    alive();
+    appendConsole(JSON.parse(e.data));
+  });
   // Every stream starts with the server's last 500 console lines.
   es.onopen = () => {
+    alive();
     $("lost").hidden = true;
     $("console").replaceChildren();
   };
   // A fifth browser took this page's place: no automatic retry, or the pages would evict each other in turn.
   es.addEventListener("evicted", () => {
+    clearTimeout(quiet);
     es.close();
     $("lost").textContent = "Page remplacée par un autre navigateur (4 au plus) : recharge-la pour reprendre la main.";
     $("lost").hidden = false;
@@ -296,7 +340,7 @@ function connectEvents() {
   es.onerror = () => {
     $("lost").hidden = false;
     // EventSource gives up for good on an HTTP error (503 past the stream thread cap).
-    if (es.readyState === EventSource.CLOSED) setTimeout(connectEvents, 3000);
+    if (es.readyState === EventSource.CLOSED) retry(3000);
   };
 }
 
@@ -366,7 +410,7 @@ const SORTS = {
 const metaKey = (root, rel, e) => `cnc-meta:${root}:${rel}:${e.size}:${e.modified}:${snap.rates}:${snap.accel}`;
 function metaCached(root, rel, e) {
   try {
-    return JSON.parse(localStorage.getItem(metaKey(root, rel, e))) || {};
+    return JSON.parse(store.get(metaKey(root, rel, e))) || {};
   } catch {
     return {};
   }
@@ -421,11 +465,13 @@ function fileBrowser(root) {
     try {
       for (let e; (e = st.entries.find((x) => !x.dir && x.dims === undefined)); ) {
         const rel = join(e.name);
-        const { ok, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { withDuration: true, rates: snap?.rates, accel: snap?.accel });
+        const { ok, aborted, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { kind: "meta", withDuration: true, rates: snap?.rates, accel: snap?.accel });
+        // The other explorer took the worker's slot: this list resumes at its next display.
+        if (aborted) return;
         const m = ok && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration } : { dims: null, duration: null };
         Object.assign(e, m);
         // A failed read (Wi-Fi lost) is not « no move »: retried at the next listing.
-        if (ok) localStorage.setItem(metaKey(root, rel, e), JSON.stringify(m));
+        if (ok) store.set(metaKey(root, rel, e), JSON.stringify(m));
         draw();
       }
     } finally {
@@ -625,11 +671,11 @@ function panel(title, ...children) {
 /** Keeps a <details> panel open or folded as the user left it. */
 function remember(details, title, openByDefault) {
   const key = `cnc-open:${title}`;
-  const saved = localStorage.getItem(key);
+  const saved = store.get(key);
   details.open = saved === null ? openByDefault : saved === "1";
   details.addEventListener("toggle", () => {
     if (details.dataset.quiet) delete details.dataset.quiet;
-    else localStorage.setItem(key, details.open ? "1" : "0");
+    else store.set(key, details.open ? "1" : "0");
   });
   return details;
 }
@@ -748,7 +794,8 @@ const KEYS = { ArrowLeft: [-1, 0, 0], ArrowRight: [1, 0, 0], ArrowUp: [0, 1, 0],
 // sends no status: the state is the last one read, the homing flag says it moves.
 const moving = (s) => s.connected && (s.homing || s.job_running || [KIND.run, KIND.moving, KIND.hold].includes(s.state_kind));
 // An action sent less than a second ago may already move while the state still says Idle.
-const mayMove = () => !!snap && (moving(snap) || (snap.connected && performance.now() - lastAct < 1000));
+// Stream lost: the state shown is stale, the machine may be moving.
+const mayMove = () => !!snap && (moving(snap) || !$("lost").hidden || (snap.connected && performance.now() - lastAct < 1000));
 let spaceTaken = false;
 // A clicked button keeps the focus: Enter would run it again (a macro, a zero, a move). Keyboard clicks (detail 0)
 // keep it for keyboard navigation.
@@ -1129,7 +1176,7 @@ function setupControls() {
   const input = document.createElement("input");
   input.placeholder = "G-code…";
   input.title = "Entrée : envoyer. ↑ / ↓ : commandes précédentes.";
-  const hist = { lines: JSON.parse(localStorage.getItem("cnc-mdi-history") || "[]"), at: 0 };
+  const hist = { lines: JSON.parse(store.get("cnc-mdi-history") || "[]"), at: 0 };
   hist.at = hist.lines.length;
   input.onkeydown = async (e) => {
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
@@ -1141,7 +1188,7 @@ function setupControls() {
     const line = input.value.trim();
     if (e.key !== "Enter" || !line || !(await act({ action: "mdi", line }))) return;
     if (hist.lines.at(-1) !== line) hist.lines = [...hist.lines, line].slice(-50);
-    localStorage.setItem("cnc-mdi-history", JSON.stringify(hist.lines));
+    store.set("cnc-mdi-history", JSON.stringify(hist.lines));
     hist.at = hist.lines.length;
     input.value = "";
   };
@@ -1161,7 +1208,7 @@ const viewState = { jobId: -1, preview: null, seq: 0 };
  * request is drawn: a big file answering late must not replace the program asked for after it. */
 async function loadInto(url, start) {
   const n = ++viewState.seq;
-  const { ok, tp } = await parseFile(url, { start });
+  const { ok, tp } = await parseFile(url, { kind: "view", start });
   if (n !== viewState.seq) return;
   if (!ok) return toast("Parcours illisible");
   view.load(tp);

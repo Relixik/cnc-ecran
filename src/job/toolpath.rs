@@ -31,12 +31,16 @@ impl Toolpath {
         self.segs.is_empty()
     }
 
-    /// Bornes X/Y (min, max) des trajets de coupe (sous Z0), arcs compris par leurs segments.
+    /// Bornes X/Y (min, max) des trajets de coupe (sous Z0), arcs compris par leurs segments. Un segment qui
+    /// traverse Z0 (plongée ou dégagement en diagonale) ne compte que jusqu'à son passage à Z0.
     pub fn cut_bounds(&self) -> Option<([f64; 2], [f64; 2])> {
         let mut b: Option<([f64; 2], [f64; 2])> = None;
         for s in self.segs.iter().filter(|s| s.a[2] < 0.0 || s.b[2] < 0.0) {
-            for p in [s.a, s.b] {
-                let p = [f64::from(p[0]), f64::from(p[1])];
+            for (p, q) in [(s.a, s.b), (s.b, s.a)] {
+                let p = p.map(f64::from);
+                let q = q.map(f64::from);
+                let t = if p[2] < 0.0 { 0.0 } else { p[2] / (p[2] - q[2]) };
+                let p = [p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])];
                 let (lo, hi) = b.get_or_insert((p, p));
                 for k in 0..2 {
                     lo[k] = lo[k].min(p[k]);
@@ -503,9 +507,6 @@ impl Canvas {
         let lim = if steep { h } else { w };
         let xs = x0.round().max(-1.0) as i32;
         let xe = x1.round().min(lim) as i32;
-        if xe - xs > 20000 {
-            return;
-        }
         let mut put = |a: i32, b: i32, v: f32| {
             if steep {
                 self.plot(b, a, c, v * alpha)
@@ -696,6 +697,9 @@ mod tests {
         ]);
         assert_eq!(t.cut_bounds(), Some(([10.0, 10.0], [30.0, 20.0])));
         assert_eq!(tp(&["G0Z5", "X10"]).cut_bounds(), None);
+        // Entrée et sortie en diagonale : seule la partie sous Z0 compte.
+        let t = tp(&["G0X0Y0Z1", "G1X10Y10Z-1F100", "X30", "G0X90Y90Z3"]);
+        assert_eq!(t.cut_bounds(), Some(([5.0, 5.0], [45.0, 30.0])));
         let (lo, hi) = tp(&["G0X20Y20Z1", "G1Z-1F100", "G2X20Y20I5J0"]).cut_bounds().unwrap();
         for (got, want) in lo.into_iter().chain(hi).zip([20.0, 15.0, 30.0, 25.0]) {
             assert!((got - want).abs() < 0.05, "{lo:?} {hi:?}");

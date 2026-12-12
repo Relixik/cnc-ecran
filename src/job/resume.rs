@@ -6,7 +6,7 @@
 
 use crate::job::gcode::{Modal, Tracker, code, g_word, is_motion, machine_moves, non_modal_axes, words};
 use crate::job::toolpath::Toolpath;
-use crate::machine::grbl::{LINE_MAX, clean_gcode_line};
+use crate::machine::grbl::LINE_MAX;
 
 pub struct Resume {
     pub lines: Vec<String>,
@@ -114,7 +114,8 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Result<
         })
         .unwrap_or(n);
     // Le G2/G3 rendu allonge la ligne : au-delà de ce que GRBL lit, elle serait refusée fraise dans la matière.
-    if clean_gcode_line(&with_motion(&lines[first_move], &modal)).is_some_and(|l| l.len() > LINE_MAX) {
+    // Lignes déjà nettoyées au chargement (et lignes nivelées construites à partir d'elles).
+    if with_motion(&lines[first_move], &modal).len() > LINE_MAX {
         return Err("ligne d'arc trop longue une fois complétée de son G2/G3".into());
     }
     out.push(modal.restore_line(&lines[first_move]));

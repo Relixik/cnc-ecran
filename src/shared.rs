@@ -54,8 +54,9 @@ pub struct Snapshot {
     pub job_running: bool,
     /// A `$H` is running: GRBL sends no status meanwhile, the state stays the last one read.
     pub homing: bool,
-    /// The machine may be moving (`actions::moving`): the deploy script does not restart the app then.
-    pub moving: bool,
+    /// The app refuses to close the serial port now (job, move, router on the relay): the deploy script does not
+    /// restart it then either.
+    pub closing_refused: bool,
     pub job_suspended: bool,
     pub tool_change_text: String,
     pub job_warning: String,

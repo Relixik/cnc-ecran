@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::job::toolpath;
+use crate::job::toolpath::{self, Toolpath};
 use crate::leveling::heightmap::{self, DEPTH, Grid, HOP, LEVEL_LIMIT, Map, SAFE, SPREAD_WARN, TOUCHES};
 use crate::leveling::level::{self, Leveled};
 use crate::settings::{self, fmt_num};
@@ -305,7 +305,9 @@ pub fn finish(a: &mut App, end: Result<(), String>) -> (String, bool) {
 }
 
 /// The loaded program corrected by the map, checked against the machine travel.
-pub fn leveled(a: &App, lines: &[String]) -> Result<Leveled, String> {
+/// The leveled program and its path (numbered by leveled line), once its travel is checked. The leveled program
+/// holds up to ten times more lines: it is walked once.
+pub fn leveled(a: &App, lines: &[String]) -> Result<(Leveled, Toolpath), String> {
     let map = valid_map(a).ok_or(
         "Autonivelage : la carte a été faite avec une autre origine X/Y. Refais la grille ou désactive l'autonivelage",
     )?;
@@ -316,7 +318,7 @@ pub fn leveled(a: &App, lines: &[String]) -> Result<Leveled, String> {
     if !problem.is_empty() {
         return Err(problem);
     }
-    Ok(lv)
+    Ok((lv, tp))
 }
 
 /// Texts of the autoleveling panel: zone, map, map state (0 none, 1 ok, 2 warning, 3 not usable), probing.

@@ -8,7 +8,6 @@ use slint::Model;
 use super::autolevel;
 use crate::AppWindow;
 use crate::actions::{self, Action, Gate, Goto, Origin};
-use crate::job::toolpath;
 use crate::job::{files, gcode, resume};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, JobLines, rt};
@@ -58,6 +57,7 @@ pub(super) fn gate(ui: &AppWindow, a: &App) -> Gate {
         homing_off: a.grbl_settings.get(&22).is_some_and(|v| v.trim() == "0"),
         map_valid: autolevel::valid_map(a).is_some(),
         origin_settling: origin_settling(a, Instant::now()),
+        spindle_on: a.settings.spindle_relay && ui.get_spindle_running(),
     }
 }
 
@@ -264,7 +264,9 @@ pub(super) fn zero_line(a: &App, x: bool, y: bool, z: bool) -> Result<(String, f
 
 /// Ligne de jog de `dist` mm dans la direction `dir`, coupée à la course quand elle est connue.
 pub(super) fn jog_line(a: &mut App, dir: [i8; 3], dist: f64, feed: f64) -> Result<String, String> {
-    if a.jog_cancel.is_some() {
+    // Un jog part du dernier rapport ou de la cible du jog d'avant, jamais d'où une ligne manuelle encore en vol
+    // (aller à, macro, console) laissera la machine.
+    if a.jog_cancel.is_some() || a.manual_in_link || motion_recent(a, Instant::now()) {
         return Err(JOG_SETTLING.into());
     }
     // La coupe à la course lirait les pouces comme des mm.
@@ -628,8 +630,8 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             let mut level_tp = None;
             let job = match &a.job {
                 Some((_, lines)) if a.level_on => {
-                    let lv = autolevel::leveled(a, lines)?;
-                    level_tp = Some(lv.toolpath(a.wpos.unwrap_or_default()));
+                    let (lv, tp) = autolevel::leveled(a, lines)?;
+                    level_tp = Some(lv.track(tp));
                     if lv.outside > 0 {
                         note = Some(format!(
                             "Autonivelage : {} lignes hors de la carte, hauteur du bord utilisée",
@@ -658,7 +660,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             };
         }
         Action::ResumeAt { line, .. } => {
-            let n = line + 1;
+            let n = line.saturating_add(1);
             let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0);
             if n < 2 || n > total {
                 return Err(format!("Ligne à choisir entre 2 et {total}"));
@@ -667,14 +669,12 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err("Aucun programme chargé".into());
             };
             // Autonivelage : la reprise part du programme corrigé, à sa première ligne issue de la ligne choisie.
-            let lv = if a.level_on {
-                Some(autolevel::leveled(a, lines)?)
+            let (lv, tp_lv) = if a.level_on {
+                let (l, t) = autolevel::leveled(a, lines)?;
+                (Some(l), Some(t))
             } else {
-                None
+                (None, None)
             };
-            let tp_lv = lv
-                .as_ref()
-                .map(|l| toolpath::parse_from(&l.lines, a.wpos.unwrap_or_default()));
             let (prog, tp) = match (&lv, &tp_lv) {
                 (Some(l), Some(t)) => (&l.lines, t),
                 _ => (lines, &a.tp),
@@ -695,7 +695,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 None => (at as u32..prog.len() as u32).collect(),
             };
             let source = std::iter::repeat_n(link::ADDED, r.preamble).chain(after).collect();
-            a.level_tp = lv.as_ref().map(|l| l.toolpath(a.wpos.unwrap_or_default()));
+            a.level_tp = lv.as_ref().zip(tp_lv).map(|(l, t)| l.track(t));
             a.job_first = line;
             a.sent_line = line;
             let _ = tx.send(Cmd::StartJob(JobLines { lines: r.lines, source }));

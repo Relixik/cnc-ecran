@@ -48,21 +48,22 @@ S systemctl daemon-reload
 S systemctl disable --now cncjs.service
 S systemctl enable cnc-ecran.service
 # Second contrôle sur place : la session SSH a pris quelques secondes depuis celui du PC. Sans les guillemets (cf. \042).
-if curl -s -m 5 http://localhost/api/state | grep -Eq '(job_running|moving|homing).:true|state_kind.:[25][,}]'; then
-  echo 'machine en mouvement : redémarrage annulé, le nouveau programme sera pris au prochain démarrage' >&2; exit 3
+# `closing_refused` est la règle de l'appli ; les autres champs couvrent un écran plus ancien.
+if curl -s -m 5 http://localhost/api/state | grep -Eq '(closing_refused|job_running|moving|homing).:true|state_kind.:[25][,}]'; then
+  echo 'machine en mouvement ou broche en marche : redémarrage annulé, le nouveau programme sera pris au prochain démarrage' >&2; exit 3
 fi
 S systemctl restart cnc-ecran.service
 sleep 2; systemctl is-active cnc-ecran
 "@ -replace "`r", ""
-# Juste avant le redémarrage : il couperait la liaison, plus de STOP pour un usinage, un jog ou un $H en cours, et la
-# défonceuse, sans relais, continuerait de tourner.
+# Juste avant le redémarrage : il couperait la liaison, plus de STOP pour un usinage, un jog ou un $H en cours, ni pour
+# la défonceuse sur le relais. L'appli refuse alors elle-même de fermer le port : `closing_refused`.
 try { $etat = Invoke-RestMethod -TimeoutSec 5 "http://${Ip}/api/state" } catch { $etat = $null }
 if (-not $etat -and -not $Force) {
     throw "état de l'écran illisible sur http://${Ip} : déploiement annulé (relancer avec -Force si l'appli est arrêtée)"
 }
-# `homing` et `state_kind` couvrent un écran d'avant le champ `moving`.
-if ($etat -and ($etat.job_running -or $etat.moving -or $etat.homing -or $etat.state_kind -in 2, 5)) {
-    throw "machine en mouvement sur le CB1 : déploiement annulé, relancer avec -SansCompiler une fois la machine arrêtée"
+# Les autres champs couvrent un écran d'avant `closing_refused` (`homing` et `state_kind` : d'avant `moving`).
+if ($etat -and ($etat.closing_refused -or $etat.job_running -or $etat.moving -or $etat.homing -or $etat.state_kind -in 2, 5)) {
+    throw "machine en mouvement ou broche en marche sur le CB1 : déploiement annulé, relancer avec -SansCompiler une fois tout arrêté"
 }
 plink @ssh -ssh "${User}@${Ip}" $distant
 if ($LASTEXITCODE -ne 0) { throw "échec de l'installation sur le CB1 (code $LASTEXITCODE)" }

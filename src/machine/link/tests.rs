@@ -1383,6 +1383,30 @@ fn board_found_running_is_reset_once_at_rest() {
     assert!(port.sent.lock().unwrap().contains(&rt::RESET));
 }
 
+/// Door:0 (closed, waiting for a resume) and Door:1 (open, parked) are at rest: a board found there is reset like at
+/// Idle, or the link waits for a welcome that never comes, and a STOP waits its 5 s fallback.
+#[test]
+fn board_found_at_the_door_is_reset() {
+    for door in ["Door:0", "Door:1"] {
+        let (tx, _rx) = mpsc::channel();
+        let mut w = Worker::new(tx);
+        let port = ScriptPort::default();
+        w.attach(Box::new(port.clone()), "test");
+        port.answer(&format!("<{door}|MPos:0.000,0.000,0.000|FS:0,0>\r\n"));
+        w.pump().unwrap();
+        assert!(port.sent.lock().unwrap().contains(&rt::RESET), "{door}: not reset");
+    }
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    w.stopping = w.stopping.map(|t| t - Duration::from_millis(200));
+    port.answer("<Door:1|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(
+        port.sent.lock().unwrap().contains(&rt::RESET),
+        "STOP waits at an open door"
+    );
+}
+
 /// A link lost mid-job cannot send its hold through a dead port: a board that does not reset on port open still
 /// runs its buffered blocks, or a jog whose release was lost. The link holds it on connect, before anything else;
 /// `!` does nothing in Alarm, Check or `$H`, and a board at rest goes to Hold:0, which the reset then clears.

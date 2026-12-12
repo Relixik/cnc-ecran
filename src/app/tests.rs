@@ -1345,6 +1345,36 @@ fn pause_fires_on_the_press() {
     );
 }
 
+/// GRBL says Idle during a G4, and the app puts G4 P3 before every return to the cut (surfacing, resume, M6): the
+/// operator must still be able to hold the job there.
+#[test]
+fn pause_works_during_a_job_dwell() {
+    use crate::machine::link::Cmd;
+    let ui = crate::testutil::window();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut a = App::new(tx, Rc::new(VecModel::default()));
+    a.connected = true;
+    a.state = "Idle".into();
+    a.job_running = true;
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_connected(true);
+    ui.set_job_running(true);
+    ui.set_state_kind(1);
+    press(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        rx.try_iter().any(|c| matches!(c, Cmd::Pause)),
+        "PAUSE greyed during a dwell"
+    );
+    // Same for a dwell in a macro, or a move still reported Idle: GRBL takes `!` in any state.
+    ui.set_job_running(false);
+    press(&ui, 1024.0 - 196.0, 30.0);
+    assert!(
+        rx.try_iter().any(|c| matches!(c, Cmd::Pause)),
+        "PAUSE greyed outside a job"
+    );
+}
+
 /// Power-off and restart close the port: while the machine moves, nothing could stop it any more.
 #[test]
 fn power_off_waits_for_the_machine_to_stop() {
@@ -1405,17 +1435,26 @@ fn the_web_knows_a_homing_is_running() {
     let ui = crate::testutil::window();
     let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
     a.homing = true;
-    let panel = super::autolevel::Panel {
+    let panel = || super::autolevel::Panel {
         zone: String::new(),
         map: String::new(),
         kind: 0,
         run: String::new(),
     };
-    super::publish::publish(&ui, &a, panel, String::new());
+    super::publish::publish(&ui, &a, panel(), String::new());
     let json = serde_json::to_value(&a.shared.lock().unwrap().snap).unwrap();
     assert_eq!(json["homing"], true);
-    // The guards' own rule, for the deploy script: it must not restart the app while the machine moves.
-    assert_eq!(json["moving"], true);
+    // The app's own closing rule, for the deploy script: no restart while the machine moves.
+    assert_eq!(json["closing_refused"], true);
+    // Nor while the router runs on the relay; once the port is gone, nothing is left to refuse.
+    a.homing = false;
+    a.settings.spindle_relay = true;
+    ui.set_spindle_running(true);
+    super::publish::publish(&ui, &a, panel(), String::new());
+    assert!(a.shared.lock().unwrap().snap.closing_refused);
+    a.connected = false;
+    super::publish::publish(&ui, &a, panel(), String::new());
+    assert!(!a.shared.lock().unwrap().snap.closing_refused);
 }
 
 /// The screen locks itself for the job; the M6 banner needs it unlocked, so resuming locks it again.
@@ -1652,4 +1691,62 @@ fn job_started_does_not_walk_the_program_again() {
     a.job = Some(("t.nc".into(), vec!["G0X1".into()]));
     super::events::on_event(&ui, &mut a, Ev::JobStarted(1));
     assert!(a.tp.segs.is_empty(), "toolpath walked again at JobStarted");
+}
+
+/// A step jog starts from the last report, or from the previous jog's target: never from where a macro, a goto or a
+/// console line still in the link will leave the machine. GRBL would take it once that line's dwell or M5 ends.
+#[test]
+fn a_step_jog_waits_for_a_manual_move() {
+    use crate::actions::Origin;
+    use crate::machine::link::{Cmd, Ev};
+    let ui = crate::testutil::window();
+    let jog = || Action::Jog {
+        dx: 0,
+        dy: 0,
+        dz: -1,
+        step: 10.0,
+        feed: 500.0,
+    };
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.tx = tx;
+    super::events::on_event(&ui, &mut a, Ev::ManualQueued(true));
+    assert!(super::perform::perform(&ui, &mut a, jog(), Origin::Screen).is_err());
+    assert!(
+        !rx.try_iter().any(|c| matches!(c, Cmd::Send(_))),
+        "jog sent behind a manual line"
+    );
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let goto = Action::Goto { to: Goto::ZTop };
+    assert_eq!(super::perform::perform(&ui, &mut a, goto, Origin::Screen), Ok(()));
+    assert!(super::perform::perform(&ui, &mut a, jog(), Origin::Screen).is_err());
+}
+
+/// Power-off and restart close the port too: not with the router running on its relay.
+#[test]
+fn power_off_waits_for_the_spindle_to_stop() {
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.settings.spindle_relay = true;
+    let app = Rc::new(std::cell::RefCell::new(a));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.set_spindle_running(true);
+    ui.set_message("".into());
+    ui.invoke_power_off();
+    assert_eq!(ui.get_message(), actions::SPINDLE_BEFORE_CLOSING);
+}
+
+/// The line comes straight from the web's JSON: an absurd one is refused, not a debug overflow panic.
+#[test]
+fn resume_at_takes_any_line() {
+    use crate::actions::Origin;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    a.job = Some(("t.nc".into(), vec!["G0X1".into(), "G1X2F100".into()]));
+    ui.set_job_loaded(true);
+    let r = Action::ResumeAt {
+        line: usize::MAX,
+        load: a.load_id,
+    };
+    assert!(super::perform::perform(&ui, &mut a, r, Origin::Web).is_err());
 }

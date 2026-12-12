@@ -773,6 +773,9 @@ fn a_startup_line_runs_and_is_stored() {
     let mut s = idle(SimOptions::default());
     s.write_all(b"$N0=G1X5\n").unwrap();
     assert!(drain(&mut s).contains("error:22"), "no feed");
+    // `gc_execute_line` checks it: a `$` command is no G-code (error:1), it is neither run nor stored.
+    s.write_all(b"$N0=$H\n").unwrap();
+    assert!(drain(&mut s).contains("error:1"), "$H run as a startup line");
     // `$N` is refused while the machine moves (error:8): a line that does not move is read back at once.
     s.write_all(b"$N1=G90\n$N\n").unwrap();
     assert!(drain(&mut s).contains("$N1=G90"));
@@ -781,4 +784,24 @@ fn a_startup_line_runs_and_is_stored() {
     std::thread::sleep(Duration::from_millis(250));
     s.write_all(b"?").unwrap();
     assert!(!drain(&mut s).contains("MPos:0.000,"), "the startup line did not move");
+}
+
+/// GRBL syncs a spindle command only when the spindle state changes (`spindle_sync`): an M3 repeated while it runs
+/// does not stop the motion, a new S while it runs does.
+#[test]
+fn only_a_spindle_change_waits_for_the_moves() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"M3S1000\nG1X100F100\nM3\nG1X0\n").unwrap();
+    let mut out = drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"$G\n").unwrap();
+    out += &drain(&mut s);
+    assert!(out.matches("ok").count() >= 4, "a repeated M3 waited: {out}");
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"M3S1000\nG1X100F100\nS5000\n").unwrap();
+    let mut out = drain(&mut s);
+    std::thread::sleep(Duration::from_millis(250));
+    s.write_all(b"?").unwrap();
+    out += &drain(&mut s);
+    assert!(out.contains(",1000>") || out.contains(",1000|"), "{out}");
 }

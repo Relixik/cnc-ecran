@@ -143,6 +143,8 @@ pub struct Sim {
     spindle: f64,
     /// Broche modale : 3, 4, ou 5 (arrêtée).
     spindle_mode: u8,
+    /// Arrosage modal : 7, 8, ou 9 (coupé).
+    coolant: u8,
     ov_feed: u32,
     ov_rapid: u32,
     ov_spindle: u32,
@@ -201,6 +203,7 @@ impl Sim {
             feed: 0.0,
             spindle: 0.0,
             spindle_mode: 5,
+            coolant: 9,
             ov_feed: 100,
             ov_rapid: 100,
             ov_spindle: 100,
@@ -429,6 +432,7 @@ impl Sim {
         self.planned = self.pos;
         self.spindle = 0.0;
         self.spindle_mode = 5;
+        self.coolant = 9;
         self.absolute = true;
         self.inches = false;
         self.motion = 0;
@@ -582,6 +586,7 @@ impl Sim {
             self.feed,
             self.spindle,
             self.spindle_mode,
+            self.coolant,
         );
         if let Err(e) = self.block(raw) {
             if e != u32::MAX {
@@ -592,6 +597,7 @@ impl Sim {
                     self.feed,
                     self.spindle,
                     self.spindle_mode,
+                    self.coolant,
                 ) = modes;
             }
             return Err(e);
@@ -600,6 +606,7 @@ impl Sim {
             self.motion = 10;
             self.absolute = true;
             self.spindle_mode = 5;
+            self.coolant = 9;
             (self.ov_feed, self.ov_rapid, self.ov_spindle) = (100, 100, 100);
             self.ov_count = 0;
             self.say("[MSG:Pgm End]");
@@ -624,13 +631,35 @@ impl Sim {
     }
 
     /// La ligne en tête ne peut pas être lue : file pleine (`mc_line`), ou une ligne qui vide d'abord la file
-    /// (`protocol_buffer_synchronize` : M2/M30, broche, G4). Pendant un jog, elle est lue et refusée (error:9).
+    /// (`protocol_buffer_synchronize`). Pendant un jog, elle est lue et refusée (error:9).
     fn line_waits(&self) -> bool {
         let Some(next) = self.lines.front() else {
             return false;
         };
-        self.moves.len() >= PLANNER
-            || (!self.moves.is_empty() && !self.jogging() && Self::has_code(next, &[20, 30, 40, 50, 300], &[40]))
+        self.moves.len() >= PLANNER || (!self.moves.is_empty() && !self.jogging() && self.syncs(next))
+    }
+
+    /// Comme `gcode.c` : M2/M30 et G4 vident toujours la file ; la broche (`spindle_sync`) et l'arrosage
+    /// (`coolant_sync`) seulement quand leur état change, vitesse comprise broche en marche.
+    fn syncs(&self, raw: &str) -> bool {
+        let Some(l) = clean_gcode_line(raw).filter(|l| !l.starts_with('$')) else {
+            return false;
+        };
+        let w = Self::words(&l);
+        let m = |n: i32| w.iter().any(|&(c, v)| c == 'M' && code(v) == n);
+        if m(20) || m(300) || w.iter().any(|&(c, v)| c == 'G' && code(v) == 40) {
+            return true;
+        }
+        let last = |codes: [i32; 3], now: u8| codes.into_iter().rev().find(|&n| m(n)).map_or(now, |n| (n / 10) as u8);
+        let mode = last([30, 40, 50], self.spindle_mode);
+        let speed = w
+            .iter()
+            .rev()
+            .find(|&&(c, _)| c == 'S')
+            .map_or(self.spindle, |&(_, v)| v);
+        mode != self.spindle_mode
+            || (mode != 5 && speed != self.spindle)
+            || last([70, 80, 90], self.coolant) != self.coolant
     }
 
     fn block(&mut self, raw: &str) -> Result<(), u32> {
@@ -692,6 +721,9 @@ impl Sim {
                 ('M', 40) => self.spindle_mode = 4,
                 // M2 et M30 arrêtent la broche comme M5.
                 ('M', 50 | 20 | 300) => self.spindle_mode = 5,
+                ('M', 70) => self.coolant = 7,
+                ('M', 80) => self.coolant = 8,
+                ('M', 90) => self.coolant = 9,
                 ('F', _) => self.feed = v * scale,
                 ('S', _) => self.spindle = v,
                 _ => {}
@@ -893,11 +925,12 @@ impl Sim {
                 self.say("[OPT:VZH,15,128]");
             }
             "G" => self.say(&format!(
-                "[GC:G{} G54 G17 G{} G{} G94 M{} M9 T0 F{} S{}]",
+                "[GC:G{} G54 G17 G{} G{} G94 M{} M{} T0 F{} S{}]",
                 self.motion as f64 / 10.0,
                 if self.inches { 20 } else { 21 },
                 if self.absolute { 90 } else { 91 },
                 self.spindle_mode,
+                self.coolant,
                 self.feed,
                 self.spindle
             )),
@@ -910,6 +943,10 @@ impl Sim {
             r if r.starts_with('N') && r.contains('=') => {
                 let (n, line) = r[1..].split_once('=').unwrap_or_default();
                 let i = n.parse::<usize>().ok().filter(|&i| i < 2).ok_or(3u32)?;
+                // `gc_execute_line` ne lit que du G-code : une commande `$` n'a pas de lettre en tête (error:1).
+                if line.starts_with('$') {
+                    return Err(1);
+                }
                 self.exec(line)?;
                 self.startup[i] = line.to_string();
             }

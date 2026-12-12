@@ -223,6 +223,8 @@ pub struct Gate {
     pub map_valid: bool,
     /// A line that may move the work origin left less than a report ago: the offset checked is maybe the old one.
     pub origin_settling: bool,
+    /// The router runs on GRBL's spindle output (relay and M3/M4).
+    pub spindle_on: bool,
 }
 
 /// A browser holding a continuous-jog button renews it every 250 ms; past this, the jog is cancelled.
@@ -285,6 +287,8 @@ pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
 pub const DISCONNECT_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP d'abord. Une fois déconnecté, plus rien n'arrêterait le déplacement";
+pub const SPINDLE_BEFORE_CLOSING: &str =
+    "Broche en marche : arrête-la d'abord. Une fois déconnecté, plus rien ne l'arrêterait";
 
 /// The machine may be moving: closing the port now leaves nothing to stop it. During `$H`, the state is the last one
 /// read.
@@ -511,6 +515,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         // Port fermé, plus de STOP : GRBL finirait le déplacement seul. Pendant `$H`, l'état reste le dernier lu.
         Disconnect | Connect { .. } if moving(g) => Err(DISCONNECT_WHILE_MOVING.into()),
+        Disconnect | Connect { .. } if g.connected && g.spindle_on => Err(SPINDLE_BEFORE_CLOSING.into()),
         Connect { .. } => ok(!g.job_running),
         Disconnect | Reset => ok(g.connected && !g.job_running),
         Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),

@@ -1003,3 +1003,16 @@ fn label_takes_any_index() {
     };
     assert!(label(&r).starts_with("reprise"));
 }
+
+/// With a relay, the router runs on GRBL's M3: once the port is closed, nothing on the screen could stop it.
+#[test]
+fn check_disconnect_refused_while_the_spindle_runs() {
+    let g = Gate {
+        spindle_on: true,
+        ..idle()
+    };
+    assert_eq!(check(&Action::Disconnect, &g).unwrap_err(), SPINDLE_BEFORE_CLOSING);
+    let connect = Action::Connect { port: "COM3".into() };
+    assert_eq!(check(&connect, &g).unwrap_err(), SPINDLE_BEFORE_CLOSING);
+    assert!(check(&Action::SpindleOff, &g).is_ok());
+}

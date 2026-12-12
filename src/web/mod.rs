@@ -492,35 +492,39 @@ fn run_action_with(req: Request, ctx: &Ctx, action: Action, resume_line: Option<
 /// until TCP gives up, about 15 minutes: a new browser takes the oldest stream's place instead of being refused.
 #[derive(Default)]
 struct SseSlots {
-    /// Stream id and the page id the browser sent (empty: unknown).
-    live: VecDeque<(u64, String)>,
+    /// Stream id, and the tab and page-load ids the browser sent (empty: unknown).
+    live: VecDeque<(u64, String, String)>,
     next: u64,
     threads: usize,
 }
 
 impl SseSlots {
-    /// A new stream's id for `page`. When all places are taken, it evicts that page's previous stream (a reload, or
-    /// a duplicated tab, which shares the id), else the oldest one; `None` past `SSE_THREADS_MAX`.
-    fn open(&mut self, page: &str) -> Option<u64> {
+    /// A new stream's id for tab `page`, page load `inst`. The same load reconnecting (EventSource after a network
+    /// drop) replaces its dead stream at once. When all places are taken, it evicts that tab's previous stream (a
+    /// reload, or a duplicated tab, which shares the tab id), else the oldest one; `None` past `SSE_THREADS_MAX`.
+    fn open(&mut self, page: &str, inst: &str) -> Option<u64> {
         if self.threads >= SSE_THREADS_MAX {
             return None;
         }
+        if !inst.is_empty() {
+            self.live.retain(|(_, _, i)| i != inst);
+        }
         if self.live.len() >= SSE_MAX {
-            let own = self.live.iter().position(|(_, p)| !page.is_empty() && p == page);
+            let own = self.live.iter().position(|(_, p, _)| !page.is_empty() && p == page);
             self.live.remove(own.unwrap_or(0));
         }
         self.next += 1;
-        self.live.push_back((self.next, page.to_string()));
+        self.live.push_back((self.next, page.to_string(), inst.to_string()));
         self.threads += 1;
         Some(self.next)
     }
 
     fn is_live(&self, id: u64) -> bool {
-        self.live.iter().any(|&(l, _)| l == id)
+        self.live.iter().any(|&(l, ..)| l == id)
     }
 
     fn close(&mut self, id: u64) {
-        self.live.retain(|&(l, _)| l != id);
+        self.live.retain(|&(l, ..)| l != id);
         self.threads -= 1;
     }
 }
@@ -536,27 +540,27 @@ impl Drop for SseSlot<'_> {
 }
 
 fn sse(req: Request, ctx: &Arc<Ctx>) {
-    let page: String = query(req.url())
-        .remove("page")
-        .unwrap_or_default()
-        .chars()
-        .take(64)
-        .collect();
-    let Some(id) = ctx.sse.lock().ok().and_then(|mut s| s.open(&page)) else {
+    let mut q = query(req.url());
+    let mut id_of = |k: &str| -> String { q.remove(k).unwrap_or_default().chars().take(64).collect() };
+    let (page, inst) = (id_of("page"), id_of("inst"));
+    let Some(id) = ctx.sse.lock().ok().and_then(|mut s| s.open(&page, &inst)) else {
         return send_error(req, 503, "Trop de navigateurs connectés");
     };
-    let ctx = ctx.clone();
-    std::thread::spawn(move || {
-        let _slot = SseSlot(&ctx.sse, id);
-        // Raw stream: tiny_http's own response writer may buffer events.
-        let mut w = req.into_writer();
-        let alive = || ctx.sse.lock().is_ok_and(|s| s.is_live(id));
-        let _ = stream_events(&mut w, &ctx.shared, &alive);
-    });
+    let _slot = SseSlot(&ctx.sse, id);
+    // Raw stream: tiny_http's own response writer may buffer events.
+    let mut w = req.into_writer();
+    let alive = || ctx.sse.lock().is_ok_and(|s| s.is_live(id));
+    let _ = stream_events(&mut w, &ctx.shared, &alive, SSE_PING);
 }
 
-/// Streams until a write fails or `alive` says this stream was evicted, which the browser is then told.
-fn stream_events(w: &mut dyn Write, shared: &SharedRef, alive: &dyn Fn() -> bool) -> std::io::Result<()> {
+/// Streams until a write fails or `alive` says this stream was evicted, which the browser is then told. A stream
+/// quiet for `ping` gets a `ping` event: the page tells a dead stream (power cut, Wi-Fi gone) by its silence.
+fn stream_events(
+    w: &mut dyn Write,
+    shared: &SharedRef,
+    alive: &dyn Fn() -> bool,
+    ping: Duration,
+) -> std::io::Result<()> {
     w.write_all(
         b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
     )?;
@@ -581,8 +585,8 @@ fn stream_events(w: &mut dyn Write, shared: &SharedRef, alive: &dyn Fn() -> bool
                 );
             }
         }
-        if out.is_empty() && last_write.elapsed() >= SSE_PING {
-            out = ": ping\n\n".into();
+        if out.is_empty() && last_write.elapsed() >= ping {
+            out = "event: ping\ndata: {}\n\n".into();
         }
         if !out.is_empty() {
             w.write_all(out.as_bytes())?;

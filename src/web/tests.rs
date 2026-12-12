@@ -446,6 +446,17 @@ fn sse_sends_state_first() {
     assert!(head.contains("event: state"), "{head}");
 }
 
+/// A `:` line is a comment the page never sees: only a named event lets it notice a stream gone silent.
+#[test]
+fn a_quiet_stream_pings_with_an_event() {
+    let calls = AtomicUsize::new(0);
+    let alive = || calls.fetch_add(1, Ordering::Relaxed) < 2;
+    let mut out = Vec::new();
+    stream_events(&mut out, &SharedRef::default(), &alive, Duration::ZERO).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("event: ping\ndata: {}\n\n"), "{out}");
+}
+
 #[test]
 fn a_fifth_browser_gets_the_stream_and_the_oldest_is_closed() {
     let port = server(Ok(()));
@@ -462,17 +473,19 @@ fn a_fifth_browser_gets_the_stream_and_the_oldest_is_closed() {
 #[test]
 fn a_new_browser_evicts_the_oldest_stream() {
     let mut s = SseSlots::default();
-    let ids: Vec<u64> = (0..SSE_MAX).map(|i| s.open(&format!("p{i}")).unwrap()).collect();
-    let fifth = s.open("p5").unwrap();
+    let ids: Vec<u64> = (0..SSE_MAX)
+        .map(|i| s.open(&format!("p{i}"), &format!("i{i}")).unwrap())
+        .collect();
+    let fifth = s.open("p5", "i5").unwrap();
     assert!(!s.is_live(ids[0]));
     assert!(s.is_live(fifth));
     assert_eq!(s.live.len(), SSE_MAX);
     s.close(ids[0]);
     assert_eq!((s.live.len(), s.threads), (SSE_MAX, SSE_MAX));
     while s.threads < SSE_THREADS_MAX {
-        s.open("").unwrap();
+        s.open("", "").unwrap();
     }
-    assert_eq!(s.open(""), None, "blocked threads are capped");
+    assert_eq!(s.open("", ""), None, "blocked threads are capped");
 }
 
 /// A reloaded page's old stream stays live until a write fails, up to 10 s: the page takes its own place back
@@ -480,17 +493,25 @@ fn a_new_browser_evicts_the_oldest_stream() {
 #[test]
 fn a_reloaded_page_takes_its_own_place_back() {
     let mut s = SseSlots::default();
-    let ids: Vec<u64> = (0..SSE_MAX).map(|i| s.open(&format!("p{i}")).unwrap()).collect();
-    let again = s.open("p3").unwrap();
+    let ids: Vec<u64> = (0..SSE_MAX)
+        .map(|i| s.open(&format!("p{i}"), &format!("i{i}")).unwrap())
+        .collect();
+    let again = s.open("p3", "reloaded").unwrap();
     assert!(!s.is_live(ids[3]));
     assert!(ids[..3].iter().all(|&id| s.is_live(id)), "another browser evicted");
     assert!(s.is_live(again));
     // A duplicated tab copies `sessionStorage`, so its id: while places are free, both stay live.
     let mut d = SseSlots::default();
-    let first = d.open("dup").unwrap();
-    let second = d.open("dup").unwrap();
+    let first = d.open("dup", "a").unwrap();
+    let second = d.open("dup", "b").unwrap();
     assert!(d.is_live(first) && d.is_live(second));
+    // A page reconnecting by itself (EventSource after a Wi-Fi drop) sends the same instance: its dead stream goes
+    // at once, even with free places, or a few drops would make it evict another browser.
+    let mut r = SseSlots::default();
+    let dropped = r.open("phone", "x").unwrap();
+    let back = r.open("phone", "x").unwrap();
+    assert!(!r.is_live(dropped) && r.is_live(back));
     // Pages without an id (an old page still open) keep the oldest-first rule.
-    s.open("").unwrap();
+    s.open("", "").unwrap();
     assert!(!s.is_live(ids[0]));
 }

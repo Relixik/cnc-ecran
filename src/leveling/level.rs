@@ -5,7 +5,7 @@
 //! resumes keep talking about the user's file.
 
 use crate::job::gcode::{Tracker, code, raw_words, words};
-use crate::job::toolpath::{self, Toolpath};
+use crate::job::toolpath::Toolpath;
 use crate::leveling::heightmap::{LEVEL_LIMIT, Map};
 use crate::machine::grbl::LINE_MAX;
 
@@ -24,10 +24,9 @@ pub struct Leveled {
 }
 
 impl Leveled {
-    /// Path the bit really follows, numbered by program line. The job is tracked on it: on the unleveled path, the
-    /// bit runs `h(x, y)` away from every cut and no segment matches its position.
-    pub fn toolpath(&self, start: [f32; 3]) -> Toolpath {
-        let mut tp = toolpath::parse_from(&self.lines, start);
+    /// `tp`, the path of `lines`, numbered by program line: the path the bit really follows. The job is tracked on
+    /// it: on the unleveled path, the bit runs `h(x, y)` away from every cut and no segment matches its position.
+    pub fn track(&self, mut tp: Toolpath) -> Toolpath {
         for s in &mut tp.segs {
             s.line = self.source.get(s.line as usize).copied().unwrap_or(s.line);
         }
@@ -99,9 +98,11 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
             (corr(lerp(s)) - (c0 + (c1 - c0) * s)).abs() > TOL
         });
         let pieces = if curved { n } else { 1 };
+        // Hors de la carte : un point qui coupe (sous Z0), comme la zone palpée (`cut_bounds`). Entre Z0 et
+        // `LEVEL_LIMIT`, la hauteur du bord suffit à raccorder.
         if (0..=pieces).any(|k| {
             let p = lerp(k as f64 / pieces as f64);
-            p[2] < LEVEL_LIMIT && !map.contains(p[0], p[1])
+            p[2] < 0.0 && !map.contains(p[0], p[1])
         }) {
             out.outside += 1;
         }
@@ -158,6 +159,7 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::job::toolpath;
     use crate::leveling::heightmap::{Grid, Map};
 
     fn map(f: impl Fn(f64, f64) -> f64) -> Map {
@@ -196,7 +198,7 @@ mod tests {
         let bit = [20.0, 5.0, 0.0];
         let plain = toolpath::parse_from(&prog, [0.0, 0.0, 5.0]);
         assert_eq!(plain.locate(bit, 0, prog.len()), None);
-        let tp = r.toolpath([0.0, 0.0, 5.0]);
+        let tp = r.track(toolpath::parse_from(&r.lines, [0.0, 0.0, 5.0]));
         let i = tp
             .locate(bit, 0, prog.len())
             .expect("bit not found on the leveled path");
@@ -329,5 +331,14 @@ mod tests {
         let m = map(|_, _| 0.05);
         let r = apply(&lines(&["G0X50Y50", "G1Z-0.1F50", "X60", "G0Z5"]), &m, [0.0, 0.0, 5.0]).unwrap();
         assert_eq!(r.outside, 3, "plunge, cut and the retract that starts below");
+        // The probed zone stops where a diagonal retract crosses Z0 (`cut_bounds`): its part above cuts nothing.
+        let m = map(|x, _| 0.002 * (x - 20.0).powi(2));
+        let r = apply(
+            &lines(&["G0X10Y10Z1", "G1Z-1F100", "X30", "G0X62Y42Z3"]),
+            &m,
+            [0.0, 0.0, 5.0],
+        )
+        .unwrap();
+        assert_eq!(r.outside, 0);
     }
 }

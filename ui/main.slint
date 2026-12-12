@@ -358,8 +358,9 @@ export component AppWindow inherits Window {
                             height: 44px;
                             text: root.state-kind == 3 ? "REPRISE" : "PAUSE";
                             icon: root.state-kind == 3 ? Icons.play : Icons.pause;
-                            // Verrouillé : la pause reste possible, la reprise demande de déverrouiller.
-                            enabled: root.connected && (root.state-kind == 2 || root.state-kind == 3 || root.state-kind == 5) && !(root.locked && root.state-kind == 3);
+                            // Toujours possible connecté, comme STOP : GRBL dit Idle pendant un G4 et jusqu'au rapport qui
+                            // suit un envoi. Verrouillé : la reprise demande de déverrouiller.
+                            enabled: root.connected && !(root.locked && root.state-kind == 3);
                             bg: root.state-kind == 3 ? Pal.success : Pal.warning;
                             // La pause part à l'appui, comme STOP. La reprise attend le relâchement, et seulement si
                             // l'appui a commencé sur REPRISE : un Hold arrivé pendant l'appui ne relance rien.

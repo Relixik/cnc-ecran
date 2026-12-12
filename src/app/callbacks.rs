@@ -548,12 +548,14 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
 }
 
 /// Why the app must not close the serial port now (restart, power-off).
-fn closing_refusal(ui: &AppWindow, a: &super::App) -> Option<&'static str> {
+pub(super) fn closing_refusal(ui: &AppWindow, a: &super::App) -> Option<&'static str> {
     let g = gate(ui, a);
     if g.job_running {
         Some("Impossible pendant un usinage")
     } else if actions::moving(&g) {
         Some(actions::DISCONNECT_WHILE_MOVING)
+    } else if g.connected && g.spindle_on {
+        Some(actions::SPINDLE_BEFORE_CLOSING)
     } else {
         None
     }

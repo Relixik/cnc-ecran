@@ -562,9 +562,8 @@ impl Worker {
     /// Message d'accueil attendu et carte au repos : un reset vide ce qu'elle garde sans lever d'alarme (un reset
     /// en mouvement fait perdre la position). Renvoyé si l'accueil s'est perdu.
     fn reset_if_stale(&mut self, state: &str) {
-        let at_rest = matches!(state, "Idle" | "Check" | "Hold:0" | "Sleep") || state.starts_with("Alarm");
         let due = self.reset_at.is_none_or(|t| t.elapsed() > RESET_RETRY);
-        if self.welcome_wait && self.stopping.is_none() && at_rest && due {
+        if self.welcome_wait && self.stopping.is_none() && at_rest(state) && due {
             self.reset();
         }
     }
@@ -680,13 +679,8 @@ impl Worker {
         let Some(t) = self.stopping else { return };
         // Un rapport parti avant notre `!` dit l'état d'avant (une reprise a pu suivre) : seul un plus récent compte.
         let fresh = t.elapsed() >= Duration::from_millis(150);
-        // En mode test et en Sleep (où `!` est ignoré), rien ne bouge.
-        let safe = fresh
-            && (state == "Hold:0"
-                || state == "Check"
-                || state == "Sleep"
-                || state.starts_with("Alarm")
-                || (state == "Idle" && self.pending.is_empty()));
+        // En Idle, une ligne encore sans réponse peut démarrer un mouvement.
+        let safe = fresh && at_rest(state) && (state != "Idle" || self.pending.is_empty());
         if safe {
             self.stop_done();
         } else if matches!(grbl::state_kind(state), grbl::Kind::Run | grbl::Kind::Moving) {
@@ -1116,6 +1110,12 @@ impl Worker {
             }
         }
     }
+}
+
+/// La carte ne bouge pas : en mode test, en Sleep (où `!` est ignoré), en alarme, et porte à l'arrêt (Door:0 fermée
+/// attend la reprise, Door:1 ouverte parcage fini ; pas Door:2/Door:3).
+fn at_rest(state: &str) -> bool {
+    matches!(state, "Idle" | "Check" | "Hold:0" | "Sleep" | "Door:0" | "Door:1") || state.starts_with("Alarm")
 }
 
 #[cfg(test)]
