@@ -520,6 +520,9 @@ impl Worker {
         self.welcome_wait = true;
         self.last_rx = Instant::now();
         self.opened = Instant::now();
+        // La pause de `close` s'est perdue si le port est mort : une carte qui n'a pas redémarré finirait sa file
+        // (ou un jog) sans surveillance. Sans effet en Alarm, en mode test et pendant `$H` ; au repos, Hold:0.
+        self.write_rt(rt::HOLD);
         self.write_rt(rt::STATUS);
         self.request_config();
     }
@@ -642,10 +645,11 @@ impl Worker {
         let Some(t) = self.stopping else { return };
         // Un rapport parti avant notre `!` dit l'état d'avant (une reprise a pu suivre) : seul un plus récent compte.
         let fresh = t.elapsed() >= Duration::from_millis(150);
-        // En mode test, rien ne bouge.
+        // En mode test et en Sleep (où `!` est ignoré), rien ne bouge.
         let safe = fresh
             && (state == "Hold:0"
                 || state == "Check"
+                || state == "Sleep"
                 || state.starts_with("Alarm")
                 || (state == "Idle" && self.pending.is_empty()));
         if safe {
@@ -797,7 +801,7 @@ impl Worker {
             return;
         };
         self.inflight = self.inflight.saturating_sub(len);
-        // GRBL répond aussi `ok` à un `$H` raté ou arrêté, après son alarme (8, 9 ou 6).
+        // GRBL répond aussi `ok` à un `$H` raté ou arrêté, après son alarme (6 à 10).
         let after_alarm = self.stale > 0;
         self.stale = self.stale.saturating_sub(1);
         // Envoyée seule, la ligne EEPROM est la seule en vol : cette réponse est la sienne.
@@ -885,12 +889,20 @@ impl Worker {
                 }
             }
             Line::Error(n) => {
+                let manual = matches!(self.pending.front(), Some((_, Origin::User, ..)));
+                let head = self.user_sent.front().filter(|_| manual).map(String::as_str);
+                // Relecture refusée par une carte occupée : redemandée au repos (`refused`), rien à signaler.
+                let busy_read = n == 8 && head.is_some_and(is_report_query);
                 // Les lignes en vol au moment d'une alarme sont refusées (error:9) : l'alarme reste le message.
                 // L'erreur d'abord : l'abandon ou l'annulation qui la suit reste le message affiché.
-                if self.stale == 0 {
+                if self.stale == 0 && !busy_read {
                     self.emit(Ev::Error(n));
                 }
-                self.ack(Some(n));
+                // Lecture EEPROM ratée dans `$N` ou `$#` : GRBL répond ensuite `ok` à la même ligne.
+                let inside_report = n == 7 && matches!(head, Some("$N" | "$#"));
+                if !inside_report {
+                    self.ack(Some(n));
+                }
                 self.emit(Ev::Console {
                     text: grbl::error_text(n),
                     out: false,
@@ -899,7 +911,7 @@ impl Worker {
             Line::Alarm(n) => {
                 self.limit_lock |= matches!(n, 1 | 2);
                 // Prise d'origine ratée ou arrêtée : GRBL répond `ok` au `$H` puis redémarre (`limits.c`).
-                if (6..=9).contains(&n) {
+                if (6..=10).contains(&n) {
                     self.await_reboot();
                 }
                 self.stale = self.pending.len();

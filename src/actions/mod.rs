@@ -183,6 +183,12 @@ fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
         if m.commands.iter().any(|c| c.trim().len() > LINE_MAX) {
             return Some(format!("{name} : commande de plus de {LINE_MAX} caractères"));
         }
+        if m.commands
+            .iter()
+            .any(|c| sets_volatile_offset(&clean_gcode_line(c).unwrap_or_default()))
+        {
+            return Some(format!("{name} : {VOLATILE_OFFSET}"));
+        }
     }
     None
 }
@@ -341,6 +347,16 @@ fn sets_z_origin(w: &[(u8, f64)]) -> bool {
     g(921) || g(431) || ((g(100) || g(920)) && w.iter().any(|&(c, _)| c == b'Z'))
 }
 
+/// Sets an offset a GRBL reset clears (G92, G43.1); `$` lines are left to their own checks.
+fn sets_volatile_offset(clean: &str) -> bool {
+    !clean.starts_with('$')
+        && words(clean)
+            .iter()
+            .any(|&(c, v)| c == b'G' && matches!(code(v), 920 | 431))
+}
+
+pub const VOLATILE_OFFSET: &str = "G92 et G43.1 sont refusés : GRBL les efface sans prévenir à chaque redémarrage (STOP, reconnexion) et l'usinage suivant partirait d'un autre zéro. Fais tes zéros avec les boutons ZÉRO (G10 L20), gardés en mémoire.";
+
 pub const MAP_Z_ORIGIN: &str = "Carte de hauteurs active : fais le zéro Z avec ZÉRO Z ou PALPER Z, qui tiennent compte de la carte, ou efface la carte (Palpage › Autonivelage)";
 
 /// Ends a program (M2, M30): GRBL goes back to G54 and G1, which the rest of a suspended job does not expect.
@@ -426,6 +442,9 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
     }
     if g.check_mode && writes_eeprom_in_check(&clean) {
         return Some(CHECK_MODE_EEPROM.into());
+    }
+    if sets_volatile_offset(&clean) {
+        return Some(VOLATILE_OFFSET.into());
     }
     None
 }

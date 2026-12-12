@@ -732,6 +732,25 @@ fn check_mode_refuses_lines_that_write_the_eeprom() {
     assert!(check_mode_job_refusal(&job[..2]).is_none());
 }
 
+/// A GRBL reset (STOP, reconnection) clears G92 and G43.1 without a word, and the next job would run from the G54
+/// zero: the console and macros refuse them. G10 L20 (kept in EEPROM), G92.1 and G49 (clearing) stay allowed.
+#[test]
+fn offsets_a_reset_clears_are_refused_by_hand() {
+    let mdi = |l: &str| check(&Action::Mdi { line: l.into() }, &idle());
+    for bad in ["G92 X0 Y0 Z0", "g92z0", "G43.1 Z0.1"] {
+        assert_eq!(mdi(bad).unwrap_err(), VOLATILE_OFFSET, "{bad}");
+    }
+    for good in ["G10 L20 P0 X0 Y0 Z0", "G92.1", "G49"] {
+        assert!(mdi(good).is_ok(), "{good}");
+    }
+    let macros = vec![MacroDef {
+        name: "Zero".into(),
+        commands: vec!["G0 Z5".into(), "G92 X0 Y0".into()],
+    }];
+    let err = check(&Action::SetMacros { macros }, &idle()).unwrap_err();
+    assert!(err.contains(VOLATILE_OFFSET), "{err}");
+}
+
 /// A height map is relative to the Z0 the grid set on its reference point. ZÉRO Z and PALPER Z add the map height
 /// under the bit; a Z zero typed in the console or a macro would not, and shift every leveled depth by h(x, y).
 #[test]
@@ -742,7 +761,9 @@ fn a_valid_map_refuses_z_origin_lines_typed_by_hand() {
     };
     let mdi = |l: &str| Action::Mdi { line: l.into() };
     for l in ["G10 L20 P0 Z0", "G10L2P1Z-40", "G92 Z0", "G92.1", "G43.1 Z0.1"] {
-        assert!(check(&mdi(l), &mapped).is_err(), "{l}");
+        assert_eq!(check(&mdi(l), &mapped).unwrap_err(), MAP_Z_ORIGIN, "{l}");
+    }
+    for l in ["G10 L20 P0 Z0", "G10L2P1Z-40", "G92.1"] {
         assert!(check(&mdi(l), &idle()).is_ok(), "{l} sans carte");
     }
     for l in ["G10 L20 P0 X0 Y0", "G0 Z5", "G38.2 Z-2 F20"] {

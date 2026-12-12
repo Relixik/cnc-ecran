@@ -9,6 +9,20 @@ fn worker() -> (Worker, Receiver<Ev>) {
     (w, rx)
 }
 
+/// Worker on the simulator once connected, past its power-up alarm (`$X`) and at rest.
+fn unlocked_worker() -> (Worker, Receiver<Ev>) {
+    let (mut w, rx) = worker();
+    run_for(&mut w, Duration::from_millis(100));
+    w.handle_cmd(Cmd::Send("$X".into()));
+    let t = Instant::now();
+    while w.last_status.as_ref().is_none_or(|s| s.state != "Idle") || !w.pending.is_empty() {
+        assert!(t.elapsed() < Duration::from_secs(5), "board still locked");
+        w.pump().unwrap();
+    }
+    rx.try_iter().for_each(drop);
+    (w, rx)
+}
+
 /// Surface of the stock, in machine Z; the work zero is set on it at X100 Y100 by `sim_worker`.
 const STOCK_TOP: f64 = -40.0;
 
@@ -20,6 +34,8 @@ fn sim_worker(opts: SimOptions) -> (Worker, Receiver<Ev>, SimLogRef) {
     w.port = Some(Box::new(Sim::with(opts, Some(log.clone()))));
     w.write_rt(b'\n');
     run_for(&mut w, Duration::from_millis(50));
+    // The simulator powers up in Alarm, like the board with `$22=1`.
+    w.handle_cmd(Cmd::Send("$X".into()));
     w.handle_cmd(Cmd::Send(format!("G53G0X100Y100Z{STOCK_TOP}")));
     w.handle_cmd(Cmd::Send("G10L20P1X0Y0Z0".into()));
     // GRBL refuses `$` commands while moving: the test starts with the machine at rest.
@@ -102,8 +118,7 @@ fn run_for(w: &mut Worker, d: Duration) {
 /// pendant le mouvement (alarme 3).
 #[test]
 fn error_mid_job_stops_without_alarm() {
-    let (mut w, rx) = worker();
-    run_for(&mut w, Duration::from_millis(100));
+    let (mut w, rx) = unlocked_worker();
     // G1 before any F: error:22.
     let job = ["G21G90", "G0X1", "G1X5", "G1X100F3000", "G1Y100", "G1X0"];
     w.handle_cmd(Cmd::StartJob(
@@ -122,8 +137,7 @@ fn error_mid_job_stops_without_alarm() {
 /// La fin d'usinage n'est annoncée qu'une fois les mouvements terminés.
 #[test]
 fn job_done_only_when_motion_finished() {
-    let (mut w, rx) = worker();
-    run_for(&mut w, Duration::from_millis(100));
+    let (mut w, rx) = unlocked_worker();
     w.handle_cmd(Cmd::StartJob(vec!["G1X20F1200".to_string()].into())); // 1 s de mouvement
     run_for(&mut w, Duration::from_millis(500));
     assert!(
@@ -149,8 +163,7 @@ fn m6_detection() {
 /// possibles, puis reprise avec relance de la broche.
 #[test]
 fn tool_change_suspends_and_resumes() {
-    let (mut w, rx) = worker();
-    run_for(&mut w, Duration::from_millis(100));
+    let (mut w, rx) = unlocked_worker();
     let job = ["G21G90", "M3S12000", "G1X10F3000", "T2M6", "G1X20F3000", "M5"];
     w.handle_cmd(Cmd::StartJob(
         job.iter().map(|s| s.to_string()).collect::<Vec<_>>().into(),
@@ -207,8 +220,7 @@ fn tool_number_on_its_own_line_is_shown() {
 /// STOP pendant un mouvement : pause, puis reset une fois arrêté, sans alarme.
 #[test]
 fn stop_while_moving_has_no_alarm() {
-    let (mut w, rx) = worker();
-    run_for(&mut w, Duration::from_millis(100));
+    let (mut w, rx) = unlocked_worker();
     w.handle_cmd(Cmd::StartJob(vec!["G1X200F600".to_string()].into()));
     run_for(&mut w, Duration::from_millis(600));
     w.handle_cmd(Cmd::Stop);
@@ -273,6 +285,22 @@ fn check_mode_job_finishes() {
     w.handle_cmd(Cmd::StartJob(fixtures::cleaned(&fixtures::drilling()).into()));
     let evs = run_job(&mut w, &rx, Duration::from_secs(5));
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
+}
+
+/// With `$20=1`, a check (`$C`) of a file that leaves the travel ends in ALARM:2 like on the board, not « done ».
+#[test]
+fn check_mode_fails_on_a_move_past_the_soft_limits() {
+    let (mut w, rx, _) = sim_worker(SimOptions {
+        soft_limits: true,
+        ..fast()
+    });
+    w.handle_cmd(Cmd::Send("$C".into()));
+    run_for(&mut w, Duration::from_millis(100));
+    w.handle_cmd(Cmd::StartJob(vec!["G53G0Z-100".to_string()].into()));
+    let evs = run_job(&mut w, &rx, Duration::from_secs(2));
+    assert!(evs.iter().any(|e| matches!(e, Ev::Alarm(2))), "{:?}", aborts(&evs));
+    assert!(!aborts(&evs).is_empty());
+    assert!(w.limit_lock);
 }
 
 /// A board that resets when the port opens loses what was sent before its welcome message: `$$` must still
@@ -984,6 +1012,24 @@ fn settings_refused_by_a_busy_board_are_asked_again_once_idle() {
     assert_eq!((asked("$$"), asked("$I")), (2, 2), "{:?}", port.lines());
 }
 
+/// `$$` refused by a busy board (error:8) is asked again once it is at rest: no red « Erreur 8 » for a read the
+/// link made itself. An EEPROM read error inside `$N` (error:7) is still shown.
+#[test]
+fn a_busy_board_refusing_a_settings_read_shows_no_error() {
+    let errors = |rx: &Receiver<Ev>| rx.try_iter().filter(|e| matches!(e, Ev::Error(_))).count();
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::Send("$$".into()));
+    w.pump().unwrap();
+    port.answer("error:8\r\n");
+    w.pump().unwrap();
+    assert_eq!(errors(&rx), 0);
+    w.handle_cmd(Cmd::Send("$N".into()));
+    w.pump().unwrap();
+    port.answer("error:7\r\n");
+    w.pump().unwrap();
+    assert_eq!(errors(&rx), 1);
+}
+
 /// The board reboots on its own (brown-out, USB) while a macro still has lines queued: they were meant for the
 /// state before the reboot and are not sent to the fresh board.
 #[test]
@@ -1101,6 +1147,18 @@ fn board_found_running_is_reset_once_at_rest() {
     assert!(port.sent.lock().unwrap().contains(&rt::RESET));
 }
 
+/// A link lost mid-job cannot send its hold through a dead port: a board that does not reset on port open still
+/// runs its buffered blocks, or a jog whose release was lost. The link holds it on connect, before anything else;
+/// `!` does nothing in Alarm, Check or `$H`, and a board at rest goes to Hold:0, which the reset then clears.
+#[test]
+fn board_found_moving_is_held_on_connect() {
+    let (tx, _rx) = mpsc::channel();
+    let mut w = Worker::new(tx);
+    let port = ScriptPort::default();
+    w.attach(Box::new(port.clone()), "test");
+    assert_eq!(port.sent.lock().unwrap().first(), Some(&rt::HOLD));
+}
+
 /// GRBL answers `ok` to a `$H` that failed (ALARM:9, no switch found) or was stopped (ALARM:6): the alarm comes
 /// first, and the homing is not done.
 #[test]
@@ -1164,6 +1222,18 @@ fn stop_waits_for_a_report_newer_than_its_hold() {
     );
     settle_stop(&mut w);
     port.answer("<Hold:0|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
+    w.pump().unwrap();
+    assert!(port.sent.lock().unwrap().contains(&rt::RESET));
+}
+
+/// GRBL ignores `!` in Sleep (`$SLP`) and stays there until a reset: STOP resets on the first fresh report instead
+/// of waiting for the 5 s fallback. Nothing moves in Sleep.
+#[test]
+fn stop_in_sleep_resets_at_once() {
+    let (mut w, _rx, port) = script_worker();
+    w.handle_cmd(Cmd::Stop);
+    settle_stop(&mut w);
+    port.answer("<Sleep|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
     w.pump().unwrap();
     assert!(port.sent.lock().unwrap().contains(&rt::RESET));
 }
@@ -1275,6 +1345,7 @@ fn resets_made_by_grbl_are_waited_for() {
         ("$C", "[MSG:Disabled]\r\nok\r\n"),
         ("$RST=$", "[MSG:Restoring defaults]\r\nok\r\n"),
         ("$H", "ALARM:9\r\nok\r\n"),
+        ("$H", "ALARM:10\r\nok\r\n"),
     ] {
         let (mut w, _rx, port) = script_worker();
         port.answer("<Check|MPos:0.000,0.000,0.000|FS:0,0>\r\n");
@@ -1290,6 +1361,69 @@ fn resets_made_by_grbl_are_waited_for() {
         w.pump().unwrap();
         assert!(!w.restarting(), "{line}: welcome not taken");
     }
+}
+
+/// The board reboots mid-job (brown-out, reset button): the lines in flight are lost with GRBL's buffer. The job is
+/// aborted and the byte count starts again from zero, else the link would wait for answers that never come.
+#[test]
+fn a_welcome_mid_job_aborts_it_and_clears_the_byte_count() {
+    let (mut w, rx, port) = script_worker();
+    w.handle_cmd(Cmd::StartJob(
+        ["G0X1", "G0X2", "G0X3"].map(String::from).to_vec().into(),
+    ));
+    w.pump().unwrap();
+    assert!(w.inflight > 0);
+    port.answer(WELCOME);
+    w.pump().unwrap();
+    assert!(
+        rx.try_iter()
+            .any(|e| matches!(e, Ev::JobAborted(m) if m.contains("redémarré")))
+    );
+    assert!(w.job.is_none());
+    // Only the settings asked again after the welcome are in flight.
+    assert!(w.pending.iter().all(|e| e.1 == Origin::User));
+    assert_eq!(w.inflight, w.pending.iter().map(|e| e.0).sum::<usize>());
+    port.answer("ok\r\n");
+    w.pump().unwrap();
+    assert!(!rx.try_iter().any(|e| matches!(e, Ev::JobProgress { .. })));
+}
+
+/// A failed EEPROM read makes GRBL write `error:7` inside the `$N` or `$#` report (once per startup line or
+/// coordinate set), then still answer `ok` to the line (`system.c`, `report.c`): that `ok` is not the answer of the
+/// next line.
+#[test]
+fn an_eeprom_read_error_inside_a_report_is_not_its_answer() {
+    for (q, errors) in [("$N", "error:7\r\nerror:7\r\n"), ("$#", "error:7\r\n")] {
+        let (mut w, _rx, port) = script_worker();
+        w.handle_cmd(Cmd::Send(q.into()));
+        w.handle_cmd(Cmd::Send("G0X10".into()));
+        w.pump().unwrap();
+        port.answer(errors);
+        w.pump().unwrap();
+        assert_eq!(port.lines(), [q], "{q}: next line sent before the report's ok");
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+        assert_eq!(port.lines(), [q, "G0X10"], "{q}: next line cancelled");
+        assert_eq!(w.pending.len(), 1, "{q}: G0X10 counted as answered");
+    }
+}
+
+/// M0 pauses like GRBL: the moves before it end, the board holds (Hold:0) and answers M0 only after `~`.
+#[test]
+fn m0_holds_the_job_until_resume() {
+    let (mut w, rx, _log) = sim_worker(fast());
+    w.handle_cmd(Cmd::StartJob(
+        ["G1X10F1000", "M0", "G0X0"].map(String::from).to_vec().into(),
+    ));
+    run_for(&mut w, Duration::from_millis(500));
+    assert!(
+        !rx.try_iter().any(|e| matches!(e, Ev::JobDone)),
+        "M0 did not pause the job"
+    );
+    assert_eq!(w.last_status.as_ref().map(|s| s.state.as_str()), Some("Hold:0"));
+    w.handle_cmd(Cmd::Resume);
+    let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+    assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));
 }
 
 /// GRBL answers `?` between the `ok` of a move and the start of its cycle: that one « Idle » comes while the rapid

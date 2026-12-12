@@ -196,7 +196,8 @@ pub fn system_command_line(text: &str) -> Option<usize> {
         .find_map(|(i, l)| clean_gcode_line(l).filter(|c| c.starts_with('$')).map(|_| i + 1))
 }
 
-/// Retire commentaires et espaces d'une ligne de G-code. Renvoie None si la ligne est vide.
+/// Retire commentaires et espaces d'une ligne de G-code, et `/` que GRBL jette aussi (`protocol.c`). Renvoie None si
+/// la ligne est vide.
 pub fn clean_gcode_line(line: &str) -> Option<String> {
     let mut out = String::with_capacity(line.len());
     let mut in_paren = false;
@@ -206,7 +207,7 @@ pub fn clean_gcode_line(line: &str) -> Option<String> {
             ')' => in_paren = false,
             ';' if !in_paren => break,
             _ if in_paren => {}
-            c if c.is_whitespace() => {}
+            c if c.is_whitespace() || c == '/' => {}
             c => out.push(c.to_ascii_uppercase()),
         }
     }
@@ -401,6 +402,9 @@ mod tests {
         assert_eq!(clean_gcode_line("(entete) g0 z5 (fin)").as_deref(), Some("G0Z5"));
         assert_eq!(clean_gcode_line("   ; rien"), None);
         assert_eq!(clean_gcode_line("%"), None);
+        // GRBL drops `/` (block delete is not supported): the travel check must see X100, as the board does.
+        assert_eq!(clean_gcode_line("G0X1/00").as_deref(), Some("G0X100"));
+        assert_eq!(clean_gcode_line("/"), None);
     }
 
     /// Every GRBL 1.1 error (1 to 38, 18 and 19 unused) and alarm (1 to 9) has a French explanation.
