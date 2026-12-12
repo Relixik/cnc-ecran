@@ -16,7 +16,7 @@ use crate::web::WebReq;
 use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
-use super::format::{fmt_duration, unix_now};
+use super::format::{fmt_duration, fmt_estimate, unix_now};
 use super::job::{clear_resume, grbl_modes, job_info, save_resume, soft_limits_text, tool_change_text, travel_warning};
 use super::path_view::render_path;
 use super::perform::{cancel_jog, jog_queued, jog_report, perform};
@@ -72,7 +72,7 @@ fn tick(ui: &AppWindow, app: &AppRef, rx: &Receiver<Ev>, web_rx: &Receiver<WebRe
     track_job(ui, &mut a);
     refresh_panels(ui, &mut a);
 
-    // Branchement à chaud : connexion automatique à l'unique port USB détecté.
+    // Machine branchée après le démarrage : connexion à l'unique port USB détecté.
     let due = !a.connected && a.auto_connect && a.last_scan.elapsed() > Duration::from_secs(3);
     if due {
         a.last_scan = Instant::now();
@@ -340,6 +340,7 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             // Reprise : tout ce qui précède la ligne de départ est déjà usiné.
             let first = a.job_first;
             a.exec_seg = a.tp.segs.iter().position(|s| s.line as usize >= first).unwrap_or(0);
+            a.start_seg = a.exec_seg;
             a.renderer.invalidate();
             ui.set_locked(true);
             ui.set_job_running(true);
@@ -383,6 +384,8 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.tool_change_line = None;
             a.tool_change_z = None;
             ui.set_job_suspended(false);
+            // Déverrouillé pour la bannière du M6 : la suite du programme est protégée comme son début.
+            ui.set_locked(true);
             set_msg(ui, "Usinage repris", false);
         }
         Ev::LineRefused(why) | Ev::Notice(why) => set_msg(ui, &why, true),
@@ -394,6 +397,7 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
         }
         Ev::JobDone | Ev::JobAborted(_) if a.probe_run.is_some() => {
             a.job_running = false;
+            ui.set_locked(false);
             ui.set_job_running(false);
             let end = match ev {
                 Ev::JobAborted(why) => Err(why),
@@ -519,7 +523,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
         {
             a.exec_seg = i;
         }
-        // Mémorise régulièrement où on en est, pour reprendre après une coupure.
+        // Pour reprendre après une coupure de courant.
         let line = resume_line(a);
         if a.last_resume_save.0.elapsed() > Duration::from_secs(2) && a.last_resume_save.1 != line {
             if let Some(p) = a.job_path.clone() {
@@ -551,20 +555,15 @@ fn track_job(ui: &AppWindow, a: &mut App) {
         } else if !a.job_running && a.job_end.is_some() && !a.tp.is_empty() && a.exec_seg >= a.tp.segs.len() {
             "terminé".to_string()
         } else if a.job_running && !a.est.is_empty() {
-            // Estimation corrigée par la vitesse réellement observée depuis le début.
-            let start_seg =
-                a.tp.segs
-                    .iter()
-                    .position(|s| s.line as usize >= a.job_first)
-                    .unwrap_or(0);
+            // Corrigée par la vitesse observée : la surcharge d'avance change la vitesse réelle.
             let left = a.est[a.exec_seg.min(a.est.len() - 1)];
-            let done_est = a.est[start_seg] - left;
+            let done_est = a.est[a.start_seg.min(a.est.len() - 1)] - left;
             let ratio = if done_est > 5.0 {
                 (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0)
             } else {
                 1.0
             };
-            format!("≈ {}", fmt_duration(Duration::from_secs_f32(left * ratio)))
+            format!("≈ {}", fmt_estimate(left * ratio))
         } else {
             "-".to_string()
         };

@@ -676,3 +676,55 @@ fn probe_follows_the_surface() {
     let out = drain(&mut s);
     assert!(out.contains("ALARM:5") && out.contains(":0]"), "{out}");
 }
+
+/// `gc_execute_line` checks the feed before looking at check mode: a G1 without F is error:22 under `$C` too, or
+/// TESTER would pass a file the board refuses at its first cut.
+#[test]
+fn a_cut_without_feed_is_refused_in_check_mode() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"$C\nG1X10\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("error:22"), "{out}");
+}
+
+/// M2/M30 put G1 G90 M5 back (`gcode.c`, program flow completed) and say `[MSG:Pgm End]`: a program ending in G91
+/// leaves the next one in G90 on the board.
+#[test]
+fn program_end_resets_the_modal_state() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"G91G0X1\nM3S1000\nM30\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("[MSG:Pgm End]"), "{out}");
+    s.write_all(b"$G\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("[GC:G1 G54 G17 G21 G90 G94 M5"), "{out}");
+}
+
+/// GRBL commits a block to its state only once every check passed: a refused line changes no mode.
+#[test]
+fn a_refused_line_changes_no_mode() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(b"G91G1X10S500M3\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("error:22"), "{out}");
+    s.write_all(b"$G\n").unwrap();
+    let out = drain(&mut s);
+    assert!(out.contains("[GC:G0 G54 G17 G21 G90 G94 M5"), "{out}");
+}
+
+/// GRBL 1.1 (`RESTORE_OVERRIDES_AFTER_PROGRAM_END`) puts the overrides back to 100 % at M2/M30.
+#[test]
+fn program_end_restores_the_overrides() {
+    let mut s = idle(SimOptions::default());
+    s.write_all(&[0x91, 0x91]).unwrap();
+    s.write_all(b"M30\n").unwrap();
+    drain(&mut s);
+    // The first report after the line carries the work offset, the next one the overrides.
+    let mut out = String::new();
+    for _ in 0..2 {
+        std::thread::sleep(Duration::from_millis(250));
+        s.write_all(b"?").unwrap();
+        out += &drain(&mut s);
+    }
+    assert!(out.contains("Ov:100,100,100"), "{out}");
+}

@@ -31,7 +31,7 @@ impl Toolpath {
         self.segs.is_empty()
     }
 
-    /// X/Y bounds (min, max) of the cutting moves (below Z0), arcs included through their segments.
+    /// Bornes X/Y (min, max) des trajets de coupe (sous Z0), arcs compris par leurs segments.
     pub fn cut_bounds(&self) -> Option<([f64; 2], [f64; 2])> {
         let mut b: Option<([f64; 2], [f64; 2])> = None;
         for s in self.segs.iter().filter(|s| s.a[2] < 0.0 || s.b[2] < 0.0) {
@@ -268,7 +268,7 @@ fn f3(p: [f64; 3]) -> [f32; 3] {
 /// Arc G2/G3 découpé en petits segments (même calcul que GRBL, y compris le format R).
 #[allow(
     clippy::too_many_arguments,
-    reason = "mirrors GRBL's mc_arc parameters; a struct would only rename them"
+    reason = "mêmes paramètres que mc_arc de GRBL ; une structure ne ferait que les renommer"
 )]
 fn arc(
     segs: &mut Vec<Seg>,

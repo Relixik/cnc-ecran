@@ -42,7 +42,10 @@ const parseFile = (() => {
 })();
 
 /** Sends an action; the screen (UI thread) decides. Returns true if accepted. */
+// When the last action left: its move shows in the state 100 to 400 ms later (report, tick, SSE, Wi-Fi).
+let lastAct = 0;
 async function act(action) {
+  lastAct = performance.now();
   try {
     const r = await fetch("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(action) });
     const j = await r.json().catch(() => ({}));
@@ -384,11 +387,20 @@ function fileBrowser(root) {
     return r.ok;
   }
   async function reload() {
+    // Only the last listing asked for is shown: an older one arriving late would pair its rows with the new path.
+    const n = (st.seq = (st.seq || 0) + 1);
     const r = await fetch(`/api/files?${q(st.path)}`);
     const j = await r.json().catch(() => ({}));
+    if (n !== st.seq) return;
     if (!r.ok) {
       toast(j.error || "Dossier illisible");
-      st.path = "";
+      // The rows shown belong to the lost folder: menus would resolve their names against the new path.
+      st.entries = [];
+      draw();
+      if (st.path) {
+        st.path = "";
+        return reload();
+      }
       return;
     }
     st.entries = j.entries;
@@ -408,7 +420,8 @@ function fileBrowser(root) {
         const { ok, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { withDuration: true, rates: snap?.rates, accel: snap?.accel });
         const m = ok && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration } : { dims: null, duration: null };
         Object.assign(e, m);
-        localStorage.setItem(metaKey(root, rel, e), JSON.stringify(m));
+        // A failed read (Wi-Fi lost) is not « no move »: retried at the next listing.
+        if (ok) localStorage.setItem(metaKey(root, rel, e), JSON.stringify(m));
         draw();
       }
     } finally {
@@ -726,23 +739,28 @@ function jogButton(label, dx, dy, dz, cls, col, row) {
 // Arrows and Page Up/Down also scroll the page and the console: they move the machine only while the
 // pointer is over the jog pad, so a scroll never becomes a plunge.
 const KEYS = { ArrowLeft: [-1, 0, 0], ArrowRight: [1, 0, 0], ArrowUp: [0, 1, 0], ArrowDown: [0, -1, 0], PageUp: [0, 0, 1], PageDown: [0, 0, -1] };
-// Space pauses or resumes a job or a move; Escape stops them, and closes an open menu too.
-const moving = (s) => s.connected && (s.job_running || [KIND.run, KIND.moving, KIND.hold].includes(s.state_kind));
+// Space pauses or resumes a job or a move; Escape stops them, and closes an open menu too. During $H GRBL
+// sends no status: the state is the last one read, the homing flag says it moves.
+const moving = (s) => s.connected && (s.homing || s.job_running || [KIND.run, KIND.moving, KIND.hold].includes(s.state_kind));
+// An action sent less than a second ago may already move while the state still says Idle.
+const mayMove = () => !!snap && (moving(snap) || (snap.connected && performance.now() - lastAct < 1000));
 let spaceTaken = false;
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (openMenu) closeMenu();
-    if (snap && moving(snap)) {
+    if (mayMove()) {
       e.preventDefault();
       jogStop();
       act({ action: "stop" });
     }
     return;
   }
-  if (e.key === " " && !editable(document.activeElement) && snap && moving(snap)) {
+  // Space is always taken outside a text field: at rest, the browser would click the focused button again
+  // (a zero, a macro, a move).
+  if (e.key === " " && !editable(document.activeElement)) {
     e.preventDefault();
     spaceTaken = true;
-    if (!e.repeat) act({ action: snap.state_kind === KIND.hold ? "resume" : "pause" });
+    if (!e.repeat && mayMove()) act({ action: snap.state_kind === KIND.hold ? "resume" : "pause" });
     return;
   }
   const k = KEYS[e.key];

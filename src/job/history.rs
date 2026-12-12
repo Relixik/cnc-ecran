@@ -116,9 +116,7 @@ pub fn append(dir: &Path, r: &Record) -> std::io::Result<()> {
     lines.push(&new);
     let skip = lines.len().saturating_sub(KEEP);
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, lines[skip..].join("\n") + "\n")?;
-    std::fs::rename(&tmp, &p)
+    crate::settings::write_atomic(&p, &(lines[skip..].join("\n") + "\n"))
 }
 
 /// Newest first.

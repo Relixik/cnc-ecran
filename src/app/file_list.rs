@@ -12,7 +12,7 @@ use crate::settings;
 use crate::{AppWindow, FileEntry};
 
 use super::App;
-use super::format::{fmt_ago, fmt_duration, human_size, unix_now};
+use super::format::{fmt_ago, fmt_duration, fmt_estimate, human_size, unix_now};
 use super::publish::set_msg;
 
 pub(super) fn scan_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
@@ -163,7 +163,7 @@ pub(super) fn file_detail(prog: Option<&(usize, Toolpath)>, rates: [f32; 3], acc
         d[1],
         d[2],
         lines,
-        fmt_duration(Duration::from_secs_f32(t))
+        fmt_estimate(t)
     )
 }
 

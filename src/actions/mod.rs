@@ -180,13 +180,16 @@ fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
         if m.commands.iter().any(|c| c.contains(';') || forbidden_char(c)) {
             return Some(format!("{name} : {FORBIDDEN_CHAR}, ni ;"));
         }
-        if m.commands.iter().any(|c| c.trim().len() > LINE_MAX) {
-            return Some(format!("{name} : commande de plus de {LINE_MAX} caractères"));
-        }
-        if m.commands
+        // Mesurée comme à la console : GRBL reçoit la ligne sans commentaire ni espace.
+        let clean: Vec<String> = m
+            .commands
             .iter()
-            .any(|c| sets_volatile_offset(&clean_gcode_line(c).unwrap_or_default()))
-        {
+            .map(|c| clean_gcode_line(c).unwrap_or_default())
+            .collect();
+        if clean.iter().any(|c| c.len() > LINE_MAX) {
+            return Some(format!("{name} : commande de plus de {LINE_MAX} caractères utiles"));
+        }
+        if clean.iter().any(|c| sets_volatile_offset(c)) {
             return Some(format!("{name} : {VOLATILE_OFFSET}"));
         }
     }
@@ -282,6 +285,12 @@ pub const RESET_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP. Un reset pendant un déplacement fait perdre la position";
 pub const DISCONNECT_WHILE_MOVING: &str =
     "Machine en mouvement : utilise STOP d'abord. Une fois déconnecté, plus rien n'arrêterait le déplacement";
+
+/// The machine may be moving: closing the port now leaves nothing to stop it. During `$H`, the state is the last one
+/// read.
+pub fn moving(g: &Gate) -> bool {
+    g.connected && (g.homing || matches!(g.state, Kind::Run | Kind::Moving))
+}
 
 /// Jog step typed on the keypad or sent by the web: the jog line's resolution up to the machine's travel.
 pub const JOG_STEPS: std::ops::RangeInclusive<f64> = 0.001..=400.0;
@@ -501,9 +510,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         }
         Reset if g.connected && matches!(g.state, Kind::Run | Kind::Moving) => Err(RESET_WHILE_MOVING.into()),
         // Port fermé, plus de STOP : GRBL finirait le déplacement seul. Pendant `$H`, l'état reste le dernier lu.
-        Disconnect | Connect { .. } if g.connected && (g.homing || matches!(g.state, Kind::Run | Kind::Moving)) => {
-            Err(DISCONNECT_WHILE_MOVING.into())
-        }
+        Disconnect | Connect { .. } if moving(g) => Err(DISCONNECT_WHILE_MOVING.into()),
         Connect { .. } => ok(!g.job_running),
         Disconnect | Reset => ok(g.connected && !g.job_running),
         Jog { dx, dy, dz, step, feed } if let Some(e) = jog_refusal([*dx, *dy, *dz], Some(*step), *feed) => Err(e),
@@ -526,6 +533,11 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Goto { .. } | Probe | ProbeGrid { .. } | CheckFlatness { .. } if g.origin_settling => {
             Err(ORIGIN_SETTLING.into())
         }
+        // Avec une carte, le zéro Z ajoute la hauteur trouvée avec ce même WCO.
+        Zero { z: true, .. } if g.origin_settling && g.map_valid => Err(ORIGIN_SETTLING.into()),
+        SetWork { axis, .. } if axis.eq_ignore_ascii_case(&'z') && g.origin_settling && g.map_valid => {
+            Err(ORIGIN_SETTLING.into())
+        }
         Goto { to: self::Goto::ZTop } if !g.homed[2] => Err(not_homed(g).into()),
         Goto { to: self::Goto::Xy0 } if !g.homing_off && !(g.homed[0] && g.homed[1]) => Err(GOTO_NOT_HOMED.into()),
         Goto { to: self::Goto::Z0 } if !g.homing_off && !g.homed[2] => Err(GOTO_NOT_HOMED.into()),
@@ -539,9 +551,7 @@ pub fn check(action: &Action, g: &Gate) -> Result<(), String> {
         Pause | Resume => ok(g.connected),
         CheckMode => ok(g.connected && !g.job_running && (idle || g.check_mode)),
         // Le chargement bloque le thread qui traite le relâchement d'un jog et l'homme mort du web.
-        LoadFile { .. } | ReloadResume | Surfacing => {
-            ok(!g.job_running && !g.homing && !matches!(g.state, Kind::Run | Kind::Moving))
-        }
+        LoadFile { .. } | ReloadResume | Surfacing => ok(!g.job_running && !moving(g)),
         StartJob { .. } | ResumeAt { .. } if !g.job_loaded => Err("Aucun programme chargé".into()),
         StartJob { load } | ResumeAt { load, .. } if *load != g.load_id => {
             Err("Le programme chargé a changé : vérifie-le avant de lancer".into())

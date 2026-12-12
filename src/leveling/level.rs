@@ -66,19 +66,12 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
     for (idx, line) in lines.iter().enumerate() {
         let err = |why: &str| format!("ligne {} « {line} » : {why}", idx + 1);
         let w = words(line);
-        let codes = w.iter().filter(|&&(c, _)| c == b'G').map(|&(_, v)| code(v));
-        if let Some(why) = codes.clone().find_map(refusal) {
+        let mut codes = w.iter().filter(|&&(c, _)| c == b'G').map(|&(_, v)| code(v));
+        if let Some(why) = codes.find_map(refusal) {
             return Err(err(why));
         }
-        let motion_word = codes.clone().any(|n| matches!(n, 20 | 30));
         let tool_change = w.iter().any(|&(c, v)| c == b'M' && code(v) == 60);
-        let mv = t.step(line);
-        if t.modal.motion != 0 && t.modal.motion != 10 && (mv.is_some() || motion_word) {
-            return Err(err(
-                refusal(t.modal.motion).unwrap_or("mouvement non géré par l'autonivelage")
-            ));
-        }
-        let Some(m) = mv else {
+        let Some(m) = t.step(line) else {
             out.lines.push(line.clone());
             out.source.push(idx as u32);
             if tool_change {

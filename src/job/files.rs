@@ -137,9 +137,12 @@ fn not_busy(p: &Path, busy: Option<&Path>) -> Result<(), String> {
 
 /// Reads a program to load. The caller holds the lock an upload commits under, so an upload cannot replace the
 /// file between this read and the load being recorded. Drops a UTF-8 BOM (Windows editors write one): GRBL would
-/// get its bytes, and the browser, which drops it, would count one cleaned line less than the screen.
+/// get its bytes, and the browser, which drops it, would count one cleaned line less than the screen. Decodes lossily
+/// like the browser: an accent of another encoding in a comment never reaches GRBL, and outside one the replacement
+/// character is refused as forbidden.
 pub fn read_for_load(p: &Path) -> Result<String, String> {
-    let text = std::fs::read_to_string(p).map_err(|e| format!("Lecture impossible : {e}"))?;
+    let bytes = std::fs::read(p).map_err(|e| format!("Lecture impossible : {e}"))?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
     Ok(match text.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_string(),
         None => text,
@@ -389,6 +392,23 @@ mod tests {
         // The browser's fetch().text() drops it too: both sides count the same cleaned lines, and GRBL
         // never receives its bytes.
         assert_eq!(read_for_load(&p).unwrap(), "G0 X1\nG1 X2");
+    }
+
+    /// A Windows-1252 accent in a comment never reaches GRBL: the file loads, as the browser shows it. Outside a
+    /// comment, the replacement character is refused later by the forbidden-character check.
+    #[test]
+    fn loading_accepts_a_non_utf8_comment() {
+        let r = roots("latin1");
+        let p = r.gcodes.join("latin1.nc");
+        std::fs::write(&p, b"(\xc9bauche)\nG0 X1").unwrap();
+        let text = read_for_load(&p).unwrap();
+        assert!(text.ends_with(")\nG0 X1"), "{text}");
+        assert_eq!(crate::machine::grbl::forbidden_char_line(&text), None);
+        std::fs::write(&p, b"G0 X1\xc9").unwrap();
+        assert_eq!(
+            crate::machine::grbl::forbidden_char_line(&read_for_load(&p).unwrap()),
+            Some(1)
+        );
     }
 
     #[test]

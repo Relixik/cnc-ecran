@@ -107,6 +107,8 @@ pub(super) fn publish(ui: &AppWindow, a: &App, level: autolevel::Panel, badge: S
         job_bounds: a.job_bounds.clone(),
         job_loaded: ui.get_job_loaded(),
         job_running: a.job_running,
+        homing: a.homing,
+        moving: crate::actions::moving(&super::perform::gate(ui, a)),
         job_suspended: ui.get_job_suspended(),
         tool_change_text: ui.get_tool_change_text().into(),
         job_warning: a.job_warning.clone(),

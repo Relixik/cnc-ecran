@@ -453,7 +453,12 @@ fn run_action(req: Request, ctx: &Ctx, action: Action) {
 /// `resume_line`: line to offer after a reload from the history, 1-based.
 fn run_action_with(req: Request, ctx: &Ctx, action: Action, resume_line: Option<usize>) {
     let wait = match action {
-        Action::LoadFile { .. } => LOAD_TIMEOUT,
+        // These read or walk the whole program on the UI thread.
+        Action::LoadFile { .. }
+        | Action::ReloadResume
+        | Action::Surfacing
+        | Action::StartJob { .. }
+        | Action::ResumeAt { .. } => LOAD_TIMEOUT,
         _ => UI_TIMEOUT,
     };
     let (tx, rx) = channel();

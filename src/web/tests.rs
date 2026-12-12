@@ -166,6 +166,37 @@ fn a_slow_load_is_awaited() {
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
 }
 
+/// « Recharger » and the surfacing program load a file on the screen too, and a start or a resume goes through the
+/// whole program: same wait as a load from the list.
+#[test]
+fn actions_that_load_a_file_are_awaited() {
+    let bodies = [
+        r#"{"action":"reload_resume"}"#,
+        r#"{"action":"surfacing"}"#,
+        r#"{"action":"start_job","load":0}"#,
+        r#"{"action":"resume_at","load":0,"line":5}"#,
+    ];
+    for (i, action) in bodies.into_iter().enumerate() {
+        let (port, _dir, _seen, _) = server_slow(
+            Ok(()),
+            &format!("slow-action-{i}"),
+            UI_TIMEOUT + Duration::from_millis(500),
+        );
+        let body = action;
+        let mut s = connect(port);
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut r = String::new();
+        let _ = s.read_to_string(&mut r);
+        assert!(r.starts_with("HTTP/1.1 200"), "{action}: {r}");
+    }
+}
+
 fn connect(port: u16) -> TcpStream {
     let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();

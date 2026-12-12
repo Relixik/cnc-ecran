@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use crate::AppWindow;
 use crate::actions;
@@ -11,7 +10,7 @@ use crate::job::{files, gcode};
 use crate::machine::grbl;
 use crate::settings;
 
-use super::format::fmt_duration;
+use super::format::fmt_estimate;
 use super::publish::set_msg;
 use super::{App, Travel};
 
@@ -339,11 +338,7 @@ pub(super) fn inch_report_text(settings: &BTreeMap<u32, String>) -> String {
 
 pub(super) fn job_info(a: &App) -> String {
     match a.est.first() {
-        Some(&t) if t > 0.0 => format!(
-            "{}  ·  durée ≈ {}",
-            a.job_summary,
-            fmt_duration(Duration::from_secs_f32(t))
-        ),
+        Some(&t) if t > 0.0 => format!("{}  ·  durée ≈ {}", a.job_summary, fmt_estimate(t)),
         _ => a.job_summary.clone(),
     }
 }
@@ -358,7 +353,7 @@ pub(super) use crate::job::files::text_hash;
 pub(super) fn save_resume(path: &Path, line: usize, hash: u64) {
     let _ = std::fs::create_dir_all(settings::config_dir());
     let text = format!("fichier={}\nligne={line}\nempreinte={hash:016x}\n", path.display());
-    let _ = std::fs::write(resume_file(), text);
+    let _ = settings::write_atomic(&resume_file(), &text);
 }
 
 pub(super) fn clear_resume() {
@@ -468,7 +463,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     a.prog_machine = gcode::machine_moves(&lines);
     a.prog_open_modes = gcode::open_modes(&lines);
     ui.set_loaded_info(job_info(a).into());
-    ui.set_progress_left(format!("≈ {}", fmt_duration(Duration::from_secs_f32(a.est[0]))).into());
+    ui.set_progress_left(format!("≈ {}", fmt_estimate(a.est[0])).into());
     a.job_hash = text_hash(&text);
     a.resume_hint = match resume_offer(a.pending_resume.as_ref(), a.resume_hash, &path, a.job_hash) {
         ResumeOffer::Line(l) => Some(l),

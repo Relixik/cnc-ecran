@@ -199,12 +199,14 @@ fn writes_setting(line: &str) -> bool {
             .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()) && r.contains('='))
 }
 
-/// Ligne de démarrage qui déplace la machine : des axes hors réglage de décalage (G10, G92, G43.1), ou G28/G30.
+/// Ligne de démarrage qui déplace la machine (des axes hors réglage de décalage G10, G92, G43.1, ou G28/G30) ou
+/// démarre la broche (M3/M4).
 fn startup_moves(line: &str) -> bool {
     let w = words(&line.to_ascii_uppercase());
     let g = |n: i32| w.iter().any(|&(c, v)| c == b'G' && code(v) == n);
     let axes = w.iter().any(|&(c, _)| matches!(c, b'X' | b'Y' | b'Z'));
-    g(280) || g(300) || (axes && !g(100) && !g(920) && !g(431))
+    let spindle = w.iter().any(|&(c, v)| c == b'M' && matches!(code(v), 30 | 40));
+    g(280) || g(300) || spindle || (axes && !g(100) && !g(920) && !g(431))
 }
 
 fn is_jog(line: &str) -> bool {
@@ -1059,7 +1061,7 @@ impl Worker {
             Line::Startup(n, line) => {
                 if startup_moves(&line) {
                     self.emit(Ev::Notice(format!(
-                        "Ligne de démarrage « {s} » : GRBL l'exécute à chaque redémarrage (connexion, STOP) et elle déplace la machine. Vide-la avec « $N{n}= »."
+                        "Ligne de démarrage « {s} » : GRBL l'exécute à chaque redémarrage (connexion, STOP) et elle déplace la machine ou démarre la broche. Vide-la avec « $N{n}= »."
                     )));
                 }
                 self.emit(Ev::Console {

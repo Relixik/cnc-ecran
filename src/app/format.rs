@@ -29,6 +29,11 @@ pub(super) fn fmt_duration(d: Duration) -> String {
     }
 }
 
+/// Durée estimée en secondes ; « ? » si l'estimation n'en est pas une (coordonnée absurde d'un fichier abîmé).
+pub(super) fn fmt_estimate(secs: f32) -> String {
+    Duration::try_from_secs_f32(secs).map_or_else(|_| "?".into(), fmt_duration)
+}
+
 pub(super) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

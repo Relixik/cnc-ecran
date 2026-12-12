@@ -147,6 +147,17 @@ impl Modal {
         s
     }
 
+    /// `frame_line` in mm, absolute, units per minute: the lines the screen adds give their own values in those.
+    pub fn mm_frame_line(&self) -> String {
+        Modal {
+            inches: false,
+            absolute: true,
+            inverse_time: false,
+            ..self.clone()
+        }
+        .frame_line()
+    }
+
     /// One line that puts GRBL back in this state (spindle aside), before the program goes on with `next`. A probe or
     /// arc mode becomes G80: an axis word left alone must not start a probe, and GRBL refuses G2/G3 without one
     /// (error:26), dropping the whole line. Under G80 GRBL refuses any axis word, even on G28/G30 (error:31): before
@@ -367,13 +378,7 @@ pub fn xy_return_line(modal: &Modal, xy: [Option<f64>; 2]) -> Option<String> {
     if axes.is_empty() {
         return None;
     }
-    let mm = Modal {
-        inches: false,
-        absolute: true,
-        inverse_time: false,
-        ..modal.clone()
-    };
-    Some(format!("{} G0{axes}", mm.frame_line()))
+    Some(format!("{} G0{axes}", modal.mm_frame_line()))
 }
 
 /// First M6 of a file (1-based line) a resume cannot handle: the X/Y it happens at comes from relative moves, or the

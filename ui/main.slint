@@ -382,7 +382,8 @@ export component AppWindow inherits Window {
                         bg: Pal.error;
                         border-width: 2px;
                         border-color: root.connected ? white : Pal.line;
-                        clicked => {
+                        // Sur l'appui : un doigt qui glisse hors du bouton avant de se lever arrête quand même.
+                        down => {
                             root.stop();
                         }
                     }

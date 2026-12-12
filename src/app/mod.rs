@@ -132,8 +132,9 @@ pub(super) struct App {
     tool_change_z: Option<f32>,
     /// Avertissement « hors limites » affiché sur la page Usinage.
     job_warning: String,
-    /// Segment du parcours où se trouve la fraise pendant l'usinage.
+    /// Segment du parcours où se trouve la fraise pendant l'usinage, et celui où il a commencé (reprise).
     exec_seg: usize,
+    start_seg: usize,
     path_env: Option<([f32; 3], [f32; 3])>,
     wpos: Option<[f32; 3]>,
     has_wco: bool,
@@ -244,6 +245,7 @@ impl App {
             path_last: (None, None),
             path_env: None,
             exec_seg: 0,
+            start_seg: 0,
             job_warning: String::new(),
             // Vitesse max annoncée de la 4040-PRO MAX, en attendant `$110`-`$112`.
             rates: [2000.0, 2000.0, 1000.0],

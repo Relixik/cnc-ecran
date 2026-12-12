@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
-use crate::actions::Action;
+use crate::actions::{self, Action};
 use crate::job::files;
 use crate::job::toolpath;
 use crate::machine::link::{self, SIM_PORT, rt};
@@ -14,7 +14,7 @@ use crate::{AppWindow, ConsoleLine};
 
 use super::AppRef;
 use super::file_list::{file_detail, file_preview, gcodes_relative, read_program, refresh_files};
-use super::perform::{free_step, jog_params, power_off, screen_act, screen_command};
+use super::perform::{free_step, gate, jog_params, power_off, screen_act, screen_command};
 use super::publish::set_msg;
 use super::settings_view::{edit_title, setting_field, surf_values};
 
@@ -446,6 +446,13 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
         move |i| {
             let Some(ui) = weak.upgrade() else { return };
             let a = app.borrow();
+            // Lire et analyser le fichier bloque ce thread, qui traite le STOP et l'homme mort du jog web.
+            let g = gate(&ui, &a);
+            if g.job_running || actions::moving(&g) {
+                ui.set_selected_detail("Aperçu indisponible pendant un mouvement".into());
+                ui.set_preview_image(slint::Image::default());
+                return;
+            }
             let history = ui.get_files_root() == 2;
             let path = match history {
                 true => a.history.get(i as usize).map(|r| PathBuf::from(&r.path)),
@@ -473,8 +480,8 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
             let Some(ui) = weak.upgrade() else { return };
-            if app.borrow().job_running {
-                set_msg(&ui, "Impossible pendant un usinage", true);
+            if let Some(e) = closing_refusal(&ui, &app.borrow()) {
+                set_msg(&ui, e, true);
                 return;
             }
             match power_off() {
@@ -523,10 +530,9 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
     ui.on_restart_app({
         let (app, weak) = (app.clone(), ui.as_weak());
         move || {
-            if app.borrow().job_running {
-                if let Some(ui) = weak.upgrade() {
-                    set_msg(&ui, "Impossible pendant un usinage", true);
-                }
+            let Some(ui) = weak.upgrade() else { return };
+            if let Some(e) = closing_refusal(&ui, &app.borrow()) {
+                set_msg(&ui, e, true);
                 return;
             }
             std::process::exit(0);
@@ -539,6 +545,18 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
             act(Action::StartJob { load });
         }
     });
+}
+
+/// Why the app must not close the serial port now (restart, power-off).
+fn closing_refusal(ui: &AppWindow, a: &super::App) -> Option<&'static str> {
+    let g = gate(ui, a);
+    if g.job_running {
+        Some("Impossible pendant un usinage")
+    } else if actions::moving(&g) {
+        Some(actions::DISCONNECT_WHILE_MOVING)
+    } else {
+        None
+    }
 }
 
 fn path_view(ui: &AppWindow, app: &AppRef) {

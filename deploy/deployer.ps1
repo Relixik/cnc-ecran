@@ -1,11 +1,13 @@
 # Compile pour le CB1 (via Docker) puis installe et redémarre l'écran CNC.
-# Usage : powershell -File deploy\deployer.ps1 [-Ip 192.168.1.50] [-SansCompiler]
+# Usage : powershell -File deploy\deployer.ps1 [-Ip 192.168.1.50] [-SansCompiler] [-Force]
 param(
     [string]$Ip = "192.168.1.50",
     [string]$User = "cnc",
     [string]$Password = "",
     [string]$HostKey = "",
-    [switch]$SansCompiler
+    [switch]$SansCompiler,
+    # Redémarre même si l'état de l'écran est illisible (appli plantée).
+    [switch]$Force
 )
 $ErrorActionPreference = "Stop"
 $racine = Split-Path -Parent $PSScriptRoot
@@ -18,10 +20,6 @@ if (-not $SansCompiler) {
         cargo build --release --target aarch64-unknown-linux-gnu
     if ($LASTEXITCODE -ne 0) { throw "échec de la compilation" }
 }
-
-# Redémarrer en plein usinage couperait la liaison : la défonceuse, sans relais, continuerait de tourner.
-try { $etat = Invoke-RestMethod -TimeoutSec 5 "http://${Ip}/api/state" } catch { $etat = $null }
-if ($etat -and $etat.job_running) { throw "usinage en cours sur le CB1 : déploiement annulé" }
 
 $ssh = @("-batch", "-hostkey", $HostKey, "-pw", $Password)
 pscp @ssh -q $bin "${User}@${Ip}:/home/${User}/cnc-ecran/cnc-ecran.new"
@@ -51,4 +49,13 @@ S systemctl enable cnc-ecran.service
 S systemctl restart cnc-ecran.service
 sleep 2; systemctl is-active cnc-ecran
 "@ -replace "`r", ""
+# Juste avant le redémarrage : il couperait la liaison, plus de STOP pour un usinage, un jog ou un $H en cours, et la
+# défonceuse, sans relais, continuerait de tourner.
+try { $etat = Invoke-RestMethod -TimeoutSec 5 "http://${Ip}/api/state" } catch { $etat = $null }
+if (-not $etat -and -not $Force) {
+    throw "état de l'écran illisible sur http://${Ip} : déploiement annulé (relancer avec -Force si l'appli est arrêtée)"
+}
+if ($etat -and ($etat.job_running -or $etat.moving)) {
+    throw "machine en mouvement sur le CB1 : déploiement annulé, relancer avec -SansCompiler une fois la machine arrêtée"
+}
 plink @ssh -ssh "${User}@${Ip}" $distant

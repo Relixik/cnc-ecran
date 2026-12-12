@@ -84,12 +84,12 @@ pub(super) fn rereads_modal(line: &str) -> bool {
     !line.trim_start().starts_with('$')
 }
 
-/// « Aller à », « Z en haut » et les zéros envoient G90 ou G21 : l'état modal est relu après, sinon un G91 ou un G20
-/// cru à tort refuserait le lancement suivant.
+/// « Aller à », « Z en haut », les zéros et PALPER Z envoient G90 ou G21 : l'état modal est relu après, sinon un G91
+/// ou un G20 cru à tort refuserait le lancement suivant.
 pub(super) fn action_rereads_modal(action: &Action) -> bool {
     matches!(
         action,
-        Action::Goto { .. } | Action::Zero { .. } | Action::SetWork { .. }
+        Action::Goto { .. } | Action::Zero { .. } | Action::SetWork { .. } | Action::Probe
     )
 }
 

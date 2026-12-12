@@ -185,6 +185,8 @@ details.fold[open] summary { margin-bottom: 8px; }
 /* Narrow screens (tablet): one column, the page scrolls. */
 @media (max-width: 1200px) {
   body { overflow: auto; height: auto; }
+  /* The page scrolls: the header, with the one STOP, stays on screen and wraps instead of overflowing. */
+  header { position: sticky; top: 0; z-index: 3; flex-wrap: wrap; }
   main { grid-template-columns: 1fr; }
   .col { overflow: visible; }
   .center .job { min-height: 0; }

@@ -563,8 +563,7 @@ fn warped(x: f64, y: f64) -> f64 {
 
 /// Probes the grid through the link and returns the `[PRB]` contacts, and the events.
 fn probe_grid(w: &mut Worker, rx: &Receiver<Ev>, points: &[[f64; 2]]) -> (Vec<[f64; 3]>, Vec<Ev>) {
-    let p = crate::leveling::heightmap::ProbeParams::default();
-    let prog = crate::leveling::heightmap::probe_program(points, &p, 0.0, true);
+    let prog = crate::leveling::heightmap::probe_program(points, 0.0, true);
     w.handle_cmd(Cmd::StartJob(prog.into()));
     let evs = run_job(w, rx, Duration::from_secs(20));
     let contacts = evs
@@ -1808,7 +1807,8 @@ fn a_startup_line_that_moves_is_reported() {
         w.pump().unwrap();
     }
     assert_eq!(port.lines().last().map(String::as_str), Some("$N"));
-    port.answer("$N0=G54G21\r\n$N1=G0X10\r\nok\r\n");
+    // A startup line that starts the spindle is as dangerous after a STOP as one that moves.
+    port.answer("$N0=G54G21\r\n$N1=G0X10\r\n$N2=M3S1000\r\nok\r\n");
     w.pump().unwrap();
     let notes: Vec<String> = rx
         .try_iter()
@@ -1817,8 +1817,9 @@ fn a_startup_line_that_moves_is_reported() {
             _ => None,
         })
         .collect();
-    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].contains("$N1=G0X10"), "{notes:?}");
+    assert!(notes[1].contains("$N2=M3S1000"), "{notes:?}");
 }
 
 /// Suspends a scripted job on its M6 and resumes it: returns the lines sent before the resume.

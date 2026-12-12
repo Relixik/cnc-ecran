@@ -6,6 +6,17 @@ use std::path::{Path, PathBuf};
 
 use crate::actions::SettingField;
 
+/// Writes through a temp file renamed over `path`: a power cut mid-write leaves the old file, never a truncated one.
+pub fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Clés numériques de `reglages.txt`.
 const KEYS: [(&str, SettingField); 14] = [
     ("palpage_epaisseur_plaque", SettingField::Plate),
@@ -175,7 +186,7 @@ impl Settings {
             "# 1 si un relais sur la sortie broche de GRBL commande la défonceuse, 0 sinon\nbroche_relais = {}\n",
             u8::from(self.spindle_relay)
         );
-        std::fs::write(Self::path(dir), text)
+        write_atomic(&Self::path(dir), &text)
     }
 
     pub fn surfacing(&self) -> crate::surfacing::Surfacing {
@@ -261,7 +272,7 @@ fn macros_text(macros: &[(String, Vec<String>)]) -> String {
 /// Réécrit `macros.txt` (les commentaires ajoutés à la main sont perdus).
 pub fn save_macros(macros: &[(String, Vec<String>)]) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir())?;
-    std::fs::write(macros_path(), macros_text(macros))
+    write_atomic(&macros_path(), &macros_text(macros))
 }
 
 #[cfg(test)]
@@ -397,6 +408,21 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(Settings::path(&dir), "broche_relais = 1\n").unwrap();
         assert!(Settings::load_from(&dir).spindle_relay);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A power cut while saving must leave the previous file, not an empty one: the plate would fall back to its
+    /// default and every Z zero would be off by the difference. A write that fails leaves the old file whole.
+    #[test]
+    fn a_failed_save_keeps_the_previous_file() {
+        let dir = std::env::temp_dir().join(format!("cnc-ecran-atomic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(Settings::path(&dir), "palpage_epaisseur_plaque = 15.35\n").unwrap();
+        // The temp file cannot be created: the write is refused before touching the real one.
+        std::fs::create_dir_all(dir.join("reglages.txt.tmp")).unwrap();
+        assert!(Settings::default().save_in(&dir).is_err());
+        assert_eq!(Settings::load_from(&dir).plate, 15.35);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

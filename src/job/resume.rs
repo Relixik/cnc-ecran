@@ -96,18 +96,13 @@ pub fn build(lines: &[String], tp: &Toolpath, n: usize, raise: Raise) -> Result<
         .map(|f| f.min(300.0))
         .unwrap_or(100.0);
 
-    let mm = Modal {
-        inches: false,
-        absolute: true,
-        inverse_time: false,
-        ..modal.clone()
-    };
-    let mut out = vec![mm.frame_line(), raise.line()];
+    let mut out = vec![modal.mm_frame_line(), raise.line()];
     out.extend(modal.spindle_lines());
     out.push(format!("G0 X{} Y{}", fmt(start[0]), fmt(start[1])));
-    // Une ligne en rapide descend elle-même. Après une remontée machine, redescendre ferait passer la ligne à la
-    // hauteur de coupe d'avant.
-    if Modal::after(&lines[..=n]).motion != 0 && !retracted {
+    // Un rapide qui nomme Z descend lui-même ; sans Z, il resterait à la hauteur de remontée. Après une remontée
+    // machine, redescendre ferait passer la ligne à la hauteur de coupe d'avant.
+    let rapid_z = Modal::after(&lines[..=n]).motion == 0 && words(&lines[n]).iter().any(|&(c, _)| c == b'Z');
+    if !rapid_z && !retracted {
         out.push(format!("G0 Z{}", fmt((start[2] + 2.0).min(tp.max[2]).max(start[2]))));
         out.push(format!("G1 Z{} F{}", fmt(start[2]), fmt(plunge as f32)));
     }
@@ -309,6 +304,19 @@ mod tests {
         assert_eq!(r.lines[0], "G21 G90 G17 G94");
         assert!(
             !r.lines[..r.preamble].iter().any(|l| l.contains("G54")),
+            "{:?}",
+            &r.lines[..r.preamble]
+        );
+    }
+
+    /// Un rapide sans Z laisse la fraise à la hauteur de remontée : l'approche doit la redescendre, sinon chaque
+    /// coupe jusqu'au prochain mot Z se fait en l'air.
+    #[test]
+    fn a_rapid_without_z_still_gets_the_approach() {
+        let (lines, tp) = prog(&["G21G90", "G0Z5", "G0X0Y0", "G1Z-2F100", "G1X20F600", "G0X0Y10", "G1X20"]);
+        let r = build(&lines, &tp, 5, Raise::Machine(-1.0)).unwrap();
+        assert!(
+            r.lines[..r.preamble].contains(&"G1 Z-2 F300".to_string()),
             "{:?}",
             &r.lines[..r.preamble]
         );

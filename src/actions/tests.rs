@@ -94,6 +94,10 @@ fn check_set_macros_refuses_what_macros_txt_cannot_hold() {
         assert!(set(vec![bad.clone()]).is_err(), "{bad:?}");
     }
     assert!(set((0..7).map(|i| m(&format!("M{i}"), &["G0 Z5"])).collect()).is_err());
+    // 79 useful characters, as at the console: GRBL gets the line without its comment and spaces.
+    let long_comment = "G53 G0 Z-1 (remonte tout en haut de la course avant de deplacer X et Y vers le zero)";
+    assert!(set(vec![m("Haut", &[long_comment])]).is_ok());
+    assert!(set(vec![m("Long", &[&format!("G0 X{}", "1".repeat(80))])]).is_err());
 }
 
 #[test]
@@ -605,6 +609,41 @@ fn check_probes_and_gotos_wait_for_the_new_origin() {
             "{a:?}"
         );
     }
+}
+
+/// With a valid map, a Z zero adds the map height found with the last reported origin: just after an X/Y zero, that
+/// origin is the old one and Z0 would be off by the map's height there.
+#[test]
+fn check_z_zeros_wait_for_the_new_origin_with_a_map() {
+    let g = Gate {
+        origin_settling: true,
+        map_valid: true,
+        ..idle()
+    };
+    for a in [
+        Action::Zero {
+            x: false,
+            y: false,
+            z: true,
+        },
+        Action::Zero {
+            x: true,
+            y: true,
+            z: true,
+        },
+        Action::SetWork { axis: 'z', value: 0.0 },
+    ] {
+        assert_eq!(check(&a, &g).unwrap_err(), ORIGIN_SETTLING, "{a:?}");
+        let no_map = Gate { map_valid: false, ..g };
+        assert!(check(&a, &no_map).is_ok(), "{a:?}");
+    }
+    let xy = Action::Zero {
+        x: true,
+        y: true,
+        z: false,
+    };
+    assert!(check(&xy, &g).is_ok());
+    assert!(check(&Action::SetWork { axis: 'X', value: 0.0 }, &g).is_ok());
 }
 
 #[test]
