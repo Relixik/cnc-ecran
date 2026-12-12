@@ -2,8 +2,8 @@
 
 import { ListView } from "std-widgets.slint";
 import { Icons } from "../icons.slint";
-import { Pal } from "../theme.slint";
-import { Btn, Panel } from "../widgets.slint";
+import { Pal, Type, Space } from "../theme.slint";
+import { Btn, BtnRole, Panel, Notice, NoticeKind } from "../widgets.slint";
 import { ConsoleLine } from "../types.slint";
 
 export component ConsolePage inherits VerticalLayout {
@@ -19,16 +19,16 @@ export component ConsolePage inherits VerticalLayout {
     callback toggle-hide-ok();
     callback clear-console();
 
-    padding: 8px;
+    padding: Space.md;
     Panel {
         title: "Console";
         icon: Icons.console;
         VerticalLayout {
-            padding: 8px;
-            spacing: 8px;
+            padding: Space.md;
+            spacing: Space.md;
             cbox := Rectangle {
-                border-radius: 4px;
-                background: #0e0e0e;
+                border-radius: Space.radius;
+                background: Pal.bg;
                 property <length> bottom: min(0px, cl.visible-height - cl.content-height);
                 // En bas : les nouvelles lignes restent visibles ; remonté : on ne bouge pas.
                 property <bool> at-bottom: cl.content-y <= self.bottom + 4px;
@@ -44,42 +44,41 @@ export component ConsolePage inherits VerticalLayout {
                     }
                     for l in root.console: Text {
                         text: (l.kind == 1 ? "› " : "  ") + l.text;
-                        color: l.kind == 1 ? #64b5f6 : l.kind == 2 ? #ff8a80 : #cfcfcf;
-                        font-size: 14px;
+                        color: l.kind == 1 ? Pal.info-text : l.kind == 2 ? Pal.error-text : Pal.text;
+                        font-size: Type.mono;
                         font-family: "DejaVu Sans Mono";
                         wrap: word-wrap;
                     }
                 }
                 if !cbox.at-bottom: Btn {
-                    x: cbox.width - self.width - 12px;
-                    y: cbox.height - self.height - 12px;
-                    width: 110px;
-                    height: 48px;
-                    text: "BAS";
+                    x: cbox.width - self.width - Space.lg;
+                    y: cbox.height - self.height - Space.lg;
+                    width: 150px;
+                    height: Space.target;
+                    text: "Aller en bas";
                     icon: Icons.down;
-                    bg: Pal.info;
+                    role: BtnRole.primary;
                     clicked => {
                         cl.content-y = cbox.bottom;
                         cbox.follow = true;
                     }
                 }
             }
-            if root.soft-limits-warning != "": Text {
+            if root.soft-limits-warning != "": Notice {
+                kind: NoticeKind.warning;
                 text: root.soft-limits-warning;
-                color: Pal.warning;
-                font-size: 13px;
-                wrap: word-wrap;
             }
             HorizontalLayout {
-                height: 48px;
-                spacing: 6px;
-                Btn { horizontal-stretch: 2; text: "SAISIR G-CODE"; icon: Icons.keyboard; bg: Pal.primary; enabled: root.manual; clicked => { root.edit(20); } }
+                height: Space.target;
+                spacing: Space.sm;
+                Btn { horizontal-stretch: 2; text: "Saisir du G-code…"; icon: Icons.keyboard; role: BtnRole.primary; enabled: root.manual; clicked => { root.edit(20); } }
                 Btn { text: "$$"; enabled: root.manual-setup; clicked => { root.command("$$"); } }
                 Btn { text: "$#"; enabled: root.manual-setup; clicked => { root.command("$#"); } }
                 Btn { text: "$G"; enabled: root.manual-setup; clicked => { root.command("$G"); } }
                 Btn { text: "$I"; enabled: root.manual-setup; clicked => { root.command("$I"); } }
-                Btn { text: root.hide-ok ? "AFFICHER OK" : "MASQUER OK"; bg: root.hide-ok ? Pal.info : Pal.btn; clicked => { root.toggle-hide-ok(); } }
-                Btn { text: "EFFACER"; icon: Icons.close; clicked => { root.clear-console(); } }
+                // Bascule : contour quand les « ok » sont masqués, libellé fixe.
+                Btn { text: "Masquer ok"; icon: root.hide-ok ? Icons.check : ""; role: root.hide-ok ? BtnRole.toggle-on : BtnRole.normal; clicked => { root.toggle-hide-ok(); } }
+                Btn { text: "Effacer"; icon: Icons.close; clicked => { root.clear-console(); } }
             }
         }
     }

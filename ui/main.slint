@@ -1,8 +1,8 @@
 // Interface tactile 1024x600 pour CNC GRBL — thème sombre à panneaux.
 import { ListView } from "std-widgets.slint";
 import { Icons } from "icons.slint";
-import { Pal } from "theme.slint";
-import { Icon, Btn, NavItem, Caption, HoldBtn, WcsRow } from "widgets.slint";
+import { Pal, Type, Space } from "theme.slint";
+import { Icon, Btn, BtnRole, NavItem, Hint, HoldBtn, WcsRow, StatePill, Dialog } from "widgets.slint";
 import "fonts/Roboto-Regular.ttf";
 import "fonts/Roboto-Medium.ttf";
 import "fonts/Roboto-Bold.ttf";
@@ -213,19 +213,19 @@ export component AppWindow inherits Window {
     HorizontalLayout {
         // ===== Barre de navigation =====
         Rectangle {
-            width: 88px;
+            width: Space.nav-rail;
             background: Pal.surface;
             VerticalLayout {
                 Rectangle {
-                    height: 60px;
+                    height: Space.top-bar;
                     background: Pal.primary;
                     VerticalLayout {
                         alignment: center;
                         HorizontalLayout {
                             alignment: center;
                             spacing: 6px;
-                            Icon { commands: Icons.spindle; s: 22px; fill: white; }
-                            Text { text: "CNC"; color: white; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                            Icon { commands: Icons.spindle; s: 22px; fill: Pal.on-color; }
+                            Text { text: "CNC"; color: Pal.on-color; font-size: Type.title; font-weight: 700; vertical-alignment: center; }
                         }
                     }
                 }
@@ -248,7 +248,7 @@ export component AppWindow inherits Window {
         VerticalLayout {
             // ===== Barre du haut =====
             Rectangle {
-                height: 60px;
+                height: Space.top-bar;
                 background: Pal.surface;
                 Rectangle {
                     y: parent.height - 1px;
@@ -256,23 +256,29 @@ export component AppWindow inherits Window {
                     background: Pal.line;
                 }
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 2px;
-                    padding-top: 2px;
-                    padding-bottom: 2px;
-                    spacing: 10px;
-                    // Un appui sur le titre ouvre le choix du repère de travail
+                    padding-left: Space.lg;
+                    padding-right: Space.xxs;
+                    padding-top: Space.xxs;
+                    padding-bottom: Space.xxs;
+                    spacing: Space.md;
+                    // Un appui ouvre le choix du repère de travail
                     Rectangle {
-                        border-radius: 4px;
-                        background: wta.pressed ? #ffffff10 : transparent;
+                        width: 132px;
+                        border-radius: Space.radius;
+                        background: wta.pressed ? Pal.surface.brighter(0.35) : transparent;
                         VerticalLayout {
                             alignment: center;
-                            padding-right: 6px;
-                            Text { text: "Genmitsu 4040-PRO MAX"; color: Pal.text; font-size: 16px; font-weight: 500; }
                             Text {
-                                text: root.connected ? root.port-name + "  ·  repère " + root.wcs + " ›" : "aucune machine connectée";
-                                color: root.connected ? Pal.text : Pal.dim;
-                                font-size: 13px;
+                                text: root.connected ? "Repère " + root.wcs + " ›" : "Déconnecté";
+                                color: root.connected && wta.enabled ? Pal.text : Pal.dim;
+                                font-size: Type.body;
+                                font-weight: 500;
+                            }
+                            Text {
+                                text: root.connected ? root.port-name : "Aucune machine";
+                                color: Pal.dim;
+                                font-size: Type.caption;
+                                overflow: elide;
                             }
                         }
                         wta := TouchArea {
@@ -280,33 +286,18 @@ export component AppWindow inherits Window {
                             clicked => { root.wcs-open = true; }
                         }
                     }
-                    // Pastille d'état
                     VerticalLayout {
                         alignment: center;
                         horizontal-stretch: 0;
-                        Rectangle {
-                            height: 30px;
-                            border-radius: 15px;
-                            background: root.state-color.with-alpha(0.18);
-                            border-width: 1px;
-                            border-color: root.state-color.with-alpha(0.5);
-                            HorizontalLayout {
-                                padding-left: 12px;
-                                padding-right: 14px;
-                                spacing: 8px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Rectangle { width: 9px; height: 9px; border-radius: 4.5px; background: root.state-color; }
-                                }
-                                Text { text: root.state-text; color: Pal.text; font-size: 14px; font-weight: 500; vertical-alignment: center; }
-                            }
-                        }
+                        StatePill { text: root.state-text; c: root.state-color; }
                     }
+                    // Retour de la dernière action : jusqu'à trois lignes, en rouge clair si refusée.
                     Text {
                         horizontal-stretch: 1;
                         text: root.message;
-                        color: root.message-error ? #ff8a80 : Pal.dim;
-                        font-size: 13px;
+                        color: root.message-error ? Pal.error-text : Pal.dim;
+                        font-size: Type.caption;
+                        font-weight: root.message-error ? 500 : 400;
                         vertical-alignment: center;
                         wrap: word-wrap;
                         overflow: elide;
@@ -314,9 +305,9 @@ export component AppWindow inherits Window {
                     if root.locked: VerticalLayout {
                         alignment: center;
                         HoldBtn {
-                            width: 118px;
-                            height: 44px;
-                            text: "DÉVERROUILLER";
+                            width: 150px;
+                            height: Space.target;
+                            text: "Libérer l'écran";
                             icon: Icons.unlock;
                             activated => {
                                 root.locked = false;
@@ -326,11 +317,10 @@ export component AppWindow inherits Window {
                     if !root.locked && root.job-running: VerticalLayout {
                         alignment: center;
                         Btn {
-                            width: 118px;
-                            height: 44px;
-                            text: "VERROUILLER";
+                            width: 150px;
+                            height: Space.target;
+                            text: "Verrouiller";
                             icon: Icons.lock;
-                            size: 12px;
                             clicked => {
                                 root.locked = true;
                             }
@@ -339,13 +329,13 @@ export component AppWindow inherits Window {
                     if !root.locked && !root.job-running: VerticalLayout {
                         alignment: center;
                         Btn {
-                            width: 132px;
-                            height: 44px;
-                            text: root.state-kind == 4 ? "DÉBLOQUER" : "PRISE D'ORIGINE";
-                            size: root.state-kind == 4 ? 14px : 12px;
+                            width: 150px;
+                            height: Space.target;
+                            text: root.state-kind == 4 ? "Déverrouiller" : "Prise d'origine";
+                            sub: root.state-kind == 4 ? "$X" : "$H";
                             icon: root.state-kind == 4 ? Icons.unlock : Icons.home;
                             enabled: root.manual && (root.state-kind == 1 || root.state-kind == 4);
-                            bg: root.state-kind == 4 ? Pal.warning : Pal.btn;
+                            role: root.state-kind == 4 && self.enabled ? BtnRole.warning : BtnRole.normal;
                             clicked => {
                                 root.command(root.state-kind == 4 ? "$X" : "$H");
                             }
@@ -354,16 +344,17 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         alignment: center;
                         Btn {
-                            width: 112px;
-                            height: 44px;
-                            text: root.state-kind == 3 ? "REPRISE" : "PAUSE";
+                            width: 120px;
+                            height: Space.stop;
+                            text: root.state-kind == 3 ? "Reprise" : "Pause";
                             icon: root.state-kind == 3 ? Icons.play : Icons.pause;
+                            big: true;
                             // Toujours possible connecté, comme STOP : GRBL dit Idle pendant un G4 et jusqu'au rapport qui
                             // suit un envoi. Verrouillé : la reprise demande de déverrouiller.
                             enabled: root.connected && !(root.locked && root.state-kind == 3);
-                            bg: root.state-kind == 3 ? Pal.success : Pal.warning;
+                            role: root.state-kind == 3 ? BtnRole.success : BtnRole.warning;
                             // La pause part à l'appui, comme STOP. La reprise attend le relâchement, et seulement si
-                            // l'appui a commencé sur REPRISE : un Hold arrivé pendant l'appui ne relance rien.
+                            // l'appui a commencé sur Reprise : un Hold arrivé pendant l'appui ne relance rien.
                             property <bool> pressed-hold;
                             down => {
                                 self.pressed-hold = root.state-kind == 3;
@@ -383,13 +374,9 @@ export component AppWindow inherits Window {
                         width: 124px;
                         text: "STOP";
                         icon: Icons.stop;
-                        size: 18px;
-                        weight: 700;
                         icon-size: 24px;
                         enabled: root.connected;
-                        bg: Pal.error;
-                        border-width: 2px;
-                        border-color: root.connected ? white : Pal.line;
+                        role: BtnRole.stop;
                         // Sur l'appui : un doigt qui glisse hors du bouton avant de se lever arrête quand même.
                         down => {
                             root.stop();
@@ -544,6 +531,7 @@ export component AppWindow inherits Window {
                     start-job => { root.start-job(); }
                     edit(a0) => { root.edit(a0); }
                     realtime(a0) => { root.realtime(a0); }
+                    page <=> root.page;
                 }
 
                 // ---- Console ----
@@ -589,285 +577,170 @@ export component AppWindow inherits Window {
         }
     }
 
-    Timer {
-        interval: 4s;
-        running: root.reset-armed;
-        triggered => {
-            root.reset-armed = false;
-        }
-    }
-
-    Timer {
-        interval: 6s;
-        running: root.resume-armed;
-        triggered => {
-            root.resume-armed = false;
-        }
-    }
-
-    Timer {
-        interval: 4s;
-        running: root.restart-armed;
-        triggered => {
-            root.restart-armed = false;
-        }
-    }
-    Timer {
-        interval: 4s;
-        running: root.power-armed;
-        triggered => {
-            root.power-armed = false;
-        }
-    }
-
-    Timer {
-        interval: 4s;
-        running: root.delete-armed;
-        triggered => {
-            root.delete-armed = false;
-        }
-    }
-
     // ===== Macros (fichier macros.txt du CB1) =====
-    // Les fenêtres partent sous la barre du haut : STOP et PAUSE restent accessibles.
-    if root.macros-open: Rectangle {
-        y: 60px;
-        height: root.height - 60px;
-        background: #000000b0;
-        TouchArea {
-            clicked => { root.macros-open = false; }
-        }
-        Rectangle {
-            width: 560px;
-            height: mac-l.preferred-height;
-            border-radius: 4px;
-            background: Pal.surface;
-            TouchArea { }
-            mac-l := VerticalLayout {
-                padding: 16px;
-                spacing: 10px;
-                Text { text: "Macros"; color: Pal.text; font-size: 18px; font-weight: 500; }
-                for m[i] in root.macros: Btn {
-                    height: 56px;
-                    text: m;
-                    icon: Icons.macro;
-                    size: 15px;
-                    enabled: root.can-cmd;
-                    clicked => {
-                        root.run-macro(i);
-                        root.macros-open = false;
-                    }
-                }
-                Btn {
-                    height: 48px;
-                    text: "FERMER";
-                    icon: Icons.close;
-                    clicked => { root.macros-open = false; }
-                }
+    if root.macros-open: Dialog {
+        y: Space.top-bar;
+        height: root.height - Space.top-bar;
+        title: "Macros";
+        icon: Icons.macro;
+        close => { root.macros-open = false; }
+        if !root.can-cmd: Hint { text: "Machine occupée ou hors ligne : les macros attendent qu'elle soit au repos."; }
+        for m[i] in root.macros: Btn {
+            height: Space.stop;
+            text: m;
+            icon: Icons.macro;
+            big: true;
+            enabled: root.can-cmd;
+            clicked => {
+                root.run-macro(i);
+                root.macros-open = false;
             }
         }
     }
 
     // ===== Réglages GRBL ($$), en lecture =====
-    if root.settings-open: Rectangle {
-        y: 60px;
-        height: root.height - 60px;
-        background: #000000b0;
-        TouchArea {
-            clicked => { root.settings-open = false; }
-        }
-        Rectangle {
-            width: 760px;
-            height: 520px;
-            border-radius: 4px;
-            background: Pal.surface;
-            TouchArea { }
-            VerticalLayout {
-                padding: 16px;
-                spacing: 10px;
-                Text { text: "Réglages GRBL ($$) — lecture seule"; color: Pal.text; font-size: 18px; font-weight: 500; }
-                ListView {
-                    for r in root.grbl-settings: HorizontalLayout {
-                        height: 34px;
-                        spacing: 12px;
-                        Text { text: r.name; width: 220px; color: Pal.text; font-size: 15px; font-family: "DejaVu Sans Mono"; vertical-alignment: center; }
-                        Text { text: r.info; color: Pal.dim; font-size: 14px; vertical-alignment: center; overflow: elide; }
-                    }
-                }
-                if root.grbl-settings.length == 0: Caption { text: "Aucun réglage lu : connectez la machine puis appuyez sur RELIRE."; }
-                HorizontalLayout {
-                    height: 48px;
-                    spacing: 8px;
-                    Btn { text: "RELIRE"; icon: Icons.refresh; enabled: root.manual-setup; clicked => { root.command("$$"); } }
-                    Btn { text: "FERMER"; icon: Icons.close; clicked => { root.settings-open = false; } }
-                }
+    if root.settings-open: Dialog {
+        y: Space.top-bar;
+        height: root.height - Space.top-bar;
+        title: "Réglages GRBL ($$), lecture seule";
+        icon: Icons.ruler;
+        card-width: 760px;
+        card-height: 520px;
+        ListView {
+            for r in root.grbl-settings: HorizontalLayout {
+                height: Space.target-min;
+                spacing: Space.lg;
+                Text { text: r.name; width: 220px; color: Pal.text; font-size: Type.mono; font-family: "DejaVu Sans Mono"; vertical-alignment: center; }
+                Text { text: r.info; color: Pal.dim; font-size: Type.body; vertical-alignment: center; overflow: elide; }
             }
+        }
+        if root.grbl-settings.length == 0: Hint { text: "Aucun réglage lu : connecte la machine puis appuie sur Relire."; }
+        HorizontalLayout {
+            height: Space.target;
+            alignment: start;
+            Btn { width: 200px; text: "Relire"; sub: "$$"; icon: Icons.refresh; enabled: root.manual-setup; clicked => { root.command("$$"); } }
         }
     }
 
     // ===== Choix du repère de travail =====
-    if root.wcs-open: Rectangle {
-        y: 60px;
-        height: root.height - 60px;
-        background: #000000b0;
-        TouchArea {
-            clicked => { root.wcs-open = false; }
-        }
-        Rectangle {
-            width: 560px;
-            height: wcs-l.preferred-height;
-            border-radius: 4px;
-            background: Pal.surface;
-            TouchArea { }
-            wcs-l := VerticalLayout {
-                padding: 16px;
-                spacing: 12px;
-                Text { text: "Repère de travail"; color: Pal.text; font-size: 18px; font-weight: 500; }
-                Caption { text: "Le zéro, le palpage et le programme utilisent le repère actif. G54 suffit pour une seule pièce."; wrap: word-wrap; }
-                WcsRow {
-                    height: 64px;
-                    spacing: 6px;
-                    size: 18px;
-                    wcs: root.wcs;
-                    enabled: root.can-setup;
-                    picked(w) => {
-                        root.command(w);
-                        root.wcs-open = false;
-                    }
-                }
-                Btn {
-                    height: 48px;
-                    text: "FERMER";
-                    icon: Icons.close;
-                    clicked => { root.wcs-open = false; }
-                }
+    if root.wcs-open: Dialog {
+        y: Space.top-bar;
+        height: root.height - Space.top-bar;
+        title: "Repère de travail";
+        icon: Icons.target;
+        Hint { text: "Le zéro, le palpage et le programme utilisent le repère actif. G54 suffit pour une seule pièce."; }
+        WcsRow {
+            height: 64px;
+            size: Type.title;
+            wcs: root.wcs;
+            enabled: root.can-setup;
+            chosen(w) => {
+                root.command(w);
+                root.wcs-open = false;
             }
         }
+        if !root.can-setup: Hint { text: "Changement de repère impossible pendant un usinage ou un changement d'outil, ou machine hors repos."; }
     }
 
     // ===== Verrouillage : le contenu ne réagit plus (navigation et barre du haut restent) =====
     if root.locked: Rectangle {
-        x: 88px;
-        y: 60px;
-        width: root.width - 88px;
-        height: root.height - 60px;
+        x: Space.nav-rail;
+        y: Space.top-bar;
+        width: root.width - Space.nav-rail;
+        height: root.height - Space.top-bar;
         TouchArea {
             clicked => {
                 root.locked-touch();
             }
         }
         Rectangle {
-            width: 380px;
-            height: 38px;
+            width: ll.preferred-width;
+            height: Space.target-min;
             x: (parent.width - self.width) / 2;
-            y: parent.height - 50px;
-            border-radius: 19px;
-            background: #000000d0;
-            border-width: 1px;
-            border-color: Pal.warning;
-            HorizontalLayout {
+            y: parent.height - self.height - Space.md;
+            border-radius: self.height / 2;
+            background: Pal.warning;
+            ll := HorizontalLayout {
                 alignment: center;
-                spacing: 8px;
+                padding-left: Space.xl;
+                padding-right: Space.xl;
+                spacing: Space.md;
                 VerticalLayout {
                     alignment: center;
-                    Icon { commands: Icons.lock; s: 18px; fill: Pal.warning; }
+                    Icon { commands: Icons.lock; s: 20px; fill: Pal.bg; }
                 }
-                Text { text: "Écran verrouillé pendant l'usinage"; color: Pal.text; font-size: 13px; vertical-alignment: center; }
+                Text { text: "Écran verrouillé pendant l'usinage"; color: Pal.bg; font-size: Type.body; font-weight: 500; vertical-alignment: center; }
             }
         }
     }
 
     // ===== Pavé de saisie (numérique, ou G-code avec lettres) =====
-    if root.keypad-open: Rectangle {
-        y: 60px;
-        height: root.height - 60px;
-        background: #000000b0;
-        TouchArea { }
+    if root.keypad-open: Dialog {
+        y: Space.top-bar;
+        height: root.height - Space.top-bar;
+        title: root.keypad-title;
+        icon: root.keypad-alpha ? Icons.keyboard : Icons.edit;
+        closable: false;
+        card-width: root.keypad-alpha ? 820px : 420px;
+        card-height: 530px;
         Rectangle {
-            width: root.keypad-alpha ? 820px : 420px;
-            height: 540px;
-            border-radius: 4px;
-            background: Pal.surface;
+            height: 60px;
+            vertical-stretch: 0;
+            border-radius: Space.radius;
+            background: Pal.field;
             clip: true;
-            VerticalLayout {
-                Rectangle {
-                    height: 48px;
-                    background: Pal.header;
-                    vertical-stretch: 0;
-                    HorizontalLayout {
-                        padding-left: 14px;
-                        padding-right: 14px;
-                        spacing: 10px;
-                        VerticalLayout {
-                            alignment: center;
-                            Icon { commands: root.keypad-alpha ? Icons.keyboard : Icons.edit; s: 20px; fill: Pal.dim; }
-                        }
-                        Text { text: root.keypad-title; color: Pal.text; font-size: 14px; font-weight: 500; vertical-alignment: center; wrap: word-wrap; }
-                    }
-                }
-                VerticalLayout {
-                    padding: 12px;
-                    spacing: 8px;
-                    Rectangle {
-                        height: 60px;
-                        vertical-stretch: 0;
-                        border-radius: 4px;
-                        background: Pal.field;
-                        Rectangle {
-                            y: parent.height - 2px;
-                            height: 2px;
-                            background: Pal.primary;
-                        }
-                        Text {
-                            x: 14px;
-                            width: parent.width - 28px;
-                            text: root.keypad-value + "▏";
-                            color: Pal.text;
-                            font-size: 28px;
-                            font-weight: 500;
-                            horizontal-alignment: root.keypad-alpha ? left : right;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
-                    }
-                    HorizontalLayout {
-                        spacing: 12px;
-                        vertical-stretch: 1;
-                        if root.keypad-alpha: VerticalLayout {
-                            spacing: 6px;
-                            for row in [["G", "M", "X", "Y"], ["Z", "F", "S", "T"], ["P", "L", "I", "J"], ["$", "=", "H", "espace"]]: HorizontalLayout {
-                                spacing: 6px;
-                                for k in row: Btn {
-                                    text: k;
-                                    size: k == "espace" ? 14px : 22px;
-                                    bg: #3a2f45;
-                                    clicked => { root.keypad-key(k == "espace" ? "␣" : k); }
-                                }
-                            }
-                        }
-                        VerticalLayout {
-                            spacing: 6px;
-                            for row in [["7", "8", "9"], ["4", "5", "6"], ["1", "2", "3"], ["-", "0", "."]]: HorizontalLayout {
-                                spacing: 6px;
-                                for k in row: Btn {
-                                    text: k;
-                                    size: 24px;
-                                    clicked => { root.keypad-key(k); }
-                                }
-                            }
-                        }
-                    }
-                    HorizontalLayout {
-                        height: 56px;
-                        vertical-stretch: 0;
-                        spacing: 6px;
-                        Btn { icon: Icons.backspace; icon-size: 24px; clicked => { root.keypad-key("⌫"); } }
-                        Btn { text: "EFFACER"; clicked => { root.keypad-key("C"); } }
-                        Btn { text: "ANNULER"; icon: Icons.close; clicked => { root.keypad-cancel(); } }
-                        Btn { text: "VALIDER"; icon: Icons.check; bg: Pal.primary; clicked => { root.keypad-ok(); } }
+            Rectangle {
+                y: parent.height - 2px;
+                height: 2px;
+                background: Pal.primary;
+            }
+            // Aligné à droite dès que la saisie déborde : la fin, où l'on tape, reste visible.
+            kv := Text {
+                x: Space.lg;
+                width: parent.width - 2 * Space.lg;
+                text: root.keypad-value + "▏";
+                color: Pal.text;
+                font-size: Type.value-lg;
+                font-weight: 500;
+                horizontal-alignment: root.keypad-alpha && self.preferred-width <= self.width ? left : right;
+                vertical-alignment: center;
+            }
+        }
+        HorizontalLayout {
+            spacing: Space.lg;
+            vertical-stretch: 1;
+            if root.keypad-alpha: VerticalLayout {
+                spacing: Space.sm;
+                for row in [["G", "M", "X", "Y"], ["Z", "F", "S", "T"], ["P", "L", "I", "J"], ["$", "=", "H", "espace"]]: HorizontalLayout {
+                    spacing: Space.sm;
+                    for k in row: Btn {
+                        text: k;
+                        size: k == "espace" ? Type.button : Type.value-md;
+                        accent: k == "espace" ? transparent : Pal.info-text;
+                        clicked => { root.keypad-key(k == "espace" ? "␣" : k); }
                     }
                 }
             }
+            VerticalLayout {
+                spacing: Space.sm;
+                for row in [["7", "8", "9"], ["4", "5", "6"], ["1", "2", "3"], ["-", "0", "."]]: HorizontalLayout {
+                    spacing: Space.sm;
+                    for k in row: Btn {
+                        text: k;
+                        size: Type.value-md;
+                        clicked => { root.keypad-key(k); }
+                    }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: Space.stop;
+            vertical-stretch: 0;
+            spacing: Space.sm;
+            Btn { icon: Icons.backspace; icon-size: 24px; clicked => { root.keypad-key("⌫"); } }
+            Btn { text: "Effacer"; clicked => { root.keypad-key("C"); } }
+            Btn { text: "Annuler"; icon: Icons.close; clicked => { root.keypad-cancel(); } }
+            Btn { text: "Valider"; icon: Icons.check; role: BtnRole.primary; clicked => { root.keypad-ok(); } }
         }
     }
 }

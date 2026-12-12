@@ -1,11 +1,22 @@
 // Palpage Z avec la plaque.
 
 import { Icons } from "../icons.slint";
-import { Pal } from "../theme.slint";
-import { Icon, Btn, Panel, Segmented, Caption, Field } from "../widgets.slint";
+import { Pal, Type, Space } from "../theme.slint";
+import { Icon, Btn, BtnRole, Panel, Segmented, Caption, Hint, Field, ContactLight } from "../widgets.slint";
 import { AxisInfo } from "../types.slint";
 
-export component ProbePage inherits HorizontalLayout {
+// Choix Palpage Z / Autonivelage PCB, en tête des deux vues de la page Palpage.
+export component ProbeTabs inherits Segmented {
+    in-out property <int> probe-tab;
+    width: 420px;
+    values: ["Palpage Z", "Autonivelage PCB"];
+    current: self.probe-tab;
+    picked(i) => {
+        self.probe-tab = i;
+    }
+}
+
+export component ProbePage inherits VerticalLayout {
     in-out property <int> probe-tab;
     in property <string> probe-plate;
     in property <string> probe-depth;
@@ -21,147 +32,124 @@ export component ProbePage inherits HorizontalLayout {
     callback jog-z(int, float);
     callback probe-z();
 
-    padding: 8px;
-    spacing: 8px;
-    Panel {
-        title: "Palpage Z — plaque de contact";
-        icon: Icons.probe;
-        action-text: "AUTONIVELAGE PCB ›";
-        action => { root.probe-tab = 1; }
-        VerticalLayout {
-            padding: 12px;
-            spacing: 10px;
-            Field { label: "Épaisseur de la plaque (mesurée au pied à coulisse)"; value: root.probe-plate; unit: "mm"; clicked => { root.edit(1); } }
-            HorizontalLayout {
-                spacing: 8px;
-                Field { label: "Descente maximale"; value: root.probe-depth; unit: "mm"; clicked => { root.edit(2); } }
-                Field { label: "Vitesse de palpage"; value: root.probe-feed; unit: "mm/min"; clicked => { root.edit(3); } }
-            }
-            Field { label: "Dégagement après contact"; value: root.probe-retract; unit: "mm"; clicked => { root.edit(4); } }
-            Rectangle { }
-            // Position Z et mini-jog : placer la fraise au-dessus de la plaque sans changer de page
-            zbox := Rectangle {
-                height: 84px;
-                border-radius: 4px;
-                background: Pal.field;
-                property <int> step: 1;
-                property <float> mm: self.step == 0 ? 0.1 : self.step == 1 ? 1 : 10;
-                Rectangle {
-                    x: 0px;
-                    width: 4px;
-                    border-radius: 2px;
-                    background: Pal.ax-z;
-                }
+    padding: Space.md;
+    spacing: Space.md;
+    ProbeTabs { probe-tab <=> root.probe-tab; }
+    HorizontalLayout {
+        spacing: Space.md;
+        Panel {
+            title: "Palpage Z";
+            icon: Icons.probe;
+            VerticalLayout {
+                padding: Space.lg;
+                spacing: Space.md;
+                Field { label: "Épaisseur de la plaque (mesurée au pied à coulisse)"; value: root.probe-plate; unit: "mm"; clicked => { root.edit(1); } }
                 HorizontalLayout {
-                    padding-left: 14px;
-                    padding-right: 8px;
-                    padding-top: 8px;
-                    padding-bottom: 8px;
-                    spacing: 8px;
-                    Text { text: "Z"; width: 24px; color: Pal.ax-z; font-size: 30px; font-weight: 700; vertical-alignment: center; }
-                    VerticalLayout {
-                        alignment: center;
-                        Text { text: root.axes[2].work; color: Pal.text; font-size: 28px; font-weight: 500; horizontal-alignment: right; }
-                        Text { text: "machine " + root.axes[2].machine; color: Pal.dim; font-size: 13px; horizontal-alignment: right; }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 2px;
-                        Caption { text: "Pas (mm)"; font-size: 12px; }
-                        Segmented { width: 150px; values: ["0.1", "1", "10"]; current <=> zbox.step; }
-                    }
-                    for d in [1, -1]: Btn {
-                        width: 68px;
-                        icon: d > 0 ? Icons.up : Icons.down;
-                        text: d > 0 ? "Z+" : "Z-";
-                        vertical: true;
-                        fg: Pal.ax-z;
-                        enabled: root.can-move;
-                        down => { root.jog-z(d, zbox.mm); }
-                    }
+                    spacing: Space.md;
+                    Field { label: "Descente maximale"; value: root.probe-depth; unit: "mm"; clicked => { root.edit(2); } }
+                    Field { label: "Vitesse de palpage"; value: root.probe-feed; unit: "mm/min"; clicked => { root.edit(3); } }
                 }
-            }
-            Btn {
-                height: 64px;
-                text: "LANCER LE PALPAGE Z";
-                icon: Icons.zdown;
-                size: 17px;
-                icon-size: 24px;
-                bg: Pal.primary;
-                enabled: root.can-cmd && !root.probe-contact;
-                clicked => { root.probe-z(); }
-            }
-        }
-    }
-    VerticalLayout {
-        width: 300px;
-        spacing: 8px;
-        Panel {
-            title: "Test du circuit";
-            icon: Icons.contact;
-            VerticalLayout {
-                padding: 12px;
-                spacing: 10px;
-                Rectangle {
-                    height: 76px;
-                    border-radius: 4px;
-                    background: root.probe-contact ? Pal.success.with-alpha(0.25) : Pal.field;
-                    border-width: 1px;
-                    border-color: root.probe-contact ? Pal.success : Pal.line;
-                    VerticalLayout {
-                        alignment: center;
-                        spacing: 4px;
-                        HorizontalLayout {
-                            alignment: center;
-                            Icon { commands: Icons.contact; s: 30px; fill: root.probe-contact ? Pal.success : Pal.faint; }
-                        }
-                        Text {
-                            text: root.probe-contact ? "CONTACT" : "Pas de contact";
-                            color: root.probe-contact ? Pal.text : Pal.dim;
-                            font-size: 18px;
-                            font-weight: 500;
-                            horizontal-alignment: center;
-                        }
-                    }
-                }
-                Caption {
-                    text: "Touchez la plaque avec la pince : le voyant doit s'allumer. Sinon, vérifiez le branchement avant de palper.";
-                    wrap: word-wrap;
-                }
-            }
-        }
-        Panel {
-            title: "Dernier palpage";
-            icon: Icons.zdown;
-            vertical-stretch: 0;
-            prb := Rectangle {
-                height: pr.preferred-height;
-                property <color> c: root.probe-result-kind == 1 ? Pal.success : root.probe-result-kind == 2 ? Pal.error : Pal.faint;
-                pr := HorizontalLayout {
-                    padding: 12px;
-                    spacing: 10px;
-                    Rectangle { width: 4px; border-radius: 2px; background: prb.c; }
-                    Text {
-                        text: root.probe-result;
-                        color: root.probe-result-kind == 0 ? Pal.dim : Pal.text;
-                        font-size: 13px;
-                        wrap: word-wrap;
-                    }
-                }
-            }
-        }
-        Panel {
-            title: "Déroulement";
-            icon: Icons.info;
-            VerticalLayout {
-                padding: 12px;
-                spacing: 6px;
-                Caption { text: "1. Plaque posée sur la pièce, sous la fraise"; wrap: word-wrap; }
-                Caption { text: "2. Pince sur la fraise"; wrap: word-wrap; }
-                Caption { text: "3. Descente lente jusqu'au contact"; wrap: word-wrap; }
-                Caption { text: "4. Dessus de la pièce = Z0, puis remontée"; wrap: word-wrap; }
-                Caption { text: "5. Retirez la plaque et la pince"; wrap: word-wrap; }
+                Field { label: "Dégagement après contact"; value: root.probe-retract; unit: "mm"; clicked => { root.edit(4); } }
                 Rectangle { }
+                // Position Z et mini-jog : placer la fraise au-dessus de la plaque sans changer de page
+                zbox := Rectangle {
+                    height: 76px;
+                    border-radius: Space.radius;
+                    background: Pal.field;
+                    property <int> step: 1;
+                    property <float> mm: self.step == 0 ? 0.1 : self.step == 1 ? 1 : 10;
+                    Rectangle {
+                        x: 0px;
+                        width: 4px;
+                        background: Pal.ax-z;
+                    }
+                    HorizontalLayout {
+                        padding-left: Space.lg;
+                        padding-right: Space.md;
+                        padding-top: Space.md;
+                        padding-bottom: Space.md;
+                        spacing: Space.md;
+                        Text { text: "Z"; width: 24px; color: Pal.ax-z; font-size: Type.value-lg; font-weight: 700; vertical-alignment: center; }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: root.axes[2].work; color: Pal.text; font-size: Type.value-lg; font-weight: 500; horizontal-alignment: right; }
+                            Text { text: "machine " + root.axes[2].machine; color: Pal.dim; font-size: Type.caption; horizontal-alignment: right; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: Space.xxs;
+                            Caption { text: "Pas (mm)"; font-size: Type.caption; }
+                            Segmented { width: 150px; values: ["0.1", "1", "10"]; current <=> zbox.step; }
+                        }
+                        for d in [1, -1]: Btn {
+                            width: 68px;
+                            icon: d > 0 ? Icons.up : Icons.down;
+                            text: d > 0 ? "Z+" : "Z−";
+                            vertical: true;
+                            accent: Pal.ax-z;
+                            enabled: root.can-move;
+                            down => { root.jog-z(d, zbox.mm); }
+                        }
+                    }
+                }
+                Btn {
+                    height: Space.stop;
+                    text: "Palper Z";
+                    icon: Icons.zdown;
+                    big: true;
+                    role: BtnRole.primary;
+                    enabled: root.can-cmd && !root.probe-contact;
+                    clicked => { root.probe-z(); }
+                }
+            }
+        }
+        VerticalLayout {
+            width: 300px;
+            spacing: Space.md;
+            Panel {
+                title: "Test de la sonde";
+                icon: Icons.contact;
+                vertical-stretch: 0;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.md;
+                    ContactLight { height: 64px; on: root.probe-contact; icon-size: 28px; }
+                    Hint { text: "Touche la plaque avec la pince : le voyant doit s'allumer. Sinon, vérifie le branchement avant de palper."; }
+                }
+            }
+            Panel {
+                title: "Dernier palpage";
+                icon: Icons.zdown;
+                vertical-stretch: 0;
+                prb := Rectangle {
+                    height: pr.preferred-height;
+                    property <color> c: root.probe-result-kind == 1 ? Pal.success : root.probe-result-kind == 2 ? Pal.error : Pal.faint;
+                    pr := HorizontalLayout {
+                        padding: Space.lg;
+                        spacing: Space.md-lg;
+                        Rectangle { width: 4px; background: prb.c; }
+                        Text {
+                            text: root.probe-result;
+                            color: root.probe-result-kind == 0 ? Pal.dim : root.probe-result-kind == 2 ? Pal.error-text : Pal.text;
+                            font-size: Type.label;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            Panel {
+                title: "Déroulement";
+                icon: Icons.info;
+                VerticalLayout {
+                    padding: Space.lg;
+                    spacing: Space.xs;
+                    Caption { text: "1. Plaque posée sur la pièce, sous la fraise"; }
+                    Caption { text: "2. Pince sur la fraise"; }
+                    Caption { text: "3. Descente lente jusqu'au contact"; }
+                    Caption { text: "4. Dessus de la pièce = Z0, puis remontée"; }
+                    Caption { text: "5. Retire la plaque et la pince"; }
+                    Rectangle { }
+                }
             }
         }
     }

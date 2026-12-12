@@ -218,15 +218,15 @@ fn screen_buttons_map_to_guarded_actions() {
             } else if arg.contains('"') {
                 commands.extend(quoted(arg));
             } else {
-                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus, ou dans le widget dont
-                // le rappel la transmet (`WcsRow`).
+                // Variable de boucle : ses valeurs sont dans le `for … in [...]` au-dessus, ou dans la liste du
+                // widget dont le rappel la transmet (`WcsRow`, propriété `all`).
                 let looped = |f: &&str| f.contains(&format!("for {arg} in ["));
                 let list = slint
                     .lines()
                     .take(i)
                     .filter(looped)
                     .last()
-                    .or_else(|| widgets.lines().find(looped));
+                    .or_else(|| widgets.lines().find(|f| f.contains("property <[string]> all: [")));
                 commands.extend(quoted(list.expect("valeurs de la boucle")));
             }
         }

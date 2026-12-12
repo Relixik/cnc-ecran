@@ -1,8 +1,8 @@
 // Usinage : vue du parcours, avancement, commandes.
 
 import { Icons } from "../icons.slint";
-import { Pal } from "../theme.slint";
-import { Icon, Btn, Panel, Segmented, Caption, Stat, Legend } from "../widgets.slint";
+import { Pal, Type, Space } from "../theme.slint";
+import { Icon, Btn, BtnRole, ArmedBtn, Panel, Segmented, Caption, Stat, Legend, Notice, NoticeKind } from "../widgets.slint";
 import { AxisInfo } from "../types.slint";
 
 export component JobPage inherits HorizontalLayout {
@@ -38,18 +38,19 @@ export component JobPage inherits HorizontalLayout {
     callback start-job();
     callback edit(int);
     callback realtime(int);
+    in-out property <int> page;
 
-    padding: 8px;
-    spacing: 8px;
+    padding: Space.md;
+    spacing: Space.md;
     Panel {
-        title: "Parcours de la fraise";
+        title: "Parcours";
         icon: Icons.jog;
         VerticalLayout {
-            padding: 8px;
-            spacing: 8px;
+            padding: Space.md;
+            spacing: Space.md;
             HorizontalLayout {
-                spacing: 6px;
-                height: 40px;
+                spacing: Space.sm;
+                height: Space.target-min;
                 Segmented {
                     width: 200px;
                     values: ["Dessus", "3D", "Face"];
@@ -62,13 +63,13 @@ export component JobPage inherits HorizontalLayout {
                     current <=> root.path-pan-mode;
                 }
                 Rectangle { }
-                Btn { width: 44px; text: "-"; size: 22px; clicked => { root.path-zoom(0.8); } }
-                Btn { width: 44px; text: "+"; size: 22px; clicked => { root.path-zoom(1.25); } }
-                Btn { width: 104px; text: "AJUSTER"; icon: Icons.target; size: 13px; clicked => { root.path-preset(root.path-view); } }
+                Btn { width: Space.target-min; text: "−"; size: Type.value-md; clicked => { root.path-zoom(0.8); } }
+                Btn { width: Space.target-min; text: "+"; size: Type.value-md; clicked => { root.path-zoom(1.25); } }
+                Btn { width: 110px; text: "Ajuster"; icon: Icons.target; clicked => { root.path-preset(root.path-view); } }
             }
             Rectangle {
-                border-radius: 4px;
-                background: #161616;
+                border-radius: Space.radius;
+                background: Pal.path-bg;
                 clip: true;
                 init => { root.path-size(self.width, self.height); }
                 changed width => { root.path-size(self.width, self.height); }
@@ -80,11 +81,6 @@ export component JobPage inherits HorizontalLayout {
                     height: parent.height;
                     source: root.path-image;
                     image-fit: fill;
-                }
-                if !root.job-loaded: Text {
-                    text: "Chargez un fichier (onglet Fichiers) pour voir son parcours";
-                    color: Pal.faint;
-                    font-size: 14px;
                 }
                 property <length> lx;
                 property <length> ly;
@@ -101,79 +97,63 @@ export component JobPage inherits HorizontalLayout {
                         parent.ly = self.mouse-y;
                     }
                 }
-                // Légende
-                HorizontalLayout {
-                    y: parent.height - 26px;
-                    height: 22px;
-                    padding-left: 10px;
-                    spacing: 12px;
-                    alignment: start;
-                    Legend { text: "coupe"; c: #6fb6ff; }
-                    Legend { text: "rapide"; c: #8a8a8a; }
-                    Legend { text: "usiné"; c: #ffa726; }
-                    Legend { text: "fraise"; c: #ffffff; }
-                    Text { text: root.path-caption; color: Pal.dim; font-size: 12px; }
-                }
-                if root.job-warning != "" && !root.job-suspended: Rectangle {
-                    x: 8px;
-                    y: 8px;
-                    width: parent.width - 16px;
-                    height: wl.preferred-height;
-                    border-radius: 4px;
-                    background: #2a1d0cf0;
-                    border-width: 1px;
-                    border-color: Pal.warning;
-                    wl := HorizontalLayout {
-                        padding: 10px;
-                        spacing: 10px;
-                        VerticalLayout {
-                            alignment: start;
-                            Icon { commands: Icons.info; s: 24px; fill: Pal.warning; }
-                        }
-                        VerticalLayout {
-                            spacing: 4px;
-                            Text { text: "Le programme sort de la machine depuis ton zéro actuel"; color: Pal.warning; font-size: 14px; font-weight: 500; wrap: word-wrap; }
-                            Text { text: root.job-warning; color: Pal.text; font-size: 13px; wrap: word-wrap; }
-                        }
+                // Aucun fichier : dire quoi faire, et y aller d'un appui.
+                if !root.job-loaded: VerticalLayout {
+                    alignment: center;
+                    spacing: Space.lg;
+                    Text {
+                        text: "Aucun fichier chargé";
+                        color: Pal.text;
+                        font-size: Type.title;
+                        font-weight: 500;
+                        horizontal-alignment: center;
+                    }
+                    HorizontalLayout {
+                        alignment: center;
+                        Btn { width: 220px; height: Space.target; text: "Choisir un fichier"; icon: Icons.files; role: BtnRole.primary; clicked => { root.page = 1; } }
                     }
                 }
-                if root.job-suspended: Rectangle {
-                    x: 8px;
-                    y: 8px;
-                    width: parent.width - 16px;
-                    height: 104px;
-                    border-radius: 4px;
-                    background: #2a1d0cf0;
-                    border-width: 1px;
-                    border-color: Pal.warning;
-                    HorizontalLayout {
-                        padding: 10px;
-                        spacing: 10px;
-                        VerticalLayout {
-                            alignment: center;
-                            Icon { commands: Icons.tool; s: 28px; fill: Pal.warning; }
-                        }
-                        Text {
-                            text: root.resume-armed ? "La défonceuse tourne ? Appuyez sur CONFIRMER pour reprendre l'usinage." : root.tool-change-text;
-                            color: Pal.text;
-                            font-size: 13px;
-                            wrap: word-wrap;
-                            vertical-alignment: center;
-                        }
-                        Btn {
-                            width: 150px;
-                            text: root.resume-armed ? "CONFIRMER" : "REPRENDRE";
+                // Légende : mêmes couleurs que le rendu (src/job/toolpath.rs)
+                if root.job-loaded: HorizontalLayout {
+                    y: parent.height - 26px;
+                    height: 22px;
+                    padding-left: Space.md-lg;
+                    spacing: Space.lg;
+                    alignment: start;
+                    Legend { text: "coupe (profond → surface)"; c: @linear-gradient(90deg, Pal.path-cut-low 0%, Pal.path-cut-high 100%); }
+                    Legend { text: "rapide"; c: Pal.path-rapid; }
+                    Legend { text: "usiné"; c: Pal.path-done; }
+                    Legend { text: "fraise"; c: Pal.path-tool; }
+                    Text { text: root.path-caption; color: Pal.dim; font-size: Type.caption; vertical-alignment: center; }
+                }
+                if root.job-warning != "" && !root.job-suspended: Notice {
+                    x: Space.md;
+                    y: Space.md;
+                    width: parent.width - 2 * Space.md;
+                    kind: NoticeKind.warning;
+                    title: "Le programme sort de la machine depuis ton zéro actuel";
+                    text: root.job-warning;
+                }
+                if root.job-suspended: Notice {
+                    x: Space.md;
+                    y: Space.md;
+                    width: parent.width - 2 * Space.md;
+                    kind: NoticeKind.info;
+                    icon: Icons.tool;
+                    title: "Changement d'outil";
+                    text: root.resume-armed ? "La défonceuse tourne ? Appuie à nouveau sur Reprendre pour relancer l'usinage." : root.tool-change-text;
+                    VerticalLayout {
+                        alignment: center;
+                        ArmedBtn {
+                            width: 170px;
+                            height: Space.target;
+                            label: "Reprendre";
+                            armed-text: "Confirmer";
                             icon: Icons.play;
-                            bg: root.resume-armed ? Pal.warning : Pal.success;
+                            destructive: false;
+                            armed <=> root.resume-armed;
                             enabled: root.idle;
-                            clicked => {
-                                if (root.resume-armed) {
-                                    root.resume-armed = false;
-                                    root.resume-job();
-                                } else {
-                                    root.resume-armed = true;
-                                }
-                            }
+                            confirmed => { root.resume-job(); }
                         }
                     }
                 }
@@ -182,29 +162,29 @@ export component JobPage inherits HorizontalLayout {
     }
     VerticalLayout {
         width: 296px;
-        spacing: 8px;
+        spacing: Space.md;
         // Position pièce, lisible pendant l'usinage
         HorizontalLayout {
-            height: 40px;
-            spacing: 4px;
+            height: Space.target-min;
+            spacing: Space.xs;
             for a[i] in root.axes: Rectangle {
-                border-radius: 4px;
+                border-radius: Space.radius;
                 background: Pal.surface;
                 HorizontalLayout {
-                    padding-left: 8px;
-                    padding-right: 8px;
-                    spacing: 4px;
+                    padding-left: Space.md;
+                    padding-right: Space.md;
+                    spacing: Space.xs;
                     Text {
                         text: a.name;
                         color: i == 0 ? Pal.ax-x : i == 1 ? Pal.ax-y : Pal.ax-z;
-                        font-size: 16px;
+                        font-size: Type.button-lg;
                         font-weight: 700;
                         vertical-alignment: center;
                     }
                     Text {
                         text: a.work;
                         color: Pal.text;
-                        font-size: 17px;
+                        font-size: Type.button-lg;
                         font-weight: 500;
                         vertical-alignment: center;
                         horizontal-alignment: right;
@@ -217,80 +197,89 @@ export component JobPage inherits HorizontalLayout {
             title: "Usinage";
             icon: Icons.job;
             VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
+                padding: Space.lg;
+                spacing: Space.md;
                 Text {
                     text: root.job-loaded ? root.loaded-name : "Aucun fichier chargé";
-                    color: Pal.text;
-                    font-size: 17px;
+                    color: root.job-loaded ? Pal.text : Pal.dim;
+                    font-size: Type.button-lg;
                     font-weight: 500;
                     overflow: elide;
                 }
                 // Résumé court ; un appui affiche les bornes X / Y / Z en haut
-                Caption {
-                    text: root.loaded-info;
-                    wrap: word-wrap;
-                    font-size: 13px;
-                    TouchArea { clicked => { root.show-bounds(); } }
+                if root.job-loaded: Rectangle {
+                    height: max(Space.target-min, il.preferred-height);
+                    border-radius: Space.radius;
+                    background: ita.pressed ? Pal.field.brighter(0.35) : Pal.field;
+                    il := HorizontalLayout {
+                        padding-left: Space.md;
+                        padding-right: Space.md;
+                        spacing: Space.sm;
+                        Text { text: root.loaded-info; color: Pal.dim; font-size: Type.label; wrap: word-wrap; vertical-alignment: center; }
+                        Text { text: "Bornes ›"; color: Pal.text; font-size: Type.label; font-weight: 500; vertical-alignment: center; horizontal-stretch: 0; }
+                    }
+                    ita := TouchArea { clicked => { root.show-bounds(); } }
                 }
                 if root.level-badge != "": Text {
                     text: root.level-badge;
-                    color: Pal.success;
-                    font-size: 13px;
+                    color: Pal.success-text;
+                    font-size: Type.label;
                     font-weight: 500;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {
-                    spacing: 10px;
+                    spacing: Space.md-lg;
                     Text {
                         text: round(root.progress * 100) + " %";
                         color: Pal.text;
-                        font-size: 28px;
+                        font-size: Type.value-lg;
                         font-weight: 500;
                         width: 84px;
                         vertical-alignment: center;
                     }
                     VerticalLayout {
                         alignment: center;
-                        spacing: 4px;
+                        spacing: Space.xs;
                         Rectangle {
                             height: 8px;
-                            border-radius: 4px;
+                            border-radius: Space.radius;
                             background: Pal.btn;
                             Rectangle {
                                 x: 0px;
                                 width: parent.width * clamp(root.progress, 0, 1);
-                                border-radius: 4px;
+                                border-radius: Space.radius;
                                 background: Pal.primary;
                             }
                         }
-                        Caption { text: "lignes " + root.progress-lines; font-size: 12px; }
+                        Caption { text: "lignes " + root.progress-lines; font-size: Type.caption; }
                     }
                 }
                 HorizontalLayout {
-                    spacing: 12px;
+                    spacing: Space.lg;
                     if root.progress-elapsed != "-": Stat { label: "Écoulé"; value: root.progress-elapsed; }
                     if root.progress-left != "-": Stat { label: root.progress-left == "terminé" ? "Usinage" : "Restant estimé"; value: root.progress-left; }
                 }
                 Rectangle { }
-                // Pendant l'usinage, PAUSE/REPRISE est celui de la barre du haut, seul à connaître le verrouillage.
-                if !root.job-running: HorizontalLayout {
-                    height: 50px;
-                    spacing: 6px;
+                // Pendant l'usinage, Pause / Reprise est celui de la barre du haut, seul à connaître le verrouillage :
+                // les boutons restent visibles, grisés.
+                HorizontalLayout {
+                    height: Space.stop;
+                    spacing: Space.sm;
                     Btn {
-                        text: root.check-mode ? "TESTER (SANS MOUVEMENT)" : "DÉMARRER";
+                        horizontal-stretch: 3;
+                        text: root.check-mode ? "Tester" : "Démarrer";
+                        sub: root.check-mode ? "sans mouvement ($C)" : "";
                         icon: root.check-mode ? Icons.test : Icons.play;
-                        size: 16px;
-                        icon-size: 24px;
-                        bg: root.check-mode ? Pal.purple : Pal.success;
-                        enabled: root.job-loaded && root.connected && (root.idle || root.check-mode);
+                        big: true;
+                        role: BtnRole.success;
+                        enabled: !root.job-running && root.job-loaded && root.connected && (root.idle || root.check-mode);
                         clicked => { root.start-job(); }
                     }
                     Btn {
-                        width: 96px;
-                        text: "REPRENDRE À UNE LIGNE…";
-                        size: 11px;
-                        enabled: root.job-loaded && root.connected && root.idle && !root.check-mode;
+                        horizontal-stretch: 2;
+                        text: "Reprendre à une ligne…";
+                        size: Type.label;
+                        enabled: !root.job-running && root.job-loaded && root.connected && root.idle && !root.check-mode;
                         clicked => { root.edit(30); }
                     }
                 }
@@ -301,31 +290,29 @@ export component JobPage inherits HorizontalLayout {
             icon: Icons.ruler;
             vertical-stretch: 0;
             VerticalLayout {
-                padding: 10px;
-                spacing: 6px;
+                padding: Space.md-lg;
+                spacing: Space.sm;
+                Caption { text: "Avance : le centre affiche la valeur, un appui la remet à 100 %"; font-size: Type.caption; }
                 HorizontalLayout {
-                    Caption { text: "Avance"; }
-                    Text { text: root.ov-feed; color: Pal.text; font-size: 17px; font-weight: 500; horizontal-alignment: right; }
-                }
-                HorizontalLayout {
-                    height: 42px;
-                    spacing: 5px;
-                    Btn { text: "-10"; enabled: root.connected; clicked => { root.realtime(146); } }
-                    Btn { text: "-1"; enabled: root.connected; clicked => { root.realtime(148); } }
-                    Btn { text: "100"; enabled: root.connected; clicked => { root.realtime(144); } }
+                    height: Space.target-min;
+                    spacing: Space.xs;
+                    Btn { text: "−10"; enabled: root.connected; clicked => { root.realtime(146); } }
+                    Btn { text: "−1"; enabled: root.connected; clicked => { root.realtime(148); } }
+                    Btn { text: root.ov-feed; size: Type.button-lg; enabled: root.connected; clicked => { root.realtime(144); } }
                     Btn { text: "+1"; enabled: root.connected; clicked => { root.realtime(147); } }
                     Btn { text: "+10"; enabled: root.connected; clicked => { root.realtime(145); } }
                 }
+                Caption { text: "Rapide (G0)"; font-size: Type.caption; }
+                // Choix exclusif : le préréglage actif est plein.
                 HorizontalLayout {
-                    Caption { text: "Vitesse rapide (G0)"; }
-                    Text { text: root.ov-rapid; color: Pal.text; font-size: 17px; font-weight: 500; horizontal-alignment: right; }
-                }
-                HorizontalLayout {
-                    height: 42px;
-                    spacing: 5px;
-                    Btn { text: "25 %"; enabled: root.connected; clicked => { root.realtime(151); } }
-                    Btn { text: "50 %"; enabled: root.connected; clicked => { root.realtime(150); } }
-                    Btn { text: "100 %"; enabled: root.connected; clicked => { root.realtime(149); } }
+                    height: Space.target-min;
+                    spacing: Space.xs;
+                    for r in [{ t: "25 %", p: "25%", b: 151 }, { t: "50 %", p: "50%", b: 150 }, { t: "100 %", p: "100%", b: 149 }]: Btn {
+                        text: r.t;
+                        role: root.ov-rapid == r.p ? BtnRole.primary : BtnRole.normal;
+                        enabled: root.connected;
+                        clicked => { root.realtime(r.b); }
+                    }
                 }
             }
         }
