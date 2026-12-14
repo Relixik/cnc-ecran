@@ -226,9 +226,10 @@ impl Settings {
 const MACROS_HEADER: &str = "# Macros de l'écran CNC : une par ligne, « Nom | commande ; commande ; ... »\n\
                              # Les lignes commençant par # sont ignorées.\n";
 
-/// Macros d'une nouvelle installation. Aucune ne va en X0 ou Y0 machine : avec l'origine GRBL standard, ce sont des
-/// contacts d'origine (et les macros ne sont pas contrôlées par rapport à la course).
-const DEFAULT_MACROS: &str = "Au-dessus du zéro | G21 G90 G53 G0 Z-1 ; G0 X0 Y0 ; G0 Z5\n";
+/// `macros.txt` d'une nouvelle installation, en-tête compris. Aucune macro ne va en X ou Y machine : ce sont des
+/// contacts d'origine (et les macros ne sont pas contrôlées par rapport à la course). `deploy/deployer.ps1` compare
+/// celles du CB1 à ce même fichier.
+const DEFAULT_MACROS: &str = include_str!("../deploy/macros.txt");
 
 /// Nombre maximum de macros affichées.
 pub const MACROS_MAX: usize = 6;
@@ -242,7 +243,7 @@ pub fn load_macros() -> Vec<(String, Vec<String>)> {
     let path = macros_path();
     if !path.exists() {
         let _ = std::fs::create_dir_all(config_dir());
-        let _ = std::fs::write(&path, format!("{MACROS_HEADER}{DEFAULT_MACROS}"));
+        let _ = std::fs::write(&path, DEFAULT_MACROS);
     }
     std::fs::read_to_string(path)
         .map(|text| parse_macros(&text))
@@ -321,6 +322,12 @@ mod tests {
         for m in crate::job::gcode::machine_moves(&lines) {
             assert_eq!((m.target[0], m.target[1]), (None, None), "{}", lines[m.line]);
         }
+    }
+
+    /// The web editor rewrites `macros.txt` with `MACROS_HEADER`: the installed file starts the same way.
+    #[test]
+    fn default_macros_file_starts_with_the_header() {
+        assert!(DEFAULT_MACROS.starts_with(MACROS_HEADER));
     }
 
     /// Macros are not checked against the travel, and GRBL keeps G20 after an inch program and G91 after a typed

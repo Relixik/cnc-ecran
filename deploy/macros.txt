@@ -1,0 +1,3 @@
+# Macros de l'écran CNC : une par ligne, « Nom | commande ; commande ; ... »
+# Les lignes commençant par # sont ignorées.
+Au-dessus du zéro | G21 G90 G53 G0 Z-1 ; G0 X0 Y0 ; G0 Z5
