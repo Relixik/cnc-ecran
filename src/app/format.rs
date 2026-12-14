@@ -40,3 +40,59 @@ pub(super) fn unix_now() -> u64 {
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
+
+/// « 1 200 », « -1 234.5 » : chiffres groupés par trois (espace insécable), comme DESIGN.md le demande.
+pub(super) fn group_thousands(num: &str) -> String {
+    let (sign, rest) = num.strip_prefix('-').map_or(("", num), |r| ("-", r));
+    let (int, frac) = rest.split_once('.').map_or((rest, None), |(i, f)| (i, Some(f)));
+    if !int.bytes().all(|b| b.is_ascii_digit()) {
+        return num.to_string();
+    }
+    let mut out = String::from(sign);
+    for (i, c) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(c);
+    }
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Relit un nombre affiché par l'écran, espaces de groupement compris.
+pub(super) fn parse_num(s: &str) -> Option<f64> {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// « 120 % » : la valeur d'une correction telle que l'écran l'affiche.
+pub(super) fn percent(v: u32) -> String {
+    format!("{v}\u{a0}%")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn groups_thousands() {
+        assert_eq!(group_thousands("1500"), "1\u{a0}500");
+        assert_eq!(group_thousands("-1234.5"), "-1\u{a0}234.5");
+        assert_eq!(group_thousands("999"), "999");
+        assert_eq!(group_thousands("12345678"), "12\u{a0}345\u{a0}678");
+        assert_eq!(group_thousands("abc"), "abc");
+    }
+
+    #[test]
+    fn reads_back_grouped_numbers_and_percents() {
+        assert_eq!(parse_num("1\u{a0}500"), Some(1500.0));
+        assert_eq!(parse_num(" 0.1 "), Some(0.1));
+        assert_eq!(parse_num(percent(120).trim_end_matches('%')), Some(120.0));
+    }
+}

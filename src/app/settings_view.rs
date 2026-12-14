@@ -2,6 +2,7 @@
 
 use slint::{ModelRc, SharedString, VecModel};
 
+use super::format::group_thousands;
 use crate::actions::SettingField;
 use crate::settings::{self, Settings, fmt_num};
 use crate::{AppWindow, FileEntry};
@@ -71,7 +72,9 @@ pub(super) fn apply_settings(ui: &AppWindow, s: &Settings) {
     ui.set_grid_step(fmt_num(s.grid_step).into());
     ui.set_grid_margin(fmt_num(s.grid_margin).into());
     ui.set_surf_values(ModelRc::new(VecModel::from(
-        surf_values(s).map(|v| SharedString::from(fmt_num(v))).to_vec(),
+        surf_values(s)
+            .map(|v| SharedString::from(group_thousands(&fmt_num(v))))
+            .to_vec(),
     )));
     ui.set_surf_summary(s.surfacing().summary().into());
     ui.set_spindle_relay(s.spindle_relay);

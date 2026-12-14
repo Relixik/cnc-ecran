@@ -14,6 +14,7 @@ use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
 
 use super::file_list::refresh_files;
+use super::format::parse_num;
 use super::job::{inch_report_text, load_file, toolpath_from_here, travel, travel_warning, z_top};
 use super::publish::set_msg;
 use super::settings_view::{apply_settings, show_macros};
@@ -380,13 +381,13 @@ pub(super) fn jog_params(ui: &AppWindow, z: bool) -> (f64, f64) {
         )
     };
     let step = match usize::try_from(index) {
-        Ok(i) => ui.get_steps().row_data(i).and_then(|s| s.parse().ok()),
-        Err(_) => custom.parse().ok(),
+        Ok(i) => ui.get_steps().row_data(i).and_then(|s| parse_num(&s)),
+        Err(_) => parse_num(&custom),
     };
     let feed = usize::try_from(feed_index)
         .ok()
         .and_then(|i| feeds.row_data(i))
-        .and_then(|s| s.parse().ok());
+        .and_then(|s| parse_num(&s));
     (step.unwrap_or(1.0), feed.unwrap_or(if z { 300.0 } else { 1000.0 }))
 }
 

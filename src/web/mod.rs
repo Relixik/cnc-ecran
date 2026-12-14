@@ -36,18 +36,14 @@ const APP_JS: &str = include_str!("../../web/app.js");
 const VIEW3D_JS: &str = include_str!("../../web/view3d.js");
 const GCODE_JS: &str = include_str!("../../web/gcode.js");
 const ICONS_SLINT: &str = include_str!("../../ui/icons.slint");
-const FONTS: [(&str, &[u8]); 3] = [
+const FONTS: [(&str, &[u8]); 2] = [
     (
-        "/fonts/Roboto-Regular.ttf",
-        include_bytes!("../../ui/fonts/Roboto-Regular.ttf"),
+        "/fonts/BarlowSemiCondensed-Medium.ttf",
+        include_bytes!("../../ui/fonts/BarlowSemiCondensed-Medium.ttf"),
     ),
     (
-        "/fonts/Roboto-Medium.ttf",
-        include_bytes!("../../ui/fonts/Roboto-Medium.ttf"),
-    ),
-    (
-        "/fonts/Roboto-Bold.ttf",
-        include_bytes!("../../ui/fonts/Roboto-Bold.ttf"),
+        "/fonts/BarlowSemiCondensed-Bold.ttf",
+        include_bytes!("../../ui/fonts/BarlowSemiCondensed-Bold.ttf"),
     ),
 ];
 

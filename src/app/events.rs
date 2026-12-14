@@ -16,7 +16,7 @@ use crate::web::WebReq;
 use crate::{AppWindow, AxisInfo, ConsoleLine};
 
 use super::file_list::{record_history, refresh_files};
-use super::format::{fmt_duration, fmt_estimate, unix_now};
+use super::format::{fmt_duration, fmt_estimate, group_thousands, percent, unix_now};
 use super::job::{clear_resume, grbl_modes, job_info, save_resume, soft_limits_text, tool_change_text, travel_warning};
 use super::path_view::render_path;
 use super::perform::{cancel_jog, jog_queued, jog_report, manual_queued, perform};
@@ -227,15 +227,15 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.mpos = mpos;
             ui.set_state_kind(grbl::state_kind(&st.state) as i32);
             ui.set_state_text(grbl::state_label(&st.state).into());
-            ui.set_feed_text(format!("{:.0}", st.feed.unwrap_or(0.0)).into());
+            ui.set_feed_text(group_thousands(&format!("{:.0}", st.feed.unwrap_or(0.0))).into());
             ui.set_spindle_text(format!("{:.0}", st.spindle.unwrap_or(0.0)).into());
             ui.set_probe_contact(st.pins.as_deref().is_some_and(|p| p.contains('P')));
             a.pins = st.pins.unwrap_or_default();
             ui.set_check_mode(st.state == "Check");
             if let Some((f, r, s)) = st.ov {
-                ui.set_ov_rapid(format!("{r}%").into());
-                ui.set_ov_feed(format!("{f}%").into());
-                ui.set_ov_spindle(format!("{s}%").into());
+                ui.set_ov_rapid(percent(r).into());
+                ui.set_ov_feed(percent(f).into());
+                ui.set_ov_spindle(percent(s).into());
             }
             if a.state.starts_with("Alarm") && !st.state.starts_with("Alarm") {
                 set_msg(ui, "Alarme levée", false);
@@ -572,7 +572,14 @@ fn track_job(ui: &AppWindow, a: &mut App) {
             (Some(s), None) => s.elapsed(),
             _ => Duration::ZERO,
         };
-        ui.set_progress_lines(format!("{done} / {total}").into());
+        ui.set_progress_lines(
+            format!(
+                "{} / {}",
+                group_thousands(&done.to_string()),
+                group_thousands(&total.to_string())
+            )
+            .into(),
+        );
         ui.set_progress_elapsed(fmt_duration(elapsed).into());
         let left = if a.job_running && done >= total && frac >= 0.99 {
             "fin des mouvements…".to_string()

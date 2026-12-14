@@ -2,27 +2,42 @@
 
 import { Icons } from "../icons.slint";
 import { Pal, Type, Space } from "../theme.slint";
-import { Icon, Btn, BtnRole, Panel, Segmented, Caption, Hint, Field, ContactLight } from "../widgets.slint";
+import { Icon, Btn, BtnRole, Panel, Segmented, Caption, Hint, Field, ContactLight, Feedback, AxisPlate } from "../widgets.slint";
 import { AxisInfo } from "../types.slint";
 
-// Choix Palpage Z / Autonivelage PCB, en tête des deux vues de la page Palpage.
+// Choix Palpage Z / Autonivelage PCB, au-dessus du panneau principal des deux vues de la page Palpage.
 export component ProbeTabs inherits Segmented {
     in-out property <int> probe-tab;
-    width: 420px;
     values: ["Palpage Z", "Autonivelage PCB"];
     current: self.probe-tab;
+    controlled: true;
     picked(i) => {
         self.probe-tab = i;
     }
 }
 
-export component ProbePage inherits VerticalLayout {
+// Résultat d'une mesure : encadré de la couleur d'état (0 rien, 1 réussi, 2 échec, 3 à surveiller).
+export component ResultBox inherits Feedback {
+    in property <int> kind;
+    c: root.kind == 1 ? Pal.success : root.kind == 2 ? Pal.error : root.kind == 3 ? Pal.warning : Pal.line;
+    ink: root.kind == 1 ? Pal.success-text : root.kind == 2 ? Pal.error-text : root.kind == 3 ? Pal.warning-text : Pal.dim;
+}
+
+// Indice pour tester la sonde, le même sur les deux vues.
+export global ProbeText {
+    out property <string> test: "touche la plaque avec la pince pour tester";
+}
+
+export component ProbePage inherits HorizontalLayout {
     in-out property <int> probe-tab;
     in property <string> probe-plate;
     in property <string> probe-depth;
     in property <string> probe-feed;
     in property <string> probe-retract;
     in property <[AxisInfo]> axes;
+    in property <[string]> steps;
+    in-out property <int> z-step-index;
+    in property <string> z-custom-step;
     in property <bool> can-move;
     in property <bool> can-cmd;
     in property <bool> probe-contact;
@@ -32,11 +47,14 @@ export component ProbePage inherits VerticalLayout {
     callback jog-z(int, float);
     callback probe-z();
 
+    // Le pas Z du Tableau : le même réglage partout, pas saisi au pavé compris.
+    property <float> step-mm: root.z-step-index >= 0 ? root.steps[root.z-step-index].to-float() : root.z-custom-step.to-float();
+
     padding: Space.md;
     spacing: Space.md;
-    ProbeTabs { probe-tab <=> root.probe-tab; }
-    HorizontalLayout {
+    VerticalLayout {
         spacing: Space.md;
+        ProbeTabs { probe-tab <=> root.probe-tab; }
         Panel {
             title: "Palpage Z";
             icon: Icons.probe;
@@ -52,48 +70,41 @@ export component ProbePage inherits VerticalLayout {
                 Field { label: "Dégagement après contact"; value: root.probe-retract; unit: "mm"; clicked => { root.edit(4); } }
                 Rectangle { }
                 // Position Z et mini-jog : placer la fraise au-dessus de la plaque sans changer de page
-                zbox := Rectangle {
-                    height: 76px;
+                Rectangle {
+                    height: zl.preferred-height;
                     border-radius: Space.radius;
                     background: Pal.field;
-                    property <int> step: 1;
-                    property <float> mm: self.step == 0 ? 0.1 : self.step == 1 ? 1 : 10;
-                    Rectangle {
-                        x: 0px;
-                        width: 4px;
-                        background: Pal.ax-z;
-                    }
-                    HorizontalLayout {
-                        padding-left: Space.lg;
-                        padding-right: Space.md;
-                        padding-top: Space.md;
-                        padding-bottom: Space.md;
+                    zl := HorizontalLayout {
+                        padding: Space.md;
                         spacing: Space.md;
-                        Text { text: "Z"; width: 24px; color: Pal.ax-z; font-size: Type.value-lg; font-weight: 700; vertical-alignment: center; }
                         VerticalLayout {
                             alignment: center;
-                            Text { text: root.axes[2].work; color: Pal.text; font-size: Type.value-lg; font-weight: 500; horizontal-alignment: right; }
+                            AxisPlate { axis: "Z"; }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Text { text: root.axes[2].work; color: Pal.text; font-size: Type.value-lg; font-weight: 700; horizontal-alignment: right; }
                             Text { text: "machine " + root.axes[2].machine; color: Pal.dim; font-size: Type.caption; horizontal-alignment: right; }
                         }
                         VerticalLayout {
                             alignment: center;
                             spacing: Space.xxs;
-                            Caption { text: "Pas (mm)"; font-size: Type.caption; }
-                            Segmented { width: 150px; values: ["0.1", "1", "10"]; current <=> zbox.step; }
+                            Caption { text: "Pas Z (mm)"; font-size: Type.caption; }
+                            Segmented { width: 5 * Space.target-min; values: root.steps; current <=> root.z-step-index; }
                         }
                         for d in [1, -1]: Btn {
-                            width: 68px;
+                            width: Space.target;
                             icon: d > 0 ? Icons.up : Icons.down;
                             text: d > 0 ? "Z+" : "Z−";
                             vertical: true;
-                            accent: Pal.ax-z;
-                            enabled: root.can-move;
-                            down => { root.jog-z(d, zbox.mm); }
+                            icon-accent: Pal.ax-z;
+                            enabled: root.can-move && root.step-mm > 0;
+                            down => { root.jog-z(d, root.step-mm); }
                         }
                     }
                 }
                 Btn {
-                    height: Space.stop;
+                    height: Space.target;
                     text: "Palper Z";
                     icon: Icons.zdown;
                     big: true;
@@ -103,53 +114,32 @@ export component ProbePage inherits VerticalLayout {
                 }
             }
         }
-        VerticalLayout {
-            width: 300px;
-            spacing: Space.md;
-            Panel {
-                title: "Test de la sonde";
-                icon: Icons.contact;
-                vertical-stretch: 0;
-                VerticalLayout {
-                    padding: Space.lg;
-                    spacing: Space.md;
-                    ContactLight { height: 64px; on: root.probe-contact; icon-size: 28px; }
-                    Hint { text: "Touche la plaque avec la pince : le voyant doit s'allumer. Sinon, vérifie le branchement avant de palper."; }
-                }
+    }
+    VerticalLayout {
+        width: Space.side-col;
+        spacing: Space.md;
+        ContactLight { height: Space.target; on: root.probe-contact; hint: ProbeText.test; }
+        Panel {
+            title: "Dernier palpage";
+            icon: Icons.zdown;
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Space.md;
+                ResultBox { text: root.probe-result != "" ? root.probe-result : "Aucun palpage depuis le démarrage."; kind: root.probe-result-kind; }
             }
-            Panel {
-                title: "Dernier palpage";
-                icon: Icons.zdown;
-                vertical-stretch: 0;
-                prb := Rectangle {
-                    height: pr.preferred-height;
-                    property <color> c: root.probe-result-kind == 1 ? Pal.success : root.probe-result-kind == 2 ? Pal.error : Pal.faint;
-                    pr := HorizontalLayout {
-                        padding: Space.lg;
-                        spacing: Space.md-lg;
-                        Rectangle { width: 4px; background: prb.c; }
-                        Text {
-                            text: root.probe-result;
-                            color: root.probe-result-kind == 0 ? Pal.dim : root.probe-result-kind == 2 ? Pal.error-text : Pal.text;
-                            font-size: Type.label;
-                            wrap: word-wrap;
-                        }
-                    }
-                }
-            }
-            Panel {
-                title: "Déroulement";
-                icon: Icons.info;
-                VerticalLayout {
-                    padding: Space.lg;
-                    spacing: Space.xs;
-                    Caption { text: "1. Plaque posée sur la pièce, sous la fraise"; }
-                    Caption { text: "2. Pince sur la fraise"; }
-                    Caption { text: "3. Descente lente jusqu'au contact"; }
-                    Caption { text: "4. Dessus de la pièce = Z0, puis remontée"; }
-                    Caption { text: "5. Retire la plaque et la pince"; }
-                    Rectangle { }
-                }
+        }
+        Panel {
+            title: "Déroulement";
+            icon: Icons.file;
+            VerticalLayout {
+                padding: Space.lg;
+                spacing: Space.xxs;
+                Hint { text: "1. Plaque sur la pièce, sous la fraise"; }
+                Hint { text: "2. Pince sur la fraise"; }
+                Hint { text: "3. Descente lente jusqu'au contact"; }
+                Hint { text: "4. Dessus de la pièce = Z0, remontée"; }
+                Hint { text: "5. Retire la plaque et la pince"; }
+                Rectangle { }
             }
         }
     }

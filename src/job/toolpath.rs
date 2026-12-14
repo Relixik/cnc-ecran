@@ -436,14 +436,16 @@ pub struct Scene<'a> {
     pub envelope: Option<([f32; 3], [f32; 3])>,
 }
 
-const BG: [u8; 3] = [0x16, 0x16, 0x16];
-const GRID: [u8; 3] = [0x55, 0x55, 0x55];
-const RAPID: [u8; 3] = [0x80, 0x80, 0x80];
-/// Orange : le rouge est la couleur d'accent de l'interface.
-const DONE: [u8; 3] = [0xff, 0xa7, 0x26];
-const CUT_LOW: [u8; 3] = [0x1e, 0x6f, 0xd0];
-const CUT_HIGH: [u8; 3] = [0x9c, 0xe0, 0xff];
-const AX: [[u8; 3]; 3] = [[0xef, 0x53, 0x50], [0x66, 0xbb, 0x6a], [0x42, 0xa5, 0xf5]];
+// Jetons `path` et `ax-*` de DESIGN.md, recopiés à la main (mêmes valeurs que `Pal` et `web/app.css`).
+const BG: [u8; 3] = [0x12, 0x14, 0x16];
+const GRID: [u8; 3] = [0x4a, 0x50, 0x57];
+const RAPID: [u8; 3] = [0x7a, 0x80, 0x87];
+/// Vert : la partie déjà usinée est sûre ; les coupes à venir restent dans le bleu « en marche ».
+const DONE: [u8; 3] = [0x7f, 0xd8, 0xa4];
+const CUT_LOW: [u8; 3] = [0x1d, 0x5f, 0xbf];
+const CUT_HIGH: [u8; 3] = [0x94, 0xbf, 0xff];
+const TOOL: [u8; 3] = [0xff, 0xff, 0xff];
+const AX: [[u8; 3]; 3] = [[0xe5, 0x48, 0x4d], [0x3d, 0xb4, 0x6d], [0x3b, 0x8b, 0xeb]];
 
 struct Canvas {
     buf: SharedPixelBuffer<Rgb8Pixel>,
@@ -659,17 +661,11 @@ impl Renderer {
             if len > 1e-3 {
                 let f = 40.0 / len * (view.pitch * PI / 180.0).sin().max(0.0);
                 for o in [-2.0f32, -1.0, 0.0, 1.0, 2.0] {
-                    out.line(
-                        (tip.0 + o, tip.1),
-                        (tip.0 + o + dx * f, tip.1 + dy * f),
-                        [0xee, 0xee, 0xee],
-                        0.9,
-                        0,
-                    );
+                    out.line((tip.0 + o, tip.1), (tip.0 + o + dx * f, tip.1 + dy * f), TOOL, 0.9, 0);
                 }
             }
-            out.disc(tip.0, tip.1, 6.0, [0xff, 0xff, 0xff]);
-            out.disc(tip.0, tip.1, 3.5, [0xd4, 0x12, 0x16]);
+            out.disc(tip.0, tip.1, 6.0, TOOL);
+            out.disc(tip.0, tip.1, 3.5, BG);
         }
         out.buf
     }
@@ -795,7 +791,7 @@ mod tests {
         assert!(
             img.as_slice()
                 .iter()
-                .any(|p| p.r > 200 && p.g < 140 && p.b < 140 && p.g > 30)
+                .any(|p| p.r == TOOL[0] && p.g == TOOL[1] && p.b == TOOL[2])
         );
     }
 }

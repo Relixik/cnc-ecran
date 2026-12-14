@@ -2,7 +2,7 @@
 
 import { Icons } from "../icons.slint";
 import { Pal, Type, Space } from "../theme.slint";
-import { Icon, Btn, BtnRole, ArmedBtn, Panel, Segmented, Caption, Stat, Legend, Notice, NoticeKind } from "../widgets.slint";
+import { Icon, Btn, BtnRole, Panel, Segmented, Caption, Legend, Notice, NoticeKind, AxisPlate } from "../widgets.slint";
 import { AxisInfo } from "../types.slint";
 
 export component JobPage inherits HorizontalLayout {
@@ -13,7 +13,7 @@ export component JobPage inherits HorizontalLayout {
     in property <string> path-caption;
     in property <string> job-warning;
     in property <bool> job-suspended;
-    in-out property <bool> resume-armed;
+    in property <bool> resume-armed;
     in property <string> tool-change-text;
     in property <bool> idle;
     in property <[AxisInfo]> axes;
@@ -33,7 +33,7 @@ export component JobPage inherits HorizontalLayout {
     callback path-zoom(float);
     callback path-size(length, length);
     callback path-drag(float, float);
-    callback resume-job();
+    callback refresh-files();
     callback show-bounds();
     callback start-job();
     callback edit(int);
@@ -44,7 +44,7 @@ export component JobPage inherits HorizontalLayout {
     spacing: Space.md;
     Panel {
         title: "Parcours";
-        icon: Icons.jog;
+        icon: Icons.path;
         VerticalLayout {
             padding: Space.md;
             spacing: Space.md;
@@ -52,20 +52,20 @@ export component JobPage inherits HorizontalLayout {
                 spacing: Space.sm;
                 height: Space.target-min;
                 Segmented {
-                    width: 200px;
+                    width: Space.seg-3;
                     values: ["Dessus", "3D", "Face"];
-                    current: root.path-view;
-                    changed current => { root.path-preset(self.current); }
+                    current <=> root.path-view;
+                    picked(i) => { root.path-preset(i); }
                 }
                 Segmented {
-                    width: 170px;
+                    width: Space.seg-2;
                     values: ["Pivoter", "Déplacer"];
                     current <=> root.path-pan-mode;
                 }
                 Rectangle { }
-                Btn { width: Space.target-min; text: "−"; size: Type.value-md; clicked => { root.path-zoom(0.8); } }
-                Btn { width: Space.target-min; text: "+"; size: Type.value-md; clicked => { root.path-zoom(1.25); } }
-                Btn { width: 110px; text: "Ajuster"; icon: Icons.target; clicked => { root.path-preset(root.path-view); } }
+                Btn { width: Space.target-min; icon: Icons.zoom-out; icon-size: Space.icon-lg; clicked => { root.path-zoom(0.8); } }
+                Btn { width: Space.target-min; icon: Icons.zoom-in; icon-size: Space.icon-lg; clicked => { root.path-zoom(1.25); } }
+                Btn { horizontal-stretch: 0; text: "Ajuster"; icon: Icons.target; clicked => { root.path-preset(root.path-view); } }
             }
             Rectangle {
                 border-radius: Space.radius;
@@ -105,18 +105,27 @@ export component JobPage inherits HorizontalLayout {
                         text: "Aucun fichier chargé";
                         color: Pal.text;
                         font-size: Type.title;
-                        font-weight: 500;
+                        font-weight: 700;
                         horizontal-alignment: center;
                     }
                     HorizontalLayout {
                         alignment: center;
-                        Btn { width: 220px; height: Space.target; text: "Choisir un fichier"; icon: Icons.files; role: BtnRole.primary; clicked => { root.page = 1; } }
+                        Btn {
+                            height: Space.target;
+                            text: "Choisir un fichier";
+                            icon: Icons.files;
+                            role: BtnRole.primary;
+                            clicked => {
+                                root.page = 1;
+                                root.refresh-files();
+                            }
+                        }
                     }
                 }
                 // Légende : mêmes couleurs que le rendu (src/job/toolpath.rs)
                 if root.job-loaded: HorizontalLayout {
-                    y: parent.height - 26px;
-                    height: 22px;
+                    y: parent.height - self.height - Space.xs;
+                    height: Space.icon-lg;
                     padding-left: Space.md-lg;
                     spacing: Space.lg;
                     alignment: start;
@@ -131,61 +140,45 @@ export component JobPage inherits HorizontalLayout {
                     y: Space.md;
                     width: parent.width - 2 * Space.md;
                     kind: NoticeKind.warning;
-                    title: "Le programme sort de la machine depuis ton zéro actuel";
+                    title: "Lancement bloqué : à régler d'abord";
                     text: root.job-warning;
                 }
                 if root.job-suspended: Notice {
                     x: Space.md;
                     y: Space.md;
                     width: parent.width - 2 * Space.md;
-                    kind: NoticeKind.info;
+                    kind: NoticeKind.warning;
                     icon: Icons.tool;
                     title: "Changement d'outil";
-                    text: root.resume-armed ? "La défonceuse tourne ? Appuie à nouveau sur Reprendre pour relancer l'usinage." : root.tool-change-text;
-                    VerticalLayout {
-                        alignment: center;
-                        ArmedBtn {
-                            width: 170px;
-                            height: Space.target;
-                            label: "Reprendre";
-                            armed-text: "Confirmer";
-                            icon: Icons.play;
-                            destructive: false;
-                            armed <=> root.resume-armed;
-                            enabled: root.idle;
-                            confirmed => { root.resume-job(); }
-                        }
-                    }
+                    text: root.resume-armed ? "La défonceuse tourne ? Appuie à nouveau sur Reprendre, en haut, pour relancer l'usinage."
+                        : root.tool-change-text;
                 }
             }
         }
     }
     VerticalLayout {
-        width: 296px;
+        width: Space.job-col;
         spacing: Space.md;
         // Position pièce, lisible pendant l'usinage
-        HorizontalLayout {
+        Rectangle {
             height: Space.target-min;
-            spacing: Space.xs;
-            for a[i] in root.axes: Rectangle {
-                border-radius: Space.radius;
-                background: Pal.surface;
-                HorizontalLayout {
-                    padding-left: Space.md;
-                    padding-right: Space.md;
+            border-radius: Space.radius;
+            background: Pal.surface;
+            HorizontalLayout {
+                padding-left: Space.sm;
+                padding-right: Space.sm;
+                spacing: Space.sm;
+                for a in root.axes: HorizontalLayout {
                     spacing: Space.xs;
-                    Text {
-                        text: a.name;
-                        color: i == 0 ? Pal.ax-x : i == 1 ? Pal.ax-y : Pal.ax-z;
-                        font-size: Type.button-lg;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        AxisPlate { axis: a.name; size: Space.axis-plate-sm; }
                     }
                     Text {
                         text: a.work;
                         color: Pal.text;
-                        font-size: Type.button-lg;
-                        font-weight: 500;
+                        font-size: Type.button;
+                        font-weight: 700;
                         vertical-alignment: center;
                         horizontal-alignment: right;
                         horizontal-stretch: 1;
@@ -203,20 +196,24 @@ export component JobPage inherits HorizontalLayout {
                     text: root.job-loaded ? root.loaded-name : "Aucun fichier chargé";
                     color: root.job-loaded ? Pal.text : Pal.dim;
                     font-size: Type.button-lg;
-                    font-weight: 500;
+                    font-weight: 700;
                     overflow: elide;
                 }
                 // Résumé court ; un appui affiche les bornes X / Y / Z en haut
                 if root.job-loaded: Rectangle {
                     height: max(Space.target-min, il.preferred-height);
                     border-radius: Space.radius;
-                    background: ita.pressed ? Pal.field.brighter(0.35) : Pal.field;
+                    background: ita.pressed ? Pal.btn.brighter(0.35) : Pal.btn;
                     il := HorizontalLayout {
                         padding-left: Space.md;
-                        padding-right: Space.md;
+                        padding-right: Space.xs;
                         spacing: Space.sm;
-                        Text { text: root.loaded-info; color: Pal.dim; font-size: Type.label; wrap: word-wrap; vertical-alignment: center; }
-                        Text { text: "Bornes ›"; color: Pal.text; font-size: Type.label; font-weight: 500; vertical-alignment: center; horizontal-stretch: 0; }
+                        Text { text: root.loaded-info; color: Pal.text; font-size: Type.label; wrap: word-wrap; vertical-alignment: center; }
+                        Text { text: "Bornes"; color: Pal.text; font-size: Type.button; vertical-alignment: center; horizontal-stretch: 0; }
+                        VerticalLayout {
+                            alignment: center;
+                            Icon { commands: Icons.chevron; s: Space.icon-lg; }
+                        }
                     }
                     ita := TouchArea { clicked => { root.show-bounds(); } }
                 }
@@ -224,7 +221,6 @@ export component JobPage inherits HorizontalLayout {
                     text: root.level-badge;
                     color: Pal.success-text;
                     font-size: Type.label;
-                    font-weight: 500;
                     wrap: word-wrap;
                 }
                 HorizontalLayout {
@@ -233,38 +229,40 @@ export component JobPage inherits HorizontalLayout {
                         text: round(root.progress * 100) + " %";
                         color: Pal.text;
                         font-size: Type.value-lg;
-                        font-weight: 500;
-                        width: 84px;
+                        font-weight: 700;
+                        min-width: Space.progress-value;
                         vertical-alignment: center;
                     }
                     VerticalLayout {
                         alignment: center;
                         spacing: Space.xs;
+                        // Bleu : la machine usine. Vert une fois terminé.
                         Rectangle {
-                            height: 8px;
+                            height: Space.md;
                             border-radius: Space.radius;
                             background: Pal.btn;
                             Rectangle {
                                 x: 0px;
                                 width: parent.width * clamp(root.progress, 0, 1);
                                 border-radius: Space.radius;
-                                background: Pal.primary;
+                                background: root.progress-left == "terminé" ? Pal.success : Pal.info;
                             }
                         }
                         Caption { text: "lignes " + root.progress-lines; font-size: Type.caption; }
+                        if root.progress-elapsed != "-" || root.progress-left != "-": Caption {
+                            text: (root.progress-elapsed != "-" ? "écoulé " + root.progress-elapsed : "")
+                                + (root.progress-elapsed != "-" && root.progress-left != "-" ? "  ·  " : "")
+                                + (root.progress-left == "terminé" ? "terminé" : root.progress-left != "-" ? "reste " + root.progress-left : "");
+                            font-size: Type.caption;
+                        }
                     }
-                }
-                HorizontalLayout {
-                    spacing: Space.lg;
-                    if root.progress-elapsed != "-": Stat { label: "Écoulé"; value: root.progress-elapsed; }
-                    if root.progress-left != "-": Stat { label: root.progress-left == "terminé" ? "Usinage" : "Restant estimé"; value: root.progress-left; }
                 }
                 Rectangle { }
                 // Pendant l'usinage, Pause / Reprise est celui de la barre du haut, seul à connaître le verrouillage :
                 // les boutons restent visibles, grisés.
                 HorizontalLayout {
-                    height: Space.stop;
-                    spacing: Space.sm;
+                    height: Space.target;
+                    spacing: Space.md;
                     Btn {
                         horizontal-stretch: 3;
                         text: root.check-mode ? "Tester" : "Démarrer";
@@ -272,14 +270,15 @@ export component JobPage inherits HorizontalLayout {
                         icon: root.check-mode ? Icons.test : Icons.play;
                         big: true;
                         role: BtnRole.success;
-                        enabled: !root.job-running && root.job-loaded && root.connected && (root.idle || root.check-mode);
+                        // Même règle que `can.start` du web : le serveur refuserait le lancement.
+                        enabled: !root.job-running && root.job-loaded && root.connected && (root.idle || root.check-mode) && root.job-warning == "";
                         clicked => { root.start-job(); }
                     }
                     Btn {
                         horizontal-stretch: 2;
-                        text: "Reprendre à une ligne…";
-                        size: Type.label;
-                        enabled: !root.job-running && root.job-loaded && root.connected && root.idle && !root.check-mode;
+                        text: "Reprendre…";
+                        sub: "à une ligne";
+                        enabled: !root.job-running && root.job-loaded && root.connected && root.idle && !root.check-mode && root.job-warning == "";
                         clicked => { root.edit(30); }
                     }
                 }
@@ -287,31 +286,33 @@ export component JobPage inherits HorizontalLayout {
         }
         Panel {
             title: "Corrections";
-            icon: Icons.ruler;
+            icon: Icons.speed;
             vertical-stretch: 0;
             VerticalLayout {
                 padding: Space.md-lg;
-                spacing: Space.sm;
-                Caption { text: "Avance : le centre affiche la valeur, un appui la remet à 100 %"; font-size: Type.caption; }
+                spacing: Space.md;
+                // Avance : le centre affiche la valeur, un appui la remet à 100 %.
                 HorizontalLayout {
                     height: Space.target-min;
                     spacing: Space.xs;
+                    Caption { text: "Avance"; width: Space.ov-label; }
                     Btn { text: "−10"; enabled: root.connected; clicked => { root.realtime(146); } }
                     Btn { text: "−1"; enabled: root.connected; clicked => { root.realtime(148); } }
-                    Btn { text: root.ov-feed; size: Type.button-lg; enabled: root.connected; clicked => { root.realtime(144); } }
+                    Btn { text: root.ov-feed; horizontal-stretch: 1.4; enabled: root.connected; clicked => { root.realtime(144); } }
                     Btn { text: "+1"; enabled: root.connected; clicked => { root.realtime(147); } }
                     Btn { text: "+10"; enabled: root.connected; clicked => { root.realtime(145); } }
                 }
-                Caption { text: "Rapide (G0)"; font-size: Type.caption; }
-                // Choix exclusif : le préréglage actif est plein.
                 HorizontalLayout {
-                    height: Space.target-min;
                     spacing: Space.xs;
-                    for r in [{ t: "25 %", p: "25%", b: 151 }, { t: "50 %", p: "50%", b: 150 }, { t: "100 %", p: "100%", b: 149 }]: Btn {
-                        text: r.t;
-                        role: root.ov-rapid == r.p ? BtnRole.primary : BtnRole.normal;
+                    Caption { text: "Rapide"; width: Space.ov-label; }
+                    Segmented {
+                        horizontal-stretch: 1;
+                        property <[string]> codes: ["25\u{a0}%", "50\u{a0}%", "100\u{a0}%"];
+                        values: self.codes;
+                        current: root.ov-rapid == "25\u{a0}%" ? 0 : root.ov-rapid == "50\u{a0}%" ? 1 : root.ov-rapid == "100\u{a0}%" ? 2 : -1;
                         enabled: root.connected;
-                        clicked => { root.realtime(r.b); }
+                        controlled: true;
+                        picked(i) => { root.realtime(151 - i); }
                     }
                 }
             }

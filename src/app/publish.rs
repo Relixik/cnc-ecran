@@ -9,7 +9,7 @@ use crate::AppWindow;
 use crate::shared::{self, Snapshot};
 
 use super::App;
-use super::format::fmt_ago;
+use super::format::{fmt_ago, parse_num};
 use super::job::envelope;
 use super::settings_view::surf_values;
 
@@ -66,7 +66,7 @@ pub(super) fn probe_summary(probe: Option<&super::ProbeOutcome>) -> (String, i32
 /// Copie pour le web de ce que l'écran affiche (positions en nombres, pas en texte). `level` et `badge` : ceux que
 /// l'écran vient de calculer.
 pub(super) fn publish(ui: &AppWindow, a: &App, level: autolevel::Panel, badge: String) {
-    let pct = |s: SharedString| s.trim_end_matches('%').parse().unwrap_or(100);
+    let pct = |s: SharedString| parse_num(s.trim_end_matches('%')).map_or(100, |v| v as u32);
     let f3 = |v: [f32; 3]| v.map(|x| x as f64);
     let snap = Snapshot {
         connected: a.connected,
@@ -78,7 +78,7 @@ pub(super) fn publish(ui: &AppWindow, a: &App, level: autolevel::Panel, badge: S
         wpos: f3(a.wpos.unwrap_or_default()),
         mpos: f3(a.mpos),
         wcs: ui.get_wcs().into(),
-        feed: ui.get_feed_text().parse().unwrap_or(0.0),
+        feed: parse_num(&ui.get_feed_text()).unwrap_or(0.0),
         spindle: ui.get_spindle_text().parse().unwrap_or(0.0),
         spindle_running: ui.get_spindle_running(),
         spindle_relay: a.settings.spindle_relay,

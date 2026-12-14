@@ -272,7 +272,8 @@ impl JogGuard {
 pub const ORIGIN_SETTLING: &str =
     "Zéro ou commande tout juste envoyé : relance dans un instant, le contrôle de course attend le nouveau zéro";
 pub const RESUME_OUT_OF_LIMITS: &str = "Reprise impossible : depuis ce zéro Z, le programme sort de la course machine (outil plus long ?). Refais le zéro Z plus bas, sur la pièce";
-pub const OUT_OF_LIMITS: &str = "Lancement impossible : voir l'avertissement orange (course machine ou repère)";
+pub const OUT_OF_LIMITS: &str =
+    "Lancement impossible : voir l'avertissement jaune au-dessus de la vue (course machine ou repère)";
 pub const DURING_TOOL_CHANGE: &str = "Pendant un changement d'outil : déplacement, zéro Z et palpage seulement (ni commande $, ni zéro X/Y, ni changement de repère)";
 pub const NOT_HOMED: &str = "Prise d'origine pas faite : les coordonnées machine (G53, G28, G30) ne correspondent à rien. Fais l'origine d'abord";
 pub const GOTO_NOT_HOMED: &str = "Prise d'origine pas faite : à la mise sous tension, GRBL reprend le zéro pièce de la dernière fois depuis un point quelconque. Fais l'origine d'abord";
