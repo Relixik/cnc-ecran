@@ -2,10 +2,10 @@
 
 import { Icons } from "../icons.slint";
 import { Pal, Type, Space } from "../theme.slint";
-import { Icon, Btn, BtnRole, ArmedBtn, Panel, Caption, Field, ContactLight } from "../widgets.slint";
-import { ProbeTabs } from "probe.slint";
+import { Icon, Btn, BtnRole, ArmedBtn, Panel, Caption, Hint, Field, ContactLight } from "../widgets.slint";
+import { ProbeTabs, ProbeText, ResultBox } from "probe.slint";
 
-export component LevelingPage inherits VerticalLayout {
+export component LevelingPage inherits HorizontalLayout {
     in-out property <int> probe-tab;
     in property <string> grid-step;
     in property <string> grid-margin;
@@ -30,9 +30,9 @@ export component LevelingPage inherits VerticalLayout {
 
     padding: Space.md;
     spacing: Space.md;
-    ProbeTabs { probe-tab <=> root.probe-tab; }
-    HorizontalLayout {
+    VerticalLayout {
         spacing: Space.md;
+        ProbeTabs { probe-tab <=> root.probe-tab; }
         Panel {
             title: "Autonivelage PCB";
             icon: Icons.probe;
@@ -44,14 +44,15 @@ export component LevelingPage inherits VerticalLayout {
                     Field { label: "Pas de la grille"; value: root.grid-step; unit: "mm"; clicked => { root.edit(6); } }
                     Field { label: "Marge autour de la coupe"; value: root.grid-margin; unit: "mm"; clicked => { root.edit(7); } }
                 }
-                Text { text: root.level-zone; color: Pal.text; font-size: Type.label; wrap: word-wrap; }
+                if root.job-loaded: Hint { text: root.level-zone; color: Pal.text; }
+                if !root.job-loaded: Hint { text: "Charge d'abord le programme d'isolation : la grille couvre sa zone de coupe."; }
                 HorizontalLayout {
-                    height: Space.stop;
+                    height: Space.target;
                     spacing: Space.md;
                     Btn {
                         horizontal-stretch: 3;
                         text: "Palper la grille";
-                        icon: Icons.zdown;
+                        icon: Icons.probe;
                         big: true;
                         role: BtnRole.primary;
                         enabled: root.can-probe;
@@ -65,66 +66,61 @@ export component LevelingPage inherits VerticalLayout {
                         clicked => { root.check-flatness(); }
                     }
                 }
-                if !root.job-loaded: Caption { text: "Charge d'abord le programme d'isolation : la grille couvre sa zone de coupe."; }
-                if root.level-run != "": Text { text: root.level-run; color: Pal.info-text; font-size: Type.title; font-weight: 500; }
+                if root.level-run != "": Text { text: root.level-run; color: Pal.info-text; font-size: Type.title; font-weight: 700; }
                 Rectangle { }
-                Caption { text: "1. PCB fixé, programme d'isolation chargé, zéros X/Y faits, zéro Z approximatif à la plaque"; }
-                Caption { text: "2. Pince sur le cuivre, hors de la zone palpée : le voyant passe à Contact quand la fraise touche le PCB"; }
-                Caption { text: "3. La grille refait le zéro Z sur le cuivre au premier point (coin avant gauche), puis palpe le reste"; }
-                Caption { text: "4. Active l'autonivelage. Après un changement d'outil, palpe Z à la plaque au-dessus de la zone gravée"; }
+                Hint { text: "1. PCB fixé, programme chargé, zéros X/Y faits, zéro Z approché à la plaque"; }
+                Hint { text: "2. Pince sur le cuivre, hors de la zone : le voyant passe à Contact au toucher"; }
+                Hint { text: "3. La grille refait le zéro Z au premier point (avant gauche), puis palpe le reste"; }
+                Hint { text: "4. Active l'autonivelage. Après un changement d'outil, palpe Z à la plaque sur la zone"; }
             }
         }
-        VerticalLayout {
-            width: 320px;
-            spacing: Space.md;
-            ContactLight { height: Space.target; on: root.probe-contact; }
-            Panel {
-                title: "Carte de hauteurs";
-                icon: Icons.info;
-                VerticalLayout {
-                    padding: Space.lg;
-                    spacing: Space.md;
-                    HorizontalLayout {
-                        spacing: Space.md-lg;
-                        Rectangle {
-                            width: 4px;
-                            background: root.level-map-kind == 1 ? Pal.success : root.level-map-kind == 2 ? Pal.warning : root.level-map-kind == 3 ? Pal.error : Pal.faint;
-                        }
-                        Text { text: root.level-map; color: root.level-map-kind == 0 ? Pal.dim : Pal.text; font-size: Type.label; wrap: word-wrap; }
-                    }
-                    Rectangle { }
-                    // Bascule : contour quand elle est active, libellé fixe.
-                    Btn {
-                        height: Space.stop;
-                        text: "Autonivelage";
-                        sub: root.level-on ? "actif : le programme suit la carte" : "inactif";
-                        icon: root.level-on ? Icons.check : Icons.close;
-                        role: root.level-on ? BtnRole.toggle-on : BtnRole.normal;
-                        enabled: !root.job-running && (root.level-on || root.level-map-kind == 1 || root.level-map-kind == 2);
-                        clicked => { root.set-leveling(!root.level-on); }
-                    }
-                    ArmedBtn {
-                        height: Space.target;
-                        label: "Effacer la carte";
-                        armed-text: "Confirmer l'effacement";
-                        armed <=> root.clear-armed;
-                        enabled: !root.job-running && root.level-map-kind != 0;
-                        confirmed => { root.clear-map(); }
-                    }
+    }
+    VerticalLayout {
+        width: Space.side-col;
+        spacing: Space.md;
+        ContactLight { height: Space.target; on: root.probe-contact; hint: ProbeText.test; }
+        Panel {
+            title: "Carte de hauteurs";
+            icon: Icons.target;
+            VerticalLayout {
+                padding: Space.md;
+                spacing: Space.md;
+                ResultBox {
+                    text: root.level-map;
+                    kind: root.level-map-kind == 1 ? 1 : root.level-map-kind == 2 ? 3 : root.level-map-kind == 3 ? 2 : 0;
+                }
+                Rectangle { }
+                // Bascule : contour quand elle est active, libellé fixe.
+                Btn {
+                    height: Space.target;
+                    text: root.level-on ? "Autonivelage : actif" : "Autonivelage : inactif";
+                    sub: root.level-on ? "le programme suit la carte" : "";
+                    icon: root.level-on ? Icons.check : Icons.close;
+                    role: root.level-on ? BtnRole.toggle-on : BtnRole.normal;
+                    enabled: !root.job-running && (root.level-on || root.level-map-kind == 1 || root.level-map-kind == 2);
+                    clicked => { root.set-leveling(!root.level-on); }
+                }
+                ArmedBtn {
+                    height: Space.target;
+                    label: "Effacer la carte";
+                    armed-text: "Confirmer l'effacement";
+                    icon: Icons.delete;
+                    armed <=> root.clear-armed;
+                    enabled: !root.job-running && root.level-map-kind != 0;
+                    confirmed => { root.clear-map(); }
                 }
             }
-            Panel {
-                title: "Planéité";
-                icon: Icons.info;
-                vertical-stretch: 0;
-                VerticalLayout {
-                    padding: Space.lg;
-                    Text {
-                        text: root.level-flat != "" ? root.level-flat : "Pas encore mesurée. Le contrôle ne change ni le zéro ni la carte.";
-                        color: root.level-flat != "" ? Pal.text : Pal.dim;
-                        font-size: Type.label;
-                        wrap: word-wrap;
-                    }
+        }
+        Panel {
+            title: "Planéité";
+            icon: Icons.ruler;
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Space.md;
+                ResultBox {
+                    text: root.level-flat != "" ? root.level-flat : "Planéité pas encore mesurée. Le contrôle ne change ni le zéro ni la carte.";
+                    kind: 0;
+                    ink: root.level-flat != "" ? Pal.text : Pal.dim;
                 }
             }
         }

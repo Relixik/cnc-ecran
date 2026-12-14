@@ -1,5 +1,5 @@
-# Compile pour le CB1 (via Docker) puis installe et redémarre l'écran CNC.
-# Usage : powershell -File deploy\deployer.ps1 [-Ip 192.168.1.50] [-SansCompiler] [-Force]
+﻿# Compile pour le CB1 (via Docker) puis installe et redémarre l'écran CNC.
+# Usage : powershell -File deploy\deployer.ps1 [-Ip 192.168.1.50] [-SansCompiler] [-Force] [-Macros Demander|Garder|Remplacer]
 param(
     [string]$Ip = "192.168.1.50",
     [string]$User = "cnc",
@@ -7,7 +7,10 @@ param(
     [string]$HostKey = "",
     [switch]$SansCompiler,
     # Redémarre même si l'état de l'écran est illisible (appli plantée).
-    [switch]$Force
+    [switch]$Force,
+    # Macros du CB1 différentes de deploy\macros.txt : les remplacer (copie gardée en macros.txt.bak) ou les garder.
+    [ValidateSet("Demander", "Garder", "Remplacer")]
+    [string]$Macros = "Demander"
 )
 $ErrorActionPreference = "Stop"
 $racine = Split-Path -Parent $PSScriptRoot
@@ -31,6 +34,12 @@ if ($LASTEXITCODE -ne 0) { throw "échec de la copie du service" }
 $distant = @"
 set -e
 S() { echo $Password | sudo -S "`$@" 2>&1 | grep -v 'password for' || true; }
+if [ -f /tmp/cnc-ecran-macros.txt ]; then
+  mkdir -p ~/.config/cnc-ecran
+  if [ -f ~/.config/cnc-ecran/macros.txt ]; then cp ~/.config/cnc-ecran/macros.txt ~/.config/cnc-ecran/macros.txt.bak; fi
+  tr -d '\r' < /tmp/cnc-ecran-macros.txt > ~/.config/cnc-ecran/macros.txt && rm /tmp/cnc-ecran-macros.txt
+  echo 'macros remplacées (ancienne version : ~/.config/cnc-ecran/macros.txt.bak)'
+fi
 mv ~/cnc-ecran/cnc-ecran.new ~/cnc-ecran/cnc-ecran && chmod +x ~/cnc-ecran/cnc-ecran
 S install -m 644 /tmp/cnc-ecran.service /etc/systemd/system/cnc-ecran.service
 # Guillemets en octal (\042) : PowerShell 5 retire les " des arguments passés à plink.
@@ -64,6 +73,34 @@ if (-not $etat -and -not $Force) {
 # Les autres champs couvrent un écran d'avant `closing_refused` (`homing` et `state_kind` : d'avant `moving`).
 if ($etat -and ($etat.closing_refused -or $etat.job_running -or $etat.moving -or $etat.homing -or $etat.state_kind -in 2, 5)) {
     throw "machine en mouvement ou broche en marche sur le CB1 : déploiement annulé, relancer avec -SansCompiler une fois tout arrêté"
+}
+# Les macros ne passent pas par le contrôle de course : celles du CB1 qui diffèrent des macros par défaut sont montrées,
+# et celles qui vont en cotes machine X/Y (G53, G28, G30), donc sur ou au-delà des contacts d'origine, signalées.
+$defaut = Join-Path $racine "deploy\macros.txt"
+$lignes = { param($t) @($t -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith("#") }) }
+$surCb1 = (plink @ssh -ssh "${User}@${Ip}" "cat ~/.config/cnc-ecran/macros.txt 2>/dev/null || true") -join "`n"
+if ($LASTEXITCODE -ne 0) { throw "lecture des macros du CB1 impossible" }
+$a = & $lignes $surCb1
+$b = & $lignes ([IO.File]::ReadAllText($defaut))
+if ($a.Count -gt 0 -and (Compare-Object $a $b -SyncWindow 0)) {
+    Write-Host "Macros du CB1, différentes des macros par défaut :"
+    foreach ($l in $a) {
+        $cmds = ($l -split "\|", 2)[-1]
+        $risque = $cmds -match "(?i)G0*(28|30)(?![.\d])" -or ($cmds -split ";" | Where-Object { $_ -match "(?i)G0*53(?![.\d])" -and $_ -match "(?i)[XY]\s*-?[\d.]" })
+        if ($risque) { Write-Host "  ! $l" -ForegroundColor Yellow; Write-Host "      va en cotes machine X/Y : contacts d'origine, ou au-delà" -ForegroundColor Yellow }
+        else { Write-Host "    $l" }
+    }
+    Write-Host "Macros par défaut :"
+    foreach ($l in $b) { Write-Host "    $l" }
+    $choix = $Macros
+    if ($choix -eq "Demander") {
+        $r = Read-Host "Remplacer les macros du CB1 par celles par défaut ? (o/N)"
+        $choix = if ($r -match "^[oOyY]") { "Remplacer" } else { "Garder" }
+    }
+    if ($choix -eq "Remplacer") {
+        pscp @ssh -q $defaut "${User}@${Ip}:/tmp/cnc-ecran-macros.txt"
+        if ($LASTEXITCODE -ne 0) { throw "échec de la copie des macros" }
+    } else { Write-Host "Macros du CB1 gardées." }
 }
 plink @ssh -ssh "${User}@${Ip}" $distant
 if ($LASTEXITCODE -ne 0) { throw "échec de l'installation sur le CB1 (code $LASTEXITCODE)" }

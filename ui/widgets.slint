@@ -36,8 +36,10 @@ export component Btn inherits Rectangle {
     in property <BtnRole> role: normal;
     // Couleur du texte et de l'icône à la place de celle du rôle (flèches de jog aux couleurs des axes).
     in property <color> accent: transparent;
+    // Couleur de l'icône seule (flèches de jog : l'icône à la couleur de l'axe, le texte reste lisible).
+    in property <color> icon-accent: transparent;
     in property <length> size: root.big ? Type.button-lg : Type.button;
-    in property <length> icon-size: root.big ? 24px : 20px;
+    in property <length> icon-size: root.big ? Space.icon-lg : Space.icon;
     in property <bool> big: false;
     in property <bool> vertical: false;
     in property <bool> enabled: true;
@@ -48,66 +50,60 @@ export component Btn inherits Rectangle {
     property <color> fill: root.role == BtnRole.primary ? Pal.primary
         : root.role == BtnRole.success ? Pal.success
         : root.role == BtnRole.danger ? Pal.surface
-        : root.role == BtnRole.danger-armed ? Pal.error
-        : root.role == BtnRole.warning ? Pal.warning
+        : root.role == BtnRole.danger-armed || root.role == BtnRole.warning ? Pal.warning
         : root.role == BtnRole.stop ? Pal.error
         : Pal.btn;
     property <color> ink: root.role == BtnRole.danger ? Pal.error-text
-        : root.role == BtnRole.warning ? Pal.bg
+        : root.role == BtnRole.warning || root.role == BtnRole.danger-armed || root.role == BtnRole.primary ? Pal.bg
         : root.role == BtnRole.normal || root.role == BtnRole.toggle-on ? Pal.text
         : Pal.on-color;
     property <color> c: !root.enabled ? Pal.faint : root.accent != transparent ? root.accent : root.ink;
-    min-height: Space.target-min;
+    property <color> ic: root.enabled && root.icon-accent != transparent ? root.icon-accent : root.c;
+    min-height: root.role == BtnRole.stop ? Space.stop : Space.target-min;
     border-radius: Space.radius;
     background: !root.enabled ? Pal.disabled : ta.pressed ? root.fill.brighter(0.35) : root.fill;
-    border-width: root.role == BtnRole.stop || root.role == BtnRole.toggle-on ? 2px : root.role == BtnRole.danger ? 1px : 0px;
+    border-width: root.role == BtnRole.stop ? Space.stop-frame
+        : root.role == BtnRole.toggle-on ? 2px : root.role == BtnRole.danger ? 1px : 0px;
     border-color: !root.enabled ? Pal.line
-        : root.role == BtnRole.stop ? Pal.on-color
+        : root.role == BtnRole.stop ? Pal.warning
         : root.role == BtnRole.toggle-on ? Pal.primary
         : Pal.error;
-    if !root.vertical: HorizontalLayout {
-        alignment: center;
-        spacing: Space.md;
-        padding-left: Space.xs;
-        padding-right: Space.xs;
-        if root.icon != "": VerticalLayout {
-            alignment: center;
-            Icon { commands: root.icon; fill: root.c; s: root.icon-size; }
-        }
-        if root.text != "": VerticalLayout {
-            alignment: center;
-            Text {
-                text: root.text;
-                color: root.c;
-                font-size: root.role == BtnRole.stop ? Type.stop : root.size;
-                font-weight: root.role == BtnRole.stop ? 700 : 500;
-                letter-spacing: root.role == BtnRole.stop ? 1px : 0px;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-            if root.sub != "": Text {
-                text: root.sub;
-                color: root.c;
-                font-size: Type.caption;
-                horizontal-alignment: center;
-                wrap: word-wrap;
-            }
-        }
-    }
-    if root.vertical: VerticalLayout {
+    // Une seule mise en page, toujours présente : le bouton a une largeur naturelle (alignement, `stretch: 0`).
+    VerticalLayout {
         alignment: center;
         spacing: Space.xs;
-        if root.icon != "": HorizontalLayout {
+        padding-left: Space.md;
+        padding-right: Space.md;
+        if root.vertical && root.icon != "": HorizontalLayout {
             alignment: center;
-            Icon { commands: root.icon; fill: root.c; s: root.icon-size; }
+            Icon { commands: root.icon; fill: root.ic; s: root.icon-size; }
         }
-        if root.text != "": Text {
-            text: root.text;
-            color: root.c;
-            font-size: root.size;
-            font-weight: 500;
-            horizontal-alignment: center;
-            wrap: word-wrap;
+        HorizontalLayout {
+            alignment: center;
+            spacing: Space.md;
+            if !root.vertical && root.icon != "": VerticalLayout {
+                alignment: center;
+                Icon { commands: root.icon; fill: root.ic; s: root.icon-size; }
+            }
+            if root.text != "": VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.text;
+                    color: root.c;
+                    font-size: root.role == BtnRole.stop ? Type.stop : root.size;
+                    font-weight: root.role == BtnRole.stop ? 700 : 500;
+                    letter-spacing: root.role == BtnRole.stop ? Type.stop-spacing : 0px;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+                if root.sub != "": Text {
+                    text: root.sub;
+                    color: root.c;
+                    font-size: Type.caption;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
+            }
         }
     }
     ta := TouchArea {
@@ -132,13 +128,12 @@ export component ArmedBtn inherits Btn {
     in property <string> label;
     // Libellé une fois armé (« Confirmer la suppression »).
     in property <string> armed-text;
-    // Destructif : rouge au repos et armé ; sinon gris au repos, orange armé.
+    // Destructif : contour rouge au repos ; sinon gris au repos. Armé : jaune dans les deux cas.
     in property <bool> destructive: true;
     callback confirmed();
     text: self.armed ? self.armed-text : self.label;
-    sub: self.armed ? "Appuie à nouveau pour confirmer" : "";
-    role: self.armed ? (self.destructive ? BtnRole.danger-armed : BtnRole.warning)
-        : (self.destructive ? BtnRole.danger : BtnRole.normal);
+    sub: self.armed ? "Appuie encore pour confirmer" : "";
+    role: self.armed ? BtnRole.danger-armed : self.destructive ? BtnRole.danger : BtnRole.normal;
     clicked => {
         if (self.armed) {
             self.armed = false;
@@ -162,6 +157,8 @@ export component Segmented inherits Rectangle {
     in-out property <int> current;
     in property <bool> enabled: true;
     in property <length> size: Type.button;
+    // Piloté : le choix affiché suit `current` lié par la page ; un appui demande seulement (`picked`).
+    in property <bool> controlled: false;
     callback picked(int);
     height: Space.target-min;
     border-radius: Space.radius;
@@ -178,14 +175,16 @@ export component Segmented inherits Rectangle {
             }
             Text {
                 text: v;
-                color: !root.enabled ? Pal.faint : parent.sel ? Pal.on-color : Pal.text;
+                color: !root.enabled ? Pal.faint : parent.sel ? Pal.bg : Pal.text;
                 font-size: root.size;
-                font-weight: 500;
+                font-weight: parent.sel ? 700 : 500;
             }
             sta := TouchArea {
                 enabled: root.enabled;
                 clicked => {
-                    root.current = i;
+                    if (!root.controlled) {
+                        root.current = i;
+                    }
                     root.picked(i);
                 }
             }
@@ -198,6 +197,7 @@ export component WcsRow inherits Segmented {
     in property <string> wcs;
     callback chosen(string);
     property <[string]> all: ["G54", "G55", "G56", "G57", "G58", "G59"];
+    controlled: true;
     values: self.all;
     current: self.wcs == "G54" ? 0 : self.wcs == "G55" ? 1 : self.wcs == "G56" ? 2
         : self.wcs == "G57" ? 3 : self.wcs == "G58" ? 4 : self.wcs == "G59" ? 5 : -1;
@@ -210,36 +210,61 @@ export component WcsRow inherits Segmented {
 export component Panel inherits Rectangle {
     in property <string> title;
     in property <string> icon;
-    // Bouton facultatif à droite du titre
+    // Bouton facultatif à droite du titre.
     in property <string> action-text;
     in property <string> action-icon;
     in property <bool> action-enabled: true;
+    // Bascule facultative avant l'action (contour `primary` quand elle est active).
+    in property <string> toggle-text;
+    in property <bool> toggle-on;
     callback action();
+    callback toggled();
     border-radius: Space.radius;
     background: Pal.surface;
     clip: true;
     VerticalLayout {
         Rectangle {
             height: Space.panel-header;
-            background: Pal.header;
+            Rectangle {
+                y: parent.height - 1px;
+                height: 1px;
+                background: Pal.line;
+            }
             HorizontalLayout {
                 padding-left: Space.lg;
                 padding-right: 0px;
                 spacing: Space.md-lg;
                 VerticalLayout {
                     alignment: center;
-                    Icon { commands: root.icon; fill: Pal.dim; s: 20px; }
+                    Icon { commands: root.icon; fill: Pal.dim; s: Space.icon; }
                 }
                 Text {
+                    horizontal-stretch: 1;
                     text: root.title;
                     color: Pal.text;
                     font-size: Type.title;
-                    font-weight: 500;
+                    font-weight: 700;
                     vertical-alignment: center;
                     overflow: elide;
                 }
+                if root.toggle-text != "": Btn {
+                    horizontal-stretch: 0;
+                    // Au-dessus du filet, qui reste continu sous le bouton.
+                    height: Space.panel-header - 1px;
+                    y: 0px;
+                    border-radius: 0px;
+                    text: root.toggle-text;
+                    icon: root.toggle-on ? Icons.check : "";
+                    role: root.toggle-on ? BtnRole.toggle-on : BtnRole.normal;
+                    clicked => {
+                        root.toggled();
+                    }
+                }
                 if root.action-text != "": Btn {
                     horizontal-stretch: 0;
+                    // Au-dessus du filet, qui reste continu sous le bouton.
+                    height: Space.panel-header - 1px;
+                    y: 0px;
                     border-radius: 0px;
                     text: root.action-text;
                     icon: root.action-icon;
@@ -259,26 +284,21 @@ export component NavItem inherits Rectangle {
     in property <string> text;
     in property <bool> active;
     callback clicked();
-    height: 76px;
-    background: root.active ? Pal.primary.with-alpha(0.15) : ta.pressed ? Pal.surface.brighter(0.35) : transparent;
-    Rectangle {
-        x: 0px;
-        width: 3px;
-        background: root.active ? Pal.primary : transparent;
-    }
+    height: Space.nav-item;
+    background: root.active ? Pal.primary : ta.pressed ? Pal.surface.brighter(0.35) : transparent;
     VerticalLayout {
         alignment: center;
         spacing: Space.xs;
         HorizontalLayout {
             alignment: center;
-            Icon { commands: root.icon; s: 26px; fill: root.active ? Pal.primary : Pal.dim; }
+            Icon { commands: root.icon; s: Space.icon-lg; fill: root.active ? Pal.bg : Pal.dim; }
         }
         Text {
             text: root.text;
             font-size: Type.caption;
-            font-weight: 500;
+            font-weight: root.active ? 700 : 500;
             horizontal-alignment: center;
-            color: root.active ? Pal.text : Pal.dim;
+            color: root.active ? Pal.bg : Pal.dim;
         }
     }
     ta := TouchArea {
@@ -310,14 +330,11 @@ export component Field inherits Rectangle {
     in property <string> unit;
     in property <bool> enabled: true;
     callback clicked();
-    height: 56px;
+    height: Space.target;
     border-radius: Space.radius;
-    background: !root.enabled ? Pal.disabled : ta.pressed ? Pal.field.brighter(0.35) : Pal.field;
-    Rectangle {
-        y: parent.height - 2px;
-        height: 2px;
-        background: Pal.faint;
-    }
+    border-width: ta.pressed ? 2px : 1px;
+    border-color: ta.pressed ? Pal.primary : Pal.line;
+    background: !root.enabled ? Pal.disabled : Pal.field;
     HorizontalLayout {
         padding-left: Space.lg;
         padding-right: Space.md-lg;
@@ -330,12 +347,12 @@ export component Field inherits Rectangle {
                 text: root.value + " " + root.unit;
                 color: root.enabled ? Pal.text : Pal.faint;
                 font-size: Type.value-md;
-                font-weight: 500;
+                font-weight: 700;
             }
         }
         VerticalLayout {
             alignment: center;
-            Icon { commands: Icons.edit; fill: Pal.dim; s: 20px; }
+            Icon { commands: Icons.edit; fill: Pal.dim; s: Space.icon; }
         }
     }
     ta := TouchArea {
@@ -351,17 +368,20 @@ export component Stat inherits VerticalLayout {
     in property <string> value;
     spacing: Space.xxs;
     Text { text: root.label; color: Pal.dim; font-size: Type.caption; }
-    Text { text: root.value; color: Pal.text; font-size: Type.title; font-weight: 500; }
+    Text { text: root.value; color: Pal.text; font-size: Type.title; font-weight: 700; }
 }
 
 // Bouton à maintenir appuyé (évite les appuis accidentels) : se déclenche une fois par appui.
 export component HoldBtn inherits Rectangle {
     in property <string> text;
     in property <string> icon;
+    in property <bool> enabled: true;
     callback activated();
     property <bool> fired;
+    // L'encre passe en `bg` seulement une fois le jaune arrivé au bout : lisible pendant tout l'appui.
+    property <color> ink: !root.enabled ? Pal.faint : root.fired && ta.pressed ? Pal.bg : Pal.text;
     border-radius: Space.radius;
-    background: Pal.btn;
+    background: root.enabled ? Pal.btn : Pal.disabled;
     clip: true;
     min-height: Space.target-min;
     fill := Rectangle {
@@ -387,15 +407,16 @@ export component HoldBtn inherits Rectangle {
         padding-right: Space.md;
         VerticalLayout {
             alignment: center;
-            Icon { commands: root.icon; s: 20px; fill: ta.pressed ? Pal.bg : Pal.text; }
+            Icon { commands: root.icon; s: Space.icon; fill: root.ink; }
         }
         VerticalLayout {
             alignment: center;
-            Text { text: root.text; color: ta.pressed ? Pal.bg : Pal.text; font-size: Type.button; font-weight: 500; }
-            Text { text: "maintenir appuyé"; color: ta.pressed ? Pal.bg : Pal.dim; font-size: Type.caption; }
+            Text { text: root.text; color: root.ink; font-size: Type.button; font-weight: 500; }
+            Text { text: "maintenir appuyé"; color: root.fired && ta.pressed ? Pal.bg : Pal.dim; font-size: Type.caption; }
         }
     }
     ta := TouchArea {
+        enabled: root.enabled;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.down) {
                 root.fired = false;
@@ -418,84 +439,117 @@ export component Legend inherits HorizontalLayout {
     spacing: Space.sm;
     VerticalLayout {
         alignment: center;
-        Rectangle { width: 16px; height: 4px; background: root.c; }
+        Rectangle { width: Space.xl; height: Space.xs; background: root.c; }
     }
     Text { text: root.text; color: Pal.text; font-size: Type.caption; vertical-alignment: center; }
 }
 
-// Pastille d'état de la machine : fond plein de la couleur d'état.
-export component StatePill inherits Rectangle {
-    in property <string> text;
-    in property <color> c;
-    height: 32px;
-    width: pl.preferred-width;
-    border-radius: self.height / 2;
-    background: root.c;
-    pl := HorizontalLayout {
-        padding-left: Space.lg;
-        padding-right: Space.lg;
-        Text {
-            text: root.text;
-            color: root.c == Pal.warning ? Pal.bg : Pal.on-color;
-            font-size: Type.label;
-            font-weight: 500;
-            vertical-alignment: center;
-        }
+// Plaque d'axe : carré de la couleur de l'axe, lettre `bg` en gras.
+export component AxisPlate inherits Rectangle {
+    in property <string> axis;
+    in property <length> size: Space.axis-plate;
+    width: root.size;
+    height: root.size;
+    border-radius: Space.radius;
+    background: root.axis == "X" ? Pal.ax-x : root.axis == "Y" ? Pal.ax-y : Pal.ax-z;
+    Text {
+        text: root.axis;
+        color: Pal.bg;
+        font-size: root.size < Space.axis-plate ? Type.button : Type.title;
+        font-weight: 700;
     }
 }
 
-// Étiquette pleine (« chargé », « interrompu L20 »…).
+// Demi-ligne de cote, comme sur un plan : trait d'attache et flèche vers lui. `right` met l'attache à droite.
+export component DimLine inherits Rectangle {
+    in property <bool> right;
+    in property <color> c: Pal.dim;
+    min-width: Space.lg;
+    horizontal-stretch: 1;
+    height: 14px;
+    Rectangle {
+        x: root.right ? parent.width - 1px : 0px;
+        width: 1px;
+        background: root.c;
+    }
+    Rectangle {
+        y: (parent.height - 1px) / 2;
+        height: 1px;
+        background: root.c;
+    }
+    Path {
+        x: root.right ? parent.width - 9px : 1px;
+        width: 8px;
+        height: 8px;
+        viewbox-width: 8;
+        viewbox-height: 8;
+        commands: root.right ? "M 0 0 L 8 4 L 0 8" : "M 8 0 L 0 4 L 8 8";
+        stroke: root.c;
+        stroke-width: 1px;
+    }
+}
+
+// Étiquette d'un élément de liste (« chargé », « interrompu L20 ») : contour et texte de la même teinte.
 export component Badge inherits Rectangle {
     in property <string> text;
-    in property <color> c: Pal.info;
-    height: 24px;
+    in property <color> c: Pal.text;
+    height: Space.icon-lg;
     width: bt.preferred-width + 2 * Space.md;
-    border-radius: self.height / 2;
-    background: root.c;
+    border-radius: Space.radius;
+    border-width: 1px;
+    border-color: root.c;
     bt := Text {
         text: root.text;
-        color: root.c == Pal.warning ? Pal.bg : Pal.on-color;
+        color: root.c;
         font-size: Type.caption;
         font-weight: 500;
     }
 }
 
-// Voyant de la sonde : plein vert au contact.
+// Voyant de la sonde : plein vert au contact, rond. Au repos, dit comment le tester.
 export component ContactLight inherits Rectangle {
     in property <bool> on;
-    in property <length> icon-size: 24px;
+    in property <string> hint;
     min-height: Space.target;
     border-radius: Space.radius;
-    background: root.on ? Pal.success : Pal.field;
+    background: Pal.field;
     HorizontalLayout {
         alignment: center;
         spacing: Space.md-lg;
         VerticalLayout {
             alignment: center;
-            Icon { commands: Icons.contact; s: root.icon-size; fill: root.on ? Pal.on-color : Pal.faint; }
+            Rectangle {
+                width: Space.icon-lg;
+                height: Space.icon-lg;
+                border-radius: self.height / 2;
+                background: root.on ? Pal.success : Pal.disabled;
+                border-width: 1px;
+                border-color: root.on ? Pal.success : Pal.line;
+            }
         }
-        Text {
-            text: root.on ? "Contact" : "Pas de contact";
-            color: root.on ? Pal.on-color : Pal.dim;
-            font-size: Type.title;
-            font-weight: 500;
-            vertical-alignment: center;
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: root.on ? "Contact" : "Pas de contact";
+                color: root.on ? Pal.success-text : Pal.dim;
+                font-size: Type.title;
+                font-weight: 700;
+            }
+            if !root.on && root.hint != "": Text { text: root.hint; color: Pal.dim; font-size: Type.caption; }
         }
     }
 }
 
-// Ligne d'une liste où l'on choisit un élément : barre et teinte `primary` sur l'élément choisi.
+// Ligne d'une liste où l'on choisit un élément : teinte et contour `primary` sur l'élément choisi.
 export component SelectRow inherits Rectangle {
     in property <bool> selected;
     in property <bool> enabled: true;
     callback clicked();
-    min-height: Space.target;
-    background: root.selected ? Pal.primary.with-alpha(0.2) : sta.pressed ? Pal.field.brighter(0.35) : Pal.field;
-    Rectangle {
-        x: 0px;
-        width: 4px;
-        background: root.selected ? Pal.primary : transparent;
-    }
+    min-height: Space.target-min;
+    border-radius: Space.radius;
+    border-width: root.selected ? 2px : 0px;
+    border-color: Pal.primary;
+    background: root.selected ? Pal.primary.with-alpha(0.14) : sta.pressed ? Pal.field.brighter(0.35) : Pal.field;
     @children
     sta := TouchArea {
         enabled: root.enabled;
@@ -505,41 +559,63 @@ export component SelectRow inherits Rectangle {
     }
 }
 
-// Encart de message : `warning` (avertissement d'usinage), `info` (changement d'outil), `error`.
-export enum NoticeKind { info, warning, error, success }
+// Encart plein : `warning` (avertissement d'usinage, texte `bg`) ou `info` (changement d'outil).
+export enum NoticeKind { info, warning }
 
 export component Notice inherits Rectangle {
     in property <NoticeKind> kind: info;
     in property <string> icon: Icons.info;
     in property <string> title;
     in property <string> text;
-    property <color> fill: root.kind == NoticeKind.warning ? Pal.warning
-        : root.kind == NoticeKind.error ? Pal.error
-        : root.kind == NoticeKind.success ? Pal.success
-        : Pal.info;
     property <color> ink: root.kind == NoticeKind.warning ? Pal.bg : Pal.on-color;
     height: nl.preferred-height;
     border-radius: Space.radius;
-    background: root.fill;
+    background: root.kind == NoticeKind.warning ? Pal.warning : Pal.info;
     nl := HorizontalLayout {
         padding: Space.md-lg;
         spacing: Space.md-lg;
         VerticalLayout {
             alignment: center;
-            Icon { commands: root.icon; s: 24px; fill: root.ink; }
+            Icon { commands: root.icon; s: Space.icon-lg; fill: root.ink; }
         }
         VerticalLayout {
             alignment: center;
             spacing: Space.xxs;
-            if root.title != "": Text { text: root.title; color: root.ink; font-size: Type.body; font-weight: 500; wrap: word-wrap; }
-            if root.text != "": Text { text: root.text; color: root.ink; font-size: Type.label; wrap: word-wrap; }
+            if root.title != "": Text { text: root.title; color: root.ink; font-size: Type.body; font-weight: 700; wrap: word-wrap; }
+            if root.text != "": Text { text: root.text; color: root.ink; font-size: Type.body; wrap: word-wrap; }
         }
         @children
     }
 }
 
+// Retour d'une commande (résultat, refus) : `surface`, contour 1 px de la couleur d'état, texte dans sa teinte.
+export component Feedback inherits Rectangle {
+    in property <string> text;
+    in property <color> c: Pal.line;
+    in property <color> ink: Pal.text;
+    border-radius: Space.radius;
+    border-width: 1px;
+    border-color: root.c;
+    background: Pal.surface;
+    HorizontalLayout {
+        padding-left: Space.md;
+        padding-right: Space.md;
+        padding-top: Space.xs;
+        padding-bottom: Space.xs;
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: Type.body;
+            // Le début du message reste lisible ; la fin s'élide si la place manque.
+            vertical-alignment: top;
+            wrap: word-wrap;
+            overflow: elide;
+        }
+    }
+}
+
 // Fenêtre sur voile, sous la barre du haut (STOP et PAUSE restent accessibles).
-// Placer avec `y: 60px; height: root.height - 60px;`.
+// Placer avec `y: Space.top-bar; height: root.height - Space.top-bar;`.
 export component Dialog inherits Rectangle {
     in property <string> title;
     in property <string> icon;
@@ -568,24 +644,28 @@ export component Dialog inherits Rectangle {
             Rectangle {
                 height: Space.target;
                 vertical-stretch: 0;
-                background: Pal.header;
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Pal.line;
+                }
                 HorizontalLayout {
                     padding-left: Space.xl;
                     spacing: Space.md-lg;
                     if root.icon != "": VerticalLayout {
                         alignment: center;
-                        Icon { commands: root.icon; s: 20px; fill: Pal.dim; }
+                        Icon { commands: root.icon; s: Space.icon; fill: Pal.dim; }
                     }
                     Text {
+                        horizontal-stretch: 1;
                         text: root.title;
                         color: Pal.text;
                         font-size: Type.title;
-                        font-weight: 500;
+                        font-weight: 700;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                     if root.closable: Btn {
-                        width: 140px;
                         horizontal-stretch: 0;
                         border-radius: 0px;
                         text: "Fermer";

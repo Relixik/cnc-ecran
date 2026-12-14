@@ -248,7 +248,7 @@ pub fn state_label(state: &str) -> String {
         "Hold" => "Pause",
         "Jog" => "Déplacement",
         "Home" => "Prise d'origine",
-        "Alarm" => "ALARME",
+        "Alarm" => "Alarme",
         "Door" => "Porte ouverte",
         "Check" => "Mode test",
         "Sleep" => "Veille",
@@ -382,6 +382,12 @@ mod tests {
         assert_eq!(s.ov, Some((120, 100, 90)));
         assert_eq!(s.spindle, Some(12000.0));
         assert_eq!(s.pins.as_deref(), Some("XZ"));
+    }
+
+    #[test]
+    fn state_labels_are_sentence_case() {
+        assert_eq!(state_label("Alarm:1"), "Alarme");
+        assert_eq!(state_label("Check"), "Mode test");
     }
 
     #[test]

@@ -13,7 +13,7 @@ const PALETTE = (() => {
     bg: v("--path-bg"),
     grid: v("--path-grid"),
     rapid: v("--path-rapid"),
-    // Done moves in orange: red is the accent colour of the page.
+    // Done moves in the safe green; cuts still to come shade in the running blue.
     done: v("--path-done"),
     cutLow: rgb(v("--path-cut-low")),
     cutHigh: rgb(v("--path-cut-high")),

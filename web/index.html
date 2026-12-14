@@ -3,38 +3,37 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#16181a">
 <title>CNC</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <header>
-  <div class="header-main">
-    <span class="brand">CNC</span>
-    <span id="state" class="pill" role="status" aria-live="polite">Déconnecté</span>
-    <span id="pins" class="pins" hidden><span data-pin="X" title="Fin de course X" aria-label="Fin de course X">X</span><span data-pin="Y" title="Fin de course Y" aria-label="Fin de course Y">Y</span><span data-pin="Z" title="Fin de course Z" aria-label="Fin de course Z">Z</span><span data-pin="P" title="Sonde (plaque touchée)" aria-label="Sonde">P</span><span data-pin="D" title="Porte ouverte" aria-label="Porte">D</span></span>
-    <button id="unlock" class="warning" data-icon="unlock" hidden>Déverrouiller ($X)</button>
-    <select id="ports" title="Port série" aria-label="Port série"></select>
-    <button id="link">Connecter</button>
-    <span class="spacer"></span>
-    <button id="reset" class="destructive" data-icon="reset">Réinitialiser le contrôleur</button>
+  <h1 class="brand">CNC</h1>
+  <!-- State band: the whole header left of the commands takes the machine state colour. -->
+  <div id="band" class="band">
+    <div class="state">
+      <span id="state" role="status" aria-live="polite">Déconnecté</span>
+      <span id="state-sub" class="state-sub">Aucune machine</span>
+    </div>
+    <span id="pins" class="pins" hidden><span data-pin="X">X</span><span data-pin="Y">Y</span><span data-pin="Z">Z</span><span data-pin="P">P</span><span data-pin="D">D</span></span>
   </div>
-  <button id="stop" class="stop" data-icon="stop">STOP</button>
+  <div class="cmds">
+    <span id="slot" class="slot"><button id="unlock" class="primary" data-icon="unlock" hidden>Déverrouiller ($X)</button><button id="tool-resume" class="primary" data-icon="play" hidden>Reprendre</button></span>
+    <button id="pause" class="warning machine" data-icon="pause">Pause</button>
+    <button id="stop" class="stop" data-icon="stop">STOP</button>
+  </div>
 </header>
 <div id="lost" class="banner" role="alert" hidden>Connexion perdue avec la machine : nouvel essai en cours…</div>
 <div id="notice" class="notice" role="status" aria-live="polite" hidden>
-  <span id="notice-text" class="notice-text"></span><span id="notice-actions"></span>
-  <button id="notice-close" class="flat" title="Fermer le message" aria-label="Fermer le message">✕</button>
-</div>
-<div id="toast" class="notice error" role="alert" hidden>
-  <span id="toast-text" class="notice-text"></span>
-  <button id="toast-close" class="flat" title="Fermer le message" aria-label="Fermer le message">✕</button>
+  <span id="notice-text" class="notice-text"></span>
+  <button id="notice-close" class="flat" data-icon="close" title="Fermer le message" aria-label="Fermer le message"></button>
 </div>
 
 <main>
   <aside class="col left">
     <section class="panel">
-      <div class="panel-head"><h2>Position</h2></div>
-      <div id="wcs-select" class="seg wcs" role="group" aria-label="Repère de travail"></div>
+      <div class="panel-head"><h2>Position</h2><span class="spacer"></span><button id="wcs" data-icon="target" aria-haspopup="menu" title="Repère de travail">G54</button></div>
       <div id="axes"></div>
       <div id="zeros" class="row"></div>
       <div class="kv"><span>Avance</span><b id="feed">0</b><span>mm/min</span></div>
@@ -49,8 +48,9 @@
       <div id="job-info" class="dim"></div>
       <div id="level-badge" class="level-badge" hidden></div>
       <div id="job-warning" class="warning-box" role="alert" hidden></div>
-      <div id="tool-change" class="info-box" role="alert" hidden><span id="tool-change-text"></span></div>
-      <div class="row view-bar"><span id="view-title" class="dim">Parcours</span><span class="spacer"></span><span id="view-presets" class="row" style="margin-top:0"></span></div>
+      <div id="tool-change" class="warning-box" role="alert" hidden><span id="tool-change-text"></span></div>
+      <div id="view-title" class="view-title" hidden></div>
+      <div class="row view-bar"><span id="view-presets" class="seg" role="group" aria-label="Vue"></span><span id="view-modes" class="seg" role="group" aria-label="Geste dans la vue"></span><span class="spacer"></span><span id="view-tools" class="row tools"></span></div>
       <div id="view" class="view"><canvas aria-label="Vue du parcours"></canvas><div id="view-empty" class="view-empty" hidden><div><span class="title">Aucun fichier chargé</span><br><button id="view-empty-open" class="primary" data-icon="files">Choisir un fichier</button></div></div><div id="view-busy" class="view-empty" hidden>Lecture du parcours…</div></div>
       <div class="legend" aria-hidden="true">
         <span style="--c: linear-gradient(90deg, var(--path-cut-low), var(--path-cut-high))">coupe (profond → surface)</span>
@@ -60,22 +60,26 @@
       </div>
       <div class="progress" role="progressbar" aria-label="Avancement" aria-valuemin="0" aria-valuemax="100"><div id="bar"></div></div>
       <div class="row dim stats">
-        <span id="pct">0 %</span><span id="lines"></span>
+        <b id="pct">0 %</b><span id="lines"></span>
         <span id="elapsed-box">écoulé <b id="elapsed"></b></span><span id="left-box">reste <b id="left"></b></span>
       </div>
       <div id="exec" class="row exec"></div>
-      <div id="overrides" class="row overrides"></div>
+      <div id="exec-why" class="hint" hidden></div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Corrections</h2></div>
+      <div id="overrides" class="overrides"></div>
     </section>
   </section>
 
   <aside class="col right">
     <section class="panel tabs">
       <nav id="tabs" role="tablist" aria-label="Fichiers"></nav>
-      <div id="tab-body"></div>
+      <div id="tab-body" role="tabpanel"></div>
     </section>
     <section class="panel console">
-      <div class="panel-head"><h2>Console</h2><span class="spacer"></span><span id="console-tools"></span></div>
-      <div id="console" role="log" aria-label="Console GRBL"></div>
+      <div class="panel-head"><h2>Console</h2><span class="spacer"></span><span id="console-tools" class="row tools"></span></div>
+      <div class="console-box"><div id="console" role="log" aria-label="Console GRBL"></div><button id="console-bottom" data-icon="down" hidden>Aller en bas</button></div>
       <div id="mdi"></div>
     </section>
     <details id="camera-box" class="panel fold">
@@ -85,7 +89,7 @@
   </aside>
 </main>
 <div id="scrim" class="scrim" hidden></div>
-<dialog id="dialog" aria-labelledby="dialog-title"><div class="panel-head"><h2 id="dialog-title"></h2></div><form method="dialog" class="body"><p id="dialog-text"></p><input id="dialog-input" inputmode="decimal" hidden><div class="actions"><button id="dialog-ok" value="ok" class="primary">Valider</button><button value="cancel" formnovalidate>Annuler</button></div></form></dialog>
+<dialog id="dialog" aria-labelledby="dialog-title"><div class="panel-head"><h2 id="dialog-title"></h2></div><form method="dialog" class="body"><p id="dialog-text"></p><input id="dialog-input" inputmode="decimal" hidden><div class="actions"><button id="dialog-cancel" value="cancel" formnovalidate>Annuler</button><button id="dialog-ok" value="ok" class="primary">Valider</button></div></form></dialog>
 <script src="/icons.js"></script>
 <script src="/view3d.js"></script>
 <script src="/app.js"></script>

@@ -33,33 +33,38 @@ export component FilesPage inherits VerticalLayout {
             HorizontalLayout {
                 height: Space.target-min;
                 spacing: Space.md;
+                // Mêmes onglets que le web : Fichiers, Clé USB, Historique.
                 if root.usb-available: Segmented {
-                    width: 360px;
-                    values: ["Dossier gcodes", "Clé USB", "Historique"];
+                    width: Space.tabs-3;
+                    values: ["Fichiers", "Clé USB", "Historique"];
                     current: root.files-root;
-                    changed current => { root.files-root = self.current; root.refresh-files(); }
+                    controlled: true;
+                    picked(i) => { root.files-root = i; root.refresh-files(); }
                 }
                 if !root.usb-available: Segmented {
-                    width: 260px;
-                    values: ["Dossier gcodes", "Historique"];
+                    width: Space.tabs-2;
+                    values: ["Fichiers", "Historique"];
                     current: root.files-root == 2 ? 1 : 0;
-                    changed current => { root.files-root = self.current == 1 ? 2 : 0; root.refresh-files(); }
+                    controlled: true;
+                    picked(i) => { root.files-root = i == 1 ? 2 : 0; root.refresh-files(); }
                 }
-                Caption { text: root.files-dir; overflow: elide; wrap: no-wrap; }
+                // Le chemin ne décrit pas l'historique.
+                Caption { text: root.files-root == 2 ? "" : root.files-dir; overflow: elide; wrap: no-wrap; }
                 Segmented {
-                    width: 150px;
+                    width: Space.seg-sort;
                     values: ["Date", "Nom"];
                     enabled: root.files-root != 2;
                     current: root.files-sort;
-                    changed current => { root.files-sort = self.current; root.refresh-files(); }
+                    controlled: true;
+                    picked(i) => { root.files-sort = i; root.refresh-files(); }
                 }
-                Btn { width: 140px; text: "Actualiser"; icon: Icons.refresh; clicked => { root.refresh-files(); } }
+                Btn { horizontal-stretch: 0; text: "Actualiser"; icon: Icons.refresh; clicked => { root.refresh-files(); } }
             }
             HorizontalLayout {
                 spacing: Space.md;
                 ListView {
                     for f[i] in root.files: SelectRow {
-                        height: 60px;
+                        height: Space.target;
                         selected: i == root.selected-file;
                         clicked => {
                             root.selected-file = i;
@@ -77,27 +82,27 @@ export component FilesPage inherits VerticalLayout {
                             spacing: Space.lg;
                             VerticalLayout {
                                 alignment: center;
-                                Icon { commands: Icons.file; s: 22px; fill: i == root.selected-file ? Pal.primary : Pal.dim; }
+                                Icon { commands: Icons.file; s: Space.icon-lg; fill: i == root.selected-file ? Pal.text : Pal.dim; }
                             }
                             VerticalLayout {
                                 alignment: center;
                                 spacing: Space.xxs;
-                                Text { text: f.name; color: Pal.text; font-size: Type.button-lg; font-weight: i == root.selected-file ? 500 : 400; overflow: elide; }
+                                Text { text: f.name; color: Pal.text; font-size: Type.button-lg; overflow: elide; }
                                 Text { text: f.info; color: Pal.dim; font-size: Type.label; overflow: elide; }
                             }
                             if f.badge != "": VerticalLayout {
                                 alignment: center;
-                                Badge { text: f.badge; c: f.badge == "chargé" ? Pal.info : Pal.warning; }
+                                Badge { text: f.badge; c: f.badge == "chargé" ? Pal.text : Pal.warning-text; }
                             }
                         }
                     }
                 }
                 // Aperçu du fichier choisi, dans la place libre à droite
                 VerticalLayout {
-                    width: 300px;
+                    width: Space.side-col;
                     spacing: Space.sm;
                     Rectangle {
-                        height: 220px;
+                        height: Space.preview;
                         border-radius: Space.radius;
                         background: Pal.path-bg;
                         clip: true;
@@ -111,7 +116,7 @@ export component FilesPage inherits VerticalLayout {
                             wrap: word-wrap;
                         }
                     }
-                    if root.selected-file >= 0: Text { text: root.selected-detail; color: Pal.text; font-size: Type.label; wrap: word-wrap; }
+                    if root.selected-file >= 0: Text { text: root.selected-detail; color: Pal.text; font-size: Type.body; wrap: word-wrap; }
                     Rectangle { }
                 }
             }
@@ -120,7 +125,7 @@ export component FilesPage inherits VerticalLayout {
                 horizontal-alignment: center;
             }
             HorizontalLayout {
-                height: Space.stop;
+                height: Space.target;
                 spacing: Space.md;
                 Btn {
                     text: root.selected-file < 0 ? (root.files-root == 2 ? "Recharger" : "Charger")
@@ -135,10 +140,10 @@ export component FilesPage inherits VerticalLayout {
                 }
                 // Destructif : la clé USB est en lecture seule, l'historique ne se supprime pas ici.
                 if root.files-root != 2: ArmedBtn {
-                    width: 220px;
+                    width: Space.side-col;
                     label: "Supprimer";
                     armed-text: "Confirmer la suppression";
-                    icon: Icons.close;
+                    icon: Icons.delete;
                     armed <=> root.delete-armed;
                     enabled: root.files-root == 0 && root.selected-file >= 0;
                     confirmed => { root.delete-file(root.selected-file); }

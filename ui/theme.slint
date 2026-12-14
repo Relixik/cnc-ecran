@@ -1,54 +1,59 @@
 // Jetons du système de design (DESIGN.md) : couleurs, tailles de texte, espacements, dimensions.
 
 export global Pal {
-    out property <color> bg: #121212;
-    out property <color> surface: #1e1e1e;
-    out property <color> header: #272727;
-    out property <color> field: #2a2a2a;
-    out property <color> btn: #363636;
-    out property <color> disabled: #242424;
-    out property <color> line: #2e2e2e;
-    out property <color> text: #e8e8e8;
-    out property <color> dim: #9e9e9e;
-    out property <color> faint: #616161;
-    // Texte sur un fond plein primary, success, info, error, purple.
+    out property <color> bg: #16181a;
+    out property <color> surface: #202326;
+    out property <color> header: #272b2f;
+    out property <color> field: #2a2e32;
+    out property <color> btn: #33383d;
+    out property <color> disabled: #232629;
+    out property <color> line: #3a4047;
+    out property <color> text: #f2f2ee;
+    out property <color> dim: #a3a9ae;
+    out property <color> faint: #70767d;
+    // Texte sur un fond plein success, info, error, purple.
     out property <color> on-color: #ffffff;
-    out property <color> primary: #d41216;
-    out property <color> success: #2e7d32;
-    // Texte sur warning : `bg` (le blanc y est illisible).
-    out property <color> warning: #fb8c00;
-    out property <color> info: #1565c0;
-    out property <color> error: #d32f2f;
-    out property <color> purple: #8e24aa;
+    // Sélection, navigation active, action principale : texte `bg` dessus.
+    out property <color> primary: #f2f2ee;
+    out property <color> success: #1a7f45;
+    // Attention : pause, porte, confirmation armée, cadre de STOP. Texte `bg` dessus.
+    out property <color> warning: #f5c400;
+    out property <color> info: #1d5fbf;
+    out property <color> error: #d7261e;
+    out property <color> purple: #7546c2;
     // Teintes claires pour du texte d'état sur fond sombre.
-    out property <color> error-text: #ff8a80;
-    out property <color> success-text: #a5d6a7;
-    out property <color> warning-text: #ffcc80;
-    out property <color> info-text: #90caf9;
+    out property <color> error-text: #ff8f86;
+    out property <color> success-text: #7fd8a4;
+    out property <color> warning-text: #ffe07a;
+    out property <color> info-text: #94bfff;
     out property <color> scrim: #000000b0;
-    out property <color> ax-x: #ef5350;
-    out property <color> ax-y: #66bb6a;
-    out property <color> ax-z: #42a5f5;
+    out property <color> ax-x: #e5484d;
+    out property <color> ax-y: #3db46d;
+    out property <color> ax-z: #3b8beb;
     // Parcours (mêmes valeurs que src/job/toolpath.rs et web/view3d.js).
-    out property <color> path-bg: #161616;
-    out property <color> path-rapid: #808080;
-    out property <color> path-done: #ffa726;
-    out property <color> path-cut-low: #1e6fd0;
-    out property <color> path-cut-high: #9ce0ff;
+    out property <color> path-bg: #121416;
+    out property <color> path-grid: #4a5057;
+    out property <color> path-rapid: #7a8087;
+    out property <color> path-done: #7fd8a4;
+    out property <color> path-cut-low: #1d5fbf;
+    out property <color> path-cut-high: #94bfff;
     out property <color> path-tool: #ffffff;
 }
 
 export global Type {
-    out property <length> caption: 12px;
-    out property <length> label: 13px;
-    out property <length> body: 15px;
-    out property <length> button: 15px;
-    out property <length> button-lg: 17px;
-    out property <length> title: 18px;
-    out property <length> value-md: 24px;
-    out property <length> value-lg: 28px;
-    out property <length> stop: 18px;
-    out property <length> mono: 13px;
+    out property <length> caption: 14px;
+    out property <length> label: 15px;
+    out property <length> body: 18px;
+    out property <length> button: 18px;
+    out property <length> button-lg: 20px;
+    out property <length> title: 20px;
+    out property <length> value-md: 28px;
+    out property <length> value-lg: 34px;
+    out property <length> state: 28px;
+    out property <length> stop: 24px;
+    out property <length> stop-spacing: 1px;
+    out property <length> state-spacing: 0.5px;
+    out property <length> mono: 14px;
 }
 
 export global Space {
@@ -59,11 +64,43 @@ export global Space {
     out property <length> md-lg: 10px;
     out property <length> lg: 12px;
     out property <length> xl: 16px;
-    out property <length> radius: 4px;
-    out property <length> target-min: 44px;
-    out property <length> target: 48px;
+    out property <length> radius: 2px;
+    out property <length> target-min: 48px;
+    out property <length> target: 56px;
     out property <length> stop: 56px;
-    out property <length> panel-header: 44px;
+    out property <length> stop-frame: 5px;
+    out property <length> panel-header: 48px;
     out property <length> top-bar: 60px;
     out property <length> nav-rail: 88px;
+    out property <length> nav-item: 76px;
+    out property <length> axis-plate: 36px;
+    // Colonne latérale des pages Palpage, Autonivelage et Surfaçage : la même, rien ne saute d'un onglet à l'autre.
+    out property <length> side-col: 320px;
+    // Barre du haut : nom d'état, repère, case variable, Pause, STOP.
+    out property <length> state-name: 120px;
+    out property <length> top-slot: 160px;
+    out property <length> pause-btn: 124px;
+    out property <length> stop-btn: 128px;
+    out property <length> setting-name: 220px;
+    out property <length> axis-plate-sm: 28px;
+    // Page Usinage : colonne de droite, largeurs des choix de vue, libellés des corrections.
+    out property <length> job-col: 320px;
+    out property <length> seg-3: 186px;
+    out property <length> seg-2: 156px;
+    out property <length> seg-xy: 132px;
+    out property <length> seg-sort: 144px;
+    out property <length> tabs-3: 300px;
+    out property <length> tabs-2: 220px;
+    out property <length> progress-value: 84px;
+    out property <length> ov-label: 56px;
+    // Tableau : colonne des libellés de jog, colonne des raccourcis.
+    out property <length> jog-label: 96px;
+    out property <length> jog-side: 190px;
+    out property <length> seg-continuous: 270px;
+    out property <length> custom-step: 76px;
+    out property <length> dro-row: 64px;
+    out property <length> preview: 220px;
+    out property <length> machine-col: 360px;
+    out property <length> icon: 20px;
+    out property <length> icon-lg: 24px;
 }

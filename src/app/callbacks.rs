@@ -200,6 +200,7 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
             ui.set_keypad_title(edit_title(target).into());
             ui.set_keypad_value(current.into());
             ui.set_keypad_alpha(target == 20);
+            ui.set_keypad_integer(target == 30);
             ui.set_keypad_open(true);
         }
     });

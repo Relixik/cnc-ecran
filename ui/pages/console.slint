@@ -3,7 +3,7 @@
 import { ListView } from "std-widgets.slint";
 import { Icons } from "../icons.slint";
 import { Pal, Type, Space } from "../theme.slint";
-import { Btn, BtnRole, Panel, Notice, NoticeKind } from "../widgets.slint";
+import { Btn, BtnRole, Panel, Hint, Notice, NoticeKind } from "../widgets.slint";
 import { ConsoleLine } from "../types.slint";
 
 export component ConsolePage inherits VerticalLayout {
@@ -23,6 +23,13 @@ export component ConsolePage inherits VerticalLayout {
     Panel {
         title: "Console";
         icon: Icons.console;
+        // Mêmes commandes d'affichage que le web, dans le titre du panneau.
+        toggle-text: "Masquer ok";
+        toggle-on: root.hide-ok;
+        toggled => { root.toggle-hide-ok(); }
+        action-text: "Effacer";
+        action-icon: Icons.delete;
+        action => { root.clear-console(); }
         VerticalLayout {
             padding: Space.md;
             spacing: Space.md;
@@ -50,14 +57,17 @@ export component ConsolePage inherits VerticalLayout {
                         wrap: word-wrap;
                     }
                 }
+                if root.console.length == 0: Hint {
+                    width: parent.width - 2 * Space.xl;
+                    text: "Aucune ligne. Les réponses de GRBL s'affichent ici.";
+                    horizontal-alignment: center;
+                }
                 if !cbox.at-bottom: Btn {
                     x: cbox.width - self.width - Space.lg;
                     y: cbox.height - self.height - Space.lg;
-                    width: 150px;
-                    height: Space.target;
+                    height: Space.target-min;
                     text: "Aller en bas";
                     icon: Icons.down;
-                    role: BtnRole.primary;
                     clicked => {
                         cl.content-y = cbox.bottom;
                         cbox.follow = true;
@@ -70,15 +80,12 @@ export component ConsolePage inherits VerticalLayout {
             }
             HorizontalLayout {
                 height: Space.target;
-                spacing: Space.sm;
+                spacing: Space.md;
                 Btn { horizontal-stretch: 2; text: "Saisir du G-code…"; icon: Icons.keyboard; role: BtnRole.primary; enabled: root.manual; clicked => { root.edit(20); } }
-                Btn { text: "$$"; enabled: root.manual-setup; clicked => { root.command("$$"); } }
-                Btn { text: "$#"; enabled: root.manual-setup; clicked => { root.command("$#"); } }
-                Btn { text: "$G"; enabled: root.manual-setup; clicked => { root.command("$G"); } }
-                Btn { text: "$I"; enabled: root.manual-setup; clicked => { root.command("$I"); } }
-                // Bascule : contour quand les « ok » sont masqués, libellé fixe.
-                Btn { text: "Masquer ok"; icon: root.hide-ok ? Icons.check : ""; role: root.hide-ok ? BtnRole.toggle-on : BtnRole.normal; clicked => { root.toggle-hide-ok(); } }
-                Btn { text: "Effacer"; icon: Icons.close; clicked => { root.clear-console(); } }
+                Btn { text: "Réglages ($$)"; enabled: root.manual-setup; clicked => { root.command("$$"); } }
+                Btn { text: "Décalages ($#)"; enabled: root.manual-setup; clicked => { root.command("$#"); } }
+                Btn { text: "État G ($G)"; enabled: root.manual-setup; clicked => { root.command("$G"); } }
+                Btn { text: "Version ($I)"; enabled: root.manual-setup; clicked => { root.command("$I"); } }
             }
         }
     }

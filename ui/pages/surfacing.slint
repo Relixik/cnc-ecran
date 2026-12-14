@@ -2,7 +2,7 @@
 
 import { Icons } from "../icons.slint";
 import { Pal, Type, Space } from "../theme.slint";
-import { Btn, BtnRole, Panel, Caption, Field } from "../widgets.slint";
+import { Btn, BtnRole, Panel, Hint, Field } from "../widgets.slint";
 
 export component SurfacingPage inherits HorizontalLayout {
     in property <[string]> surf-values;
@@ -35,10 +35,10 @@ export component SurfacingPage inherits HorizontalLayout {
                 Field { min-width: 0px; preferred-width: 0px; horizontal-stretch: 1; label: "Profondeur par passe"; value: root.surf-values[5]; unit: "mm"; clicked => { root.edit(55); } }
             }
             Field { label: "Avance"; value: root.surf-values[6]; unit: "mm/min"; clicked => { root.edit(56); } }
-            Text { text: root.surf-summary; color: Pal.text; font-size: Type.label; wrap: word-wrap; }
+            Hint { text: root.surf-summary; color: Pal.text; }
             Rectangle { }
             Btn {
-                height: Space.stop;
+                height: Space.target;
                 text: "Créer et charger le programme";
                 icon: Icons.job;
                 big: true;
@@ -49,18 +49,18 @@ export component SurfacingPage inherits HorizontalLayout {
         }
     }
     Panel {
-        width: 300px;
+        width: Space.side-col;
         title: "Déroulement";
-        icon: Icons.info;
+        icon: Icons.file;
         VerticalLayout {
             padding: Space.lg;
             spacing: Space.xs;
-            Caption { text: "1. Mesure la zone à surfacer et règle les valeurs"; }
-            Caption { text: "2. Créer et charger : le fichier va dans le dossier gcodes, la page Usinage montre son parcours"; }
-            Caption { text: "3. Zéro X/Y au coin avant gauche de la zone"; }
-            Caption { text: "4. Zéro Z sur le point le plus haut de la pièce"; }
-            Caption { text: "5. Démarrer (page Usinage). La fraise plonge hors de la pièce et la dépasse de son rayon + 1 mm de chaque côté en X"; }
-            Caption { text: "Pour une pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."; color: Pal.text; }
+            Hint { text: "1. Mesure la zone à surfacer et règle les valeurs"; }
+            Hint { text: "2. Créer et charger : le fichier va dans le dossier gcodes, la page Usinage montre son parcours"; }
+            Hint { text: "3. Zéro X/Y au coin avant gauche de la zone"; }
+            Hint { text: "4. Zéro Z sur le point le plus haut de la pièce"; }
+            Hint { text: "5. Démarrer (page Usinage). La fraise plonge hors de la pièce et la dépasse de son rayon + 1 mm de chaque côté en X"; }
+            Hint { text: "Pièce plane des deux côtés : surface une face, retourne la pièce, surface l'autre."; }
             Rectangle { }
         }
     }

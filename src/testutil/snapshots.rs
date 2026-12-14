@@ -2,9 +2,11 @@
 //! `cargo test screen_snapshots -- --ignored` writes one PPM per scene to `target/snapshots/`.
 
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
-use slint::{ComponentHandle, ModelRc, PhysicalSize, Rgb8Pixel, SharedString, VecModel};
+use slint::{ComponentHandle, Image, ModelRc, PhysicalSize, Rgb8Pixel, SharedString, VecModel};
 
 use super::Offscreen;
+use crate::job::toolpath::{self, Renderer, Scene, View};
+use crate::machine::grbl;
 use crate::{AppWindow, AxisInfo, FileEntry};
 
 const W: u32 = 1024;
@@ -14,7 +16,11 @@ fn axes(x: &str, y: &str, z: &str) -> ModelRc<AxisInfo> {
     let row = |n: &str, v: &str| AxisInfo {
         name: n.into(),
         work: v.into(),
-        machine: format!("-{v}").into(),
+        // Machine = pièce décalée de -100 mm : un négatif ne double pas son signe.
+        machine: v
+            .parse::<f64>()
+            .map_or_else(|_| v.to_string(), |p| format!("{:.3}", p - 100.0))
+            .into(),
     };
     ModelRc::new(VecModel::from(vec![row("X", x), row("Y", y), row("Z", z)]))
 }
@@ -45,6 +51,26 @@ fn loaded(ui: &AppWindow) {
     ui.set_job_loaded(true);
     ui.set_loaded_name("exemple_poche.nc".into());
     ui.set_loaded_info("2 450 lignes · 12 min estimées".into());
+    ui.set_path_image(path_image(None));
+}
+
+/// Rendu réel du parcours de l'exemple de poche, à la taille de la vue de la page Usinage : la palette `path` se
+/// voit dans les images. `done` : segments déjà usinés, fraise sur le dernier.
+fn path_image(done: Option<usize>) -> Image {
+    let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/gcodes/exemple_poche.nc")).unwrap();
+    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let tp = toolpath::parse_from(&lines, [0.0; 3]);
+    let (w, h) = (548, 420);
+    let mut view = View::default();
+    view.fit(tp.min, tp.max, w as f32, h as f32);
+    let tool = done.and_then(|d| tp.segs.get(d)).map(|s| s.b);
+    let scene = Scene {
+        path: &tp,
+        done,
+        tool,
+        envelope: None,
+    };
+    Image::from_rgb8(Renderer::default().render(&scene, &view, w, h))
 }
 
 fn running(ui: &AppWindow) {
@@ -54,6 +80,7 @@ fn running(ui: &AppWindow) {
     ui.set_state_text("Usinage".into());
     ui.set_progress(0.42);
     ui.set_progress_lines("1 029 / 2 450".into());
+    ui.set_path_image(path_image(Some(400)));
 }
 
 #[test]
@@ -101,6 +128,7 @@ fn screen_snapshots() {
         ("pave-usinage", 2, |ui| {
             running(ui);
             ui.set_keypad_title("Reprendre à la ligne".into());
+            ui.set_keypad_integer(true);
             ui.set_keypad_open(true);
         }),
         ("pave-gcode", 3, |ui| {
@@ -187,7 +215,7 @@ fn screen_snapshots() {
             running(ui);
             ui.set_job_suspended(true);
             ui.set_state_kind(1);
-            ui.set_tool_change_text("Changement d'outil (T2) à la ligne 120. Coupe la défonceuse à son interrupteur, change la fraise, refais le palpage Z, rallume-la, puis Reprendre.".into());
+            ui.set_tool_change_text("Changement d'outil (T2) à la ligne 120. Coupe la défonceuse à son interrupteur, change la fraise, refais le palpage Z, rallume-la, puis Reprendre (en haut).".into());
         }),
         ("usinage-avertissement", 2, |ui| {
             loaded(ui);

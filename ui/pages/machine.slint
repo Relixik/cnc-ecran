@@ -1,7 +1,8 @@
-// Machine : connexion, prise d'origine, réglages, redémarrage.
+// Machine : connexion, repère, prise d'origine, contrôleur, redémarrage.
 
 import { Icons } from "../icons.slint";
 import { Pal, Type, Space } from "../theme.slint";
+import { ListView } from "std-widgets.slint";
 import { Icon, Btn, BtnRole, ArmedBtn, Panel, Caption, Hint, WcsRow, SelectRow } from "../widgets.slint";
 
 export component MachinePage inherits HorizontalLayout {
@@ -33,9 +34,14 @@ export component MachinePage inherits HorizontalLayout {
     padding: Space.md;
     spacing: Space.md;
     Panel {
-        width: 360px;
+        width: Space.machine-col;
         title: "Connexion";
         icon: Icons.usb;
+        // Relire une liste : en haut à droite, comme dans Fichiers.
+        action-text: "Actualiser";
+        action-icon: Icons.refresh;
+        action-enabled: !root.connected;
+        action => { root.refresh-ports(); }
         VerticalLayout {
             padding: Space.lg;
             spacing: Space.md;
@@ -43,45 +49,45 @@ export component MachinePage inherits HorizontalLayout {
                 text: root.connected ? "Connecté à " + root.port-name : "Non connecté";
                 color: Pal.text;
                 font-size: Type.button-lg;
-                font-weight: 500;
+                font-weight: 700;
             }
             Caption { text: "Ports série détectés (115 200 bauds)"; }
-            for p[i] in root.ports: SelectRow {
-                height: Space.target;
-                border-radius: Space.radius;
-                selected: i == root.selected-port;
-                enabled: !root.connected;
-                clicked => { root.selected-port = i; }
-                HorizontalLayout {
-                    padding-left: Space.xl;
-                    spacing: Space.md-lg;
-                    VerticalLayout {
-                        alignment: center;
-                        Icon { commands: Icons.usb; s: 20px; fill: root.connected ? Pal.faint : i == root.selected-port ? Pal.primary : Pal.dim; }
-                    }
-                    Text { text: p; color: root.connected ? Pal.dim : Pal.text; font-size: Type.body; vertical-alignment: center; }
-                }
-            }
-            if root.ports.length == 0: Hint { text: "Aucun port détecté : branche la machine puis appuie sur Actualiser."; }
-            HorizontalLayout {
-                height: Space.target;
-                spacing: Space.sm;
-                Btn { text: "Actualiser"; icon: Icons.refresh; enabled: !root.connected; clicked => { root.refresh-ports(); } }
-                Btn {
-                    text: root.connected ? "Déconnecter" : "Connecter";
-                    icon: Icons.usb;
-                    role: root.connected ? BtnRole.normal : BtnRole.success;
-                    enabled: !root.job-running && (root.connected || root.ports.length > 0);
-                    clicked => {
-                        if (root.connected) {
-                            root.disconnect();
-                        } else {
-                            root.connect(root.selected-port);
+            if root.ports.length > 0: ListView {
+                for p[i] in root.ports: VerticalLayout {
+                    padding-bottom: Space.xs;
+                    SelectRow {
+                        height: Space.target-min;
+                        selected: i == root.selected-port;
+                        enabled: !root.connected;
+                        clicked => { root.selected-port = i; }
+                        HorizontalLayout {
+                            padding-left: Space.lg;
+                            spacing: Space.md-lg;
+                            VerticalLayout {
+                                alignment: center;
+                                Icon { commands: Icons.usb; s: Space.icon; fill: root.connected ? Pal.faint : i == root.selected-port ? Pal.text : Pal.dim; }
+                            }
+                            Text { text: p; color: root.connected ? Pal.dim : Pal.text; font-size: Type.body; vertical-alignment: center; }
                         }
                     }
                 }
             }
-            Rectangle { }
+            if root.ports.length == 0: Hint { text: "Aucun port détecté : branche la machine puis appuie sur Actualiser."; }
+            if root.ports.length == 0: Rectangle { }
+            Btn {
+                height: Space.target;
+                text: root.connected ? "Déconnecter" : "Connecter";
+                icon: Icons.usb;
+                role: root.connected ? BtnRole.normal : BtnRole.success;
+                enabled: !root.job-running && (root.connected || root.ports.length > 0);
+                clicked => {
+                    if (root.connected) {
+                        root.disconnect();
+                    } else {
+                        root.connect(root.selected-port);
+                    }
+                }
+            }
             // Relance le logiciel de l'écran (systemd le redémarre).
             ArmedBtn {
                 height: Space.target;
@@ -93,7 +99,7 @@ export component MachinePage inherits HorizontalLayout {
                 enabled: !root.job-running;
                 confirmed => { root.restart-app(); }
             }
-            // Arrêt propre du CB1 avant de couper l'alimentation.
+            // Arrêt propre du CB1 avant de couper l'alimentation : destructif, en dernier.
             ArmedBtn {
                 height: Space.target;
                 label: "Éteindre le CB1…";
@@ -103,8 +109,8 @@ export component MachinePage inherits HorizontalLayout {
                 enabled: !root.job-running;
                 confirmed => { root.power-off(); }
             }
-            if root.power-armed: Caption {
-                text: "Attends que l'écran s'éteigne avant de couper le courant.";
+            Caption {
+                text: root.power-armed ? "Attends que l'écran s'éteigne avant de couper le courant." : "";
                 color: Pal.warning-text;
             }
         }
@@ -148,26 +154,40 @@ export component MachinePage inherits HorizontalLayout {
                     enabled: root.manual-setup && (root.state-kind == 1 || root.state-kind == 4);
                     clicked => { root.command("$HZ"); }
                 }
+                Btn {
+                    text: "Déverrouiller";
+                    sub: "$X";
+                    icon: Icons.unlock;
+                    enabled: root.manual-setup && root.state-kind == 4;
+                    clicked => { root.command("$X"); }
+                }
             }
         }
         Panel {
-            title: "Outils";
+            title: "Contrôleur";
             icon: Icons.tool;
             VerticalLayout {
                 padding: Space.lg;
                 spacing: Space.md;
-                // Bascule : contour quand le mode test est actif, libellé fixe.
-                Btn {
+                HorizontalLayout {
                     height: Space.target;
-                    text: "Mode test ($C)";
-                    sub: root.check-mode ? "actif : le fichier s'exécute sans bouger" : "";
-                    icon: Icons.test;
-                    role: root.check-mode ? BtnRole.toggle-on : BtnRole.normal;
-                    enabled: root.connected && !root.job-running && (root.idle || root.check-mode);
-                    clicked => { root.command("$C"); }
+                    spacing: Space.md;
+                    // Bascule : contour quand le mode test est actif, libellé fixe.
+                    Btn {
+                        text: "Mode test ($C)";
+                        sub: root.check-mode ? "actif : sans mouvement" : "exécute sans bouger";
+                        icon: Icons.test;
+                        role: root.check-mode ? BtnRole.toggle-on : BtnRole.normal;
+                        enabled: root.connected && !root.job-running && (root.idle || root.check-mode);
+                        clicked => { root.command("$C"); }
+                    }
+                    Btn {
+                        text: "Réglages GRBL ($$)…";
+                        icon: Icons.ruler;
+                        clicked => { root.settings-open = true; }
+                    }
                 }
-                Caption { text: "Le mode test exécute le fichier sans bouger pour y détecter les erreurs."; }
-                // Pas pendant un mouvement : la position serait perdue (STOP le fait proprement).
+                // Destructif, en dernier : la position est perdue. Pas pendant un mouvement (STOP le fait proprement).
                 ArmedBtn {
                     height: Space.target;
                     label: "Réinitialiser le contrôleur";
@@ -177,15 +197,10 @@ export component MachinePage inherits HorizontalLayout {
                     enabled: root.connected && !root.job-running && root.state-kind != 2 && root.state-kind != 5;
                     confirmed => { root.realtime(24); }
                 }
-                if root.reset-armed: Caption {
-                    text: "Le contrôleur redémarre : un déplacement en cours s'arrête net.";
+                // Place réservée : rien ne bouge sous le doigt entre les deux appuis.
+                Caption {
+                    text: root.reset-armed ? "Le contrôleur redémarre : un déplacement en cours s'arrête net." : "";
                     color: Pal.warning-text;
-                }
-                Btn {
-                    height: Space.target;
-                    text: "Réglages GRBL ($$)…";
-                    icon: Icons.ruler;
-                    clicked => { root.settings-open = true; }
                 }
                 Rectangle { }
             }
