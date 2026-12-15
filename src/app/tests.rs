@@ -1346,6 +1346,26 @@ fn release(ui: &crate::AppWindow, x: f32, y: f32) {
     });
 }
 
+/// « Fermer » and a tap on the veil close the windows that only show or choose something.
+#[test]
+fn settings_and_work_system_windows_close() {
+    let ui = crate::testutil::window();
+    let tap = |x: f32, y: f32| {
+        press(&ui, x, y);
+        release(&ui, x, y);
+    };
+    ui.set_settings_open(true);
+    // « Fermer », top right of the 760 × 520 card.
+    tap(850.0, 98.0);
+    assert!(!ui.get_settings_open(), "Fermer does not close the settings");
+    ui.set_settings_open(true);
+    tap(10.0, 590.0);
+    assert!(!ui.get_settings_open(), "the veil does not close the settings");
+    ui.set_wcs_open(true);
+    tap(10.0, 590.0);
+    assert!(!ui.get_wcs_open(), "the veil does not close the work systems");
+}
+
 /// STOP fires on the press: a panicked finger that slides off the button before lifting must still stop.
 #[test]
 fn stop_fires_on_the_press() {

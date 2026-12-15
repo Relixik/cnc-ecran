@@ -613,6 +613,7 @@ export component AppWindow inherits Window {
         icon: Icons.ruler;
         card-width: 760px;
         card-height: 520px;
+        close => { root.settings-open = false; }
         HorizontalLayout {
             height: Space.target-min;
             alignment: end;
@@ -635,6 +636,7 @@ export component AppWindow inherits Window {
         height: root.height - Space.top-bar;
         title: "Repère de travail";
         icon: Icons.target;
+        close => { root.wcs-open = false; }
         Hint { text: "Le zéro, le palpage et le programme utilisent le repère actif. G54 suffit pour une seule pièce."; }
         WcsRow {
             height: Space.target;
