@@ -207,8 +207,12 @@ pub(super) struct App {
 /// Ce que l'écran sait de la course machine, en repère pièce.
 #[derive(Debug, PartialEq)]
 pub(super) enum Travel {
-    /// Course ($130-$132), prise d'origine ($22) ou décalage pièce pas encore reçus.
-    Unknown,
+    /// Course ($130 à $132) pas encore reçue.
+    NoRange,
+    /// Réglage de prise d'origine ($22) pas encore reçu.
+    NoHomingSetting,
+    /// Décalage pièce (WCO d'un rapport d'état) pas encore reçu.
+    NoOffset,
     /// Prise d'origine active mais pas faite depuis la connexion.
     NotHomed,
     /// Prise d'origine désactivée ($22=0) : les cotes machine dépendent de la position à l'allumage.

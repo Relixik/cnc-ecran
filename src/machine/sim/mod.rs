@@ -52,6 +52,8 @@ pub struct SimOptions {
     pub hard_limits: bool,
     /// La prise d'origine ne trouve pas ses contacts (ALARM:9).
     pub homing_fails: bool,
+    /// Description après chaque valeur de `$$`, comme la carte ARM32 V3.8 de la 4040-PRO MAX.
+    pub described_settings: bool,
 }
 
 impl Default for SimOptions {
@@ -64,6 +66,7 @@ impl Default for SimOptions {
             soft_limits: false,
             hard_limits: true,
             homing_fails: false,
+            described_settings: false,
         }
     }
 }
@@ -164,6 +167,7 @@ pub struct Sim {
     /// `$130`-`$132` (mm).
     travel: [f64; 3],
     homing_fails: bool,
+    described_settings: bool,
     /// Après ALARM:1/2 : GRBL boucle sans rien traiter ni répondre jusqu'au reset.
     locked: bool,
     /// La ligne qui a levé ALARM:2, ou qui attendait une place dans la file, reçoit son `ok` quand le reset sort de
@@ -220,6 +224,7 @@ impl Sim {
             hard_limits: opts.hard_limits,
             travel: TRAVEL,
             homing_fails: opts.homing_fails,
+            described_settings: opts.described_settings,
             locked: false,
             lock_ok: false,
             last_probe: "[PRB:0.000,0.000,0.000:0]".into(),
@@ -265,6 +270,19 @@ impl Sim {
             }
             None => false,
         }
+    }
+
+    fn say_setting(&mut self, line: &str) {
+        let description = match line.split_once('=') {
+            _ if !self.described_settings => "",
+            Some(("$22", _)) => " (home cycle,bool)",
+            Some(("$23", _)) => " (homing dir invert mask)",
+            Some(("$130", _)) => " (X aixs max travel:mm)",
+            Some(("$131", _)) => " (Y aixs max travel:mm)",
+            Some(("$132", _)) => " (Z aixs max travel:mm)",
+            _ => " (setting)",
+        };
+        self.say(&format!("{line}{description}"));
     }
 
     fn say(&mut self, s: &str) {
@@ -960,9 +978,9 @@ impl Sim {
                     format!("$20={}", u8::from(self.soft_limits)),
                     format!("$21={}", u8::from(self.hard_limits)),
                 ];
-                self.say("$10=1");
+                self.say_setting("$10=1");
                 for s in &limits {
-                    self.say(s);
+                    self.say_setting(s);
                 }
                 for s in [
                     "$22=1",
@@ -974,10 +992,10 @@ impl Sim {
                     "$111=2000.000",
                     "$112=1000.000",
                 ] {
-                    self.say(s);
+                    self.say_setting(s);
                 }
                 for (i, t) in self.travel.into_iter().enumerate() {
-                    self.say(&format!("${}={t:.3}", 130 + i));
+                    self.say_setting(&format!("${}={t:.3}", 130 + i));
                 }
             }
             r if r.starts_with("J=") => {

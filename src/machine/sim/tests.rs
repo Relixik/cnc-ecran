@@ -331,6 +331,25 @@ fn settings_report_the_limit_switches() {
     assert!(out.contains("$20=1") && out.contains("$21=0"), "{out}");
 }
 
+/// Genmitsu 4040-PRO MAX, ARM32 V3.8: every `$$` value is followed by a description.
+#[test]
+fn described_settings_look_like_the_real_board() {
+    let mut s = idle(SimOptions {
+        described_settings: true,
+        ..Default::default()
+    });
+    s.write_all(b"$$\n").unwrap();
+    let out = settle(&mut s);
+    assert!(
+        out.contains("$22=1 (home cycle,bool)\r\n") && out.contains("$130=400.000 (X aixs max travel:mm)\r\n"),
+        "{out}"
+    );
+    assert!(
+        out.lines().filter(|l| l.starts_with('$')).all(|l| l.ends_with(')')),
+        "{out}"
+    );
+}
+
 /// The screen's spindle state comes from `$G`: always answering M5 hid it on the PC.
 #[test]
 fn modal_report_follows_the_spindle() {

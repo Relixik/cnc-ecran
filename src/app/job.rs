@@ -74,13 +74,17 @@ pub(super) fn z_top(a: &App) -> f32 {
 /// Avec l'origine forcée à 0 (cas probable de la 4040-PRO MAX), les axes dont l'origine
 /// est côté négatif ($23) vont de 0 à +course (voir `positive_axis`).
 pub(super) fn travel(a: &App) -> Travel {
-    let homing = a.grbl_settings.get(&22).map(|v| v.trim() != "0");
+    let homing = a
+        .grbl_settings
+        .get(&22)
+        .and_then(|v| grbl::setting_number(v))
+        .map(|v| v != 0.0);
     let [Some(tx), Some(ty), Some(tz)] = a.travel else {
-        return Travel::Unknown;
+        return Travel::NoRange;
     };
     match homing {
-        _ if !a.has_wco => Travel::Unknown,
-        None => Travel::Unknown,
+        None => Travel::NoHomingSetting,
+        _ if !a.has_wco => Travel::NoOffset,
         Some(false) => Travel::NoHoming,
         Some(true) if a.homed != [true; 3] => Travel::NotHomed,
         Some(true) => {
@@ -270,11 +274,17 @@ pub(super) fn wcs_reset_text(lost: &str, active: &str) -> String {
     )
 }
 
-/// Course pas encore lue, ou origine pas faite : le contrôle est impossible pour l'instant.
+/// Donnée pas encore reçue, ou origine pas faite : le contrôle est impossible pour l'instant.
 fn unchecked_text(travel: &Travel) -> Option<&'static str> {
     match travel {
-        Travel::Unknown => Some(
-            "Course machine pas encore lue ($130 à $132, $22) : contrôle des limites impossible. Attends quelques secondes après la connexion.",
+        Travel::NoRange => Some(
+            "Course machine pas reçue ($130 à $132) : contrôle des limites impossible. Attends quelques secondes, puis vérifie ces lignes dans Machine, Réglages GRBL ($$).",
+        ),
+        Travel::NoHomingSetting => Some(
+            "Réglage de prise d'origine pas reçu ($22) : contrôle des limites impossible. Attends quelques secondes, puis vérifie cette ligne dans Machine, Réglages GRBL ($$).",
+        ),
+        Travel::NoOffset => Some(
+            "Décalage du zéro pièce pas reçu (WCO) : contrôle des limites impossible. Attends quelques secondes, sinon reconnecte la machine (page Machine).",
         ),
         Travel::NotHomed => Some(
             "Prise d'origine pas faite : impossible de vérifier que le programme reste dans la course. Fais l'origine (page Machine) avant de lancer.",

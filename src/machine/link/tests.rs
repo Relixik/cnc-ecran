@@ -705,7 +705,7 @@ fn script_worker() -> (Worker, Receiver<Ev>, ScriptPort) {
     let port = ScriptPort::default();
     w.port = Some(Box::new(port.clone()));
     // An established link: the settings were read, an Idle report does not ask for them.
-    w.config_seen = true;
+    w.config_missing.clear();
     (w, rx, port)
 }
 
@@ -1246,6 +1246,62 @@ fn settings_refused_by_a_busy_board_are_asked_again_once_idle() {
     }
     let asked = |q: &str| port.lines().iter().filter(|l| *l == q).count();
     assert_eq!((asked("$$"), asked("$I")), (2, 2), "{:?}", port.lines());
+}
+
+/// The travel check needs $22 and $130 to $132: the first `$n=` line is not enough, nor is an unreadable value. `$$`
+/// is asked again at rest, but not at every report: a board that never sends one of them would flood the link.
+#[test]
+fn incomplete_settings_are_asked_again_at_rest() {
+    let (mut w, _rx, port) = script_worker();
+    w.forget_config();
+    let asked = |p: &ScriptPort| p.lines().iter().filter(|l| *l == "$$").count();
+    port.answer("$10=3\r\n$22=1\r\n$130=400.000\r\n$131=nan\r\n$132=abc\r\n");
+    w.pump().unwrap();
+    assert_eq!(w.config_missing, [131, 132]);
+    for _ in 0..3 {
+        port.answer(IDLE);
+        w.pump().unwrap();
+        // `$G`, `$$`, `$I`, `$N`.
+        for _ in 0..4 {
+            port.answer("ok\r\n");
+            w.pump().unwrap();
+        }
+    }
+    assert_eq!(asked(&port), 1, "{:?}", port.lines());
+    w.config_retry = Instant::now().checked_sub(CONFIG_RETRY * 2);
+    port.answer(IDLE);
+    w.pump().unwrap();
+    for _ in 0..2 {
+        port.answer("ok\r\n");
+        w.pump().unwrap();
+    }
+    assert_eq!(asked(&port), 2, "{:?}", port.lines());
+    port.answer("$131=400.000\r\n$132=80.000\r\n");
+    w.pump().unwrap();
+    assert!(w.config_seen());
+}
+
+/// The real board describes each setting (`$130=400.000 (X aixs max travel:mm)`): the link still gets the numbers.
+#[test]
+fn described_settings_reach_the_screen_as_numbers() {
+    let (mut w, rx, _log) = sim_worker(SimOptions {
+        described_settings: true,
+        ..fast()
+    });
+    w.forget_config();
+    w.handle_cmd(Cmd::Send("$$".into()));
+    run_for(&mut w, Duration::from_millis(300));
+    assert!(w.config_seen(), "missing {:?}", w.config_missing);
+    let got: Vec<(u32, String)> = rx
+        .try_iter()
+        .filter_map(|e| match e {
+            Ev::Setting(n, v) => Some((n, v)),
+            _ => None,
+        })
+        .collect();
+    for (n, v) in [(22, "1"), (23, "3"), (130, "400.000")] {
+        assert!(got.contains(&(n, v.to_string())), "{got:?}");
+    }
 }
 
 /// `$$` refused by a busy board (error:8) is asked again once it is at rest: no red « Erreur 8 » for a read the
@@ -1894,7 +1950,7 @@ fn a_startup_line_written_now_is_read_back() {
     w.pump().unwrap();
     port.answer("ok\r\n");
     w.pump().unwrap();
-    assert!(!w.config_seen, "$N not read back after a write");
+    assert!(!w.config_seen(), "$N not read back after a write");
 }
 
 /// Suspends a scripted job on its M6 and resumes it: returns the lines sent before the resume.

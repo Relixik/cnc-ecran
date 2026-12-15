@@ -879,14 +879,60 @@ fn a_start_right_after_a_zero_waits_for_the_new_offset() {
 #[test]
 fn limits_check_blocks_when_the_travel_is_unknown() {
     let prog = Some(([0.0, 0.0, -1.0], [50.0, 40.0, 5.0]));
-    assert!(limits_text(&Travel::Unknown, prog).contains("pas encore lue"));
+    let missing = [
+        (Travel::NoRange, "$130 à $132"),
+        (Travel::NoHomingSetting, "$22"),
+        (Travel::NoOffset, "WCO"),
+    ];
+    for (travel, what) in &missing {
+        let t = limits_text(travel, prog);
+        assert!(t.contains(what), "{t}");
+        let others = missing.iter().filter(|(_, w)| w != what);
+        assert!(others.into_iter().all(|(_, w)| !t.contains(w)), "{t}");
+    }
     assert!(limits_text(&Travel::NotHomed, prog).contains("Prise d'origine pas faite"));
     assert_eq!(limits_text(&Travel::NoHoming, prog), "");
-    assert_eq!(limits_text(&Travel::Unknown, None), "", "aucun programme chargé");
+    assert_eq!(limits_text(&Travel::NoRange, None), "", "aucun programme chargé");
     let inside = Travel::Known([-100.0, -100.0, -30.0], [300.0, 300.0, 20.0]);
     assert_eq!(limits_text(&inside, prog), "");
     let low = Travel::Known([-100.0, -100.0, -0.5], [300.0, 300.0, 20.0]);
     assert!(limits_text(&low, prog).starts_with("Z : le programme descend"));
+}
+
+/// `$$` of the real board (Genmitsu 4040-PRO MAX, ARM32 V3.8), from the raw lines to the START check: each missing
+/// piece is named, and the travel is known once they are all there.
+#[test]
+fn described_settings_unlock_the_start() {
+    use crate::machine::grbl::{Line, parse_line};
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZL", 0, [100.0, 100.0, -10.0]);
+    a.travel = [None; 3];
+    a.grbl_settings.clear();
+    a.has_wco = false;
+    let receive = |a: &mut App, raw: &str| {
+        let Line::Setting(n, v) = parse_line(raw) else {
+            panic!("{raw} is not a setting");
+        };
+        super::events::on_event(&ui, a, Ev::Setting(n, v));
+    };
+    receive(&mut a, "$23=3 (homing dir invert mask)");
+    receive(&mut a, "$130=400.000 (X aixs max travel:mm)");
+    receive(&mut a, "$131=400.000 (Y aixs max travel:mm)");
+    assert_eq!(super::job::travel(&a), Travel::NoRange);
+    receive(&mut a, "$132=80.000 (Z aixs max travel:mm)");
+    assert_eq!(super::job::travel(&a), Travel::NoHomingSetting);
+    receive(&mut a, "$22=1 (home cycle,bool)");
+    assert_eq!(super::job::travel(&a), Travel::NoOffset);
+    a.has_wco = true;
+    a.homed = [true; 3];
+    assert_eq!(
+        super::job::travel(&a),
+        Travel::Known([0.0, 0.0, -80.0], [400.0, 400.0, 0.0])
+    );
+    // An unreadable value does not leave the old travel in use.
+    receive(&mut a, "$130=nan");
+    assert_eq!(super::job::travel(&a), Travel::NoRange);
 }
 
 /// G53 targets are machine coordinates, and G28/G30 go to a position stored in GRBL (machine 0 unless G28.1 set
@@ -944,10 +990,10 @@ fn a_machine_moves_only_program_needs_homing() {
     assert!(a.tp.is_empty());
     let t = super::job::limits_problem(&a);
     assert!(t.contains("ligne 2") && t.contains("Prise d'origine pas faite"), "{t}");
-    // Travel not read yet.
+    // Work offset not received yet.
     a.homed = [true; 3];
     a.has_wco = false;
-    assert!(super::job::limits_problem(&a).contains("pas encore lue"));
+    assert!(super::job::limits_problem(&a).contains("WCO"));
 }
 
 /// A reset clears G92 and the tool offset: the work offset known before it is stale until the first report after
@@ -961,7 +1007,7 @@ fn a_reset_forgets_the_work_offset_until_the_next_report() {
     assert_eq!(super::job::limits_problem(&a), "");
     super::events::after_welcome(&mut a);
     assert!(
-        super::job::limits_problem(&a).contains("pas encore lue"),
+        super::job::limits_problem(&a).contains("WCO"),
         "{}",
         super::job::limits_problem(&a)
     );

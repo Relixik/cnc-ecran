@@ -260,7 +260,7 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
                 a.homed = [false; 3];
                 set_msg(ui, &format!("${n} changé : refais la prise d'origine"), true);
             }
-            let num = v.trim().parse::<f32>().ok();
+            let num = grbl::setting_number(&v).map(|x| x as f32);
             match (n, num) {
                 (23, Some(d)) => {
                     a.homing_dir = d as u32;
@@ -277,8 +277,9 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
                         ui.set_loaded_info(job_info(a).into());
                     }
                 }
-                (130..=132, Some(t)) => {
-                    a.travel[(n - 130) as usize] = Some(t);
+                // Illisible : la course redevient inconnue, l'ancienne ne vaut plus.
+                (130..=132, t) => {
+                    a.travel[(n - 130) as usize] = t;
                     a.renderer.invalidate();
                     a.path_dirty = true;
                 }

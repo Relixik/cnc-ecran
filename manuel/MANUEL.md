@@ -863,7 +863,9 @@ pièce plane des deux côtés : surface une face, retourne la pièce, surface l'
 | « Unités : GRBL est resté en pouces » ou « Mode relatif » | Tape `G21` (ou `G90`) dans la console, ou ajoute-le en tête du fichier |
 | « Reprise impossible : depuis ce zéro Z, le programme sort de la course » | Après un changement d'outil : la nouvelle fraise dépasse trop. Sors-la moins de la pince et refais le zéro Z |
 | « Zéro ou commande tout juste envoyé : relance dans un instant » | Rappuie sur **Démarrer** une seconde plus tard |
-| « Course machine pas encore lue » | Attends quelques secondes après la connexion ; sinon **Machine → Actualiser → Connecter** |
+| « Course machine pas reçue ($130 à $132) » | Attends quelques secondes ; sinon vérifie ces lignes dans **Machine → Réglages GRBL ($$)…** |
+| « Réglage de prise d'origine pas reçu ($22) » | Pareil, avec la ligne `$22` |
+| « Décalage du zéro pièce pas reçu (WCO) » | Attends quelques secondes ; sinon **Machine → Actualiser → Connecter** |
 | « Prise d'origine désactivée ($22=0) » | Console : `$22=1`, puis **Prise d'origine** |
 | « $23 changé (ou $3, $100…, $130…) : refais la prise d'origine » | **Prise d'origine** |
 | « GRBL ne répond plus » | Vérifie l'alimentation de la carte. L'écran se reconnecte seul ; **éteins la défonceuse** (elle tourne toujours), puis refais la prise d'origine |

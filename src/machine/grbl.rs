@@ -113,6 +113,11 @@ fn parse_prb(s: &str) -> Option<([f64; 3], bool)> {
     Some((p, ok == "1"))
 }
 
+/// Valeur numérique d'un réglage `$n=` ; `None` si elle est illisible (`nan` et `inf` compris).
+pub fn setting_number(v: &str) -> Option<f64> {
+    v.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+}
+
 pub fn parse_line(raw: &str) -> Line {
     let s = raw.trim();
     if s == "ok" {
@@ -154,7 +159,9 @@ pub fn parse_line(raw: &str) -> Line {
         && let Some((k, v)) = rest.split_once('=')
     {
         if let Ok(n) = k.parse() {
-            return Line::Setting(n, v.to_string());
+            // Certains firmwares ARM32 ajoutent une description : `$22=1 (home cycle,bool)`.
+            let value = v.split_once('(').map_or(v, |(value, _)| value).trim();
+            return Line::Setting(n, value.to_string());
         }
         if let Some(Ok(n)) = k.strip_prefix('N').map(str::parse) {
             return Line::Startup(n, v.to_string());
@@ -401,6 +408,20 @@ mod tests {
             Line::Msg("Caution: Unlocked".into())
         );
         assert_eq!(parse_line("$110=2000.000"), Line::Setting(110, "2000.000".into()));
+        // ARM32 V3.8 (Genmitsu 4040-PRO MAX) ajoute une description après la valeur.
+        assert_eq!(parse_line("$22=1 (home cycle,bool)"), Line::Setting(22, "1".into()));
+        assert_eq!(
+            parse_line("$130=400.000 (X aixs max travel:mm)\r\n"),
+            Line::Setting(130, "400.000".into())
+        );
+    }
+
+    #[test]
+    fn unreadable_setting_values_are_not_numbers() {
+        assert_eq!(setting_number("400.000"), Some(400.0));
+        for v in ["", "abc", "nan", "inf", "400.000 mm"] {
+            assert_eq!(setting_number(v), None, "{v:?}");
+        }
     }
 
     #[test]

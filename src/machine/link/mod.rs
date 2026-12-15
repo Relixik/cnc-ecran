@@ -19,6 +19,10 @@ const POLL_EVERY: Duration = Duration::from_millis(200);
 /// Sans aucune réponse de GRBL pendant ce temps, la liaison est déclarée perdue.
 const SILENCE_LIMIT: Duration = Duration::from_secs(3);
 const RESET_RETRY: Duration = Duration::from_secs(1);
+/// Réglages sans lesquels le contrôle de course est impossible : prise d'origine et course.
+const REQUIRED_SETTINGS: [u32; 4] = [22, 130, 131, 132];
+/// Délai entre deux relectures au repos, pour une carte qui n'envoie jamais un de ces réglages.
+const CONFIG_RETRY: Duration = Duration::from_secs(5);
 /// Sans un octet de la carte après l'ouverture du port, elle est remise à zéro.
 const CONNECT_SILENCE: Duration = Duration::from_millis(1500);
 /// Sans rapport d'état ni message d'accueil depuis l'ouverture du port (reset compris), la connexion est abandonnée.
@@ -241,8 +245,10 @@ struct Worker {
     last_poll: Instant,
     /// Arrêt en cours : on a envoyé « ! » et on attend l'arrêt complet avant le reset.
     stopping: Option<Instant>,
-    /// Réglages `$$` reçus depuis l'ouverture du port.
-    config_seen: bool,
+    /// `REQUIRED_SETTINGS` pas encore reçus avec une valeur lisible depuis l'ouverture du port ou la dernière écriture.
+    config_missing: Vec<u32>,
+    /// Dernière relecture demandée au repos.
+    config_retry: Option<Instant>,
     /// Texte des lignes manuelles en attente de réponse, dans l'ordre de `pending`.
     user_sent: VecDeque<String>,
     /// Dernier octet reçu de GRBL, et surveillance active (après le premier rapport d'état).
@@ -332,7 +338,8 @@ impl Worker {
             job: None,
             last_poll: Instant::now(),
             stopping: None,
-            config_seen: false,
+            config_missing: REQUIRED_SETTINGS.to_vec(),
+            config_retry: None,
             user_sent: VecDeque::new(),
             last_rx: Instant::now(),
             watched: false,
@@ -390,10 +397,26 @@ impl Worker {
         }
     }
 
+    fn config_seen(&self) -> bool {
+        self.config_missing.is_empty()
+    }
+
+    fn forget_config(&mut self) {
+        self.config_missing = REQUIRED_SETTINGS.to_vec();
+        self.config_retry = None;
+    }
+
+    /// Réglages incomplets, sans `$$` en cours, et dernière relecture assez ancienne.
+    fn config_due(&self) -> bool {
+        !self.config_seen()
+            && !self.user_q.iter().chain(&self.user_sent).any(|l| l == "$$")
+            && self.config_retry.is_none_or(|t| t.elapsed() > CONFIG_RETRY)
+    }
+
     /// Relit l'état modal, et les réglages tant qu'ils n'ont pas été reçus : une carte qui redémarre perd ce
     /// qu'on lui a envoyé avant son message d'accueil.
     fn request_config(&mut self) {
-        let wanted: &[&str] = if self.config_seen {
+        let wanted: &[&str] = if self.config_seen() {
             &["$G"]
         } else {
             &["$G", "$$", "$I", "$N"]
@@ -591,7 +614,7 @@ impl Worker {
         self.inflight = 0;
         self.user_q.clear();
         self.stopping = None;
-        self.config_seen = false;
+        self.forget_config();
         self.user_sent.clear();
         self.watched = false;
         self.eeprom_wait = false;
@@ -853,7 +876,7 @@ impl Worker {
             }
             // Course, vitesses, `$22`… : les gardes jugent sur les réglages lus, à relire après une écriture.
             if err.is_none() && text.as_deref().is_some_and(writes_setting) {
-                self.config_seen = false;
+                self.forget_config();
                 self.request_config();
             }
             if let Some(code) = err
@@ -984,8 +1007,9 @@ impl Worker {
                 self.heard = true;
                 self.reset_if_stale(&st.state);
                 // Une carte occupée juste après son accueil (lignes de démarrage `$N`) a refusé `$$` et `$I`
-                // (error:8) : on les redemande au repos.
-                if !self.config_seen && matches!(grbl::state_kind(&st.state), grbl::Kind::Idle | grbl::Kind::Alarm) {
+                // (error:8), ou une réponse était incomplète : on les redemande au repos.
+                if self.config_due() && matches!(grbl::state_kind(&st.state), grbl::Kind::Idle | grbl::Kind::Alarm) {
+                    self.config_retry = Some(Instant::now());
                     self.request_config();
                 }
                 // GRBL en mode test répond « Check », jamais « Idle ».
@@ -1062,7 +1086,9 @@ impl Worker {
             }
             Line::Feedback(t) | Line::Other(t) => self.emit(Ev::Console { text: t, out: false }),
             Line::Setting(n, v) => {
-                self.config_seen = true;
+                if grbl::setting_number(&v).is_some() {
+                    self.config_missing.retain(|&m| m != n);
+                }
                 self.emit(Ev::Setting(n, v));
                 self.emit(Ev::Console {
                     text: s.into(),
