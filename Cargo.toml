@@ -1,6 +1,6 @@
 [package]
 name = "cnc-ecran"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Interface tactile pour piloter une CNC GRBL (Genmitsu 4040-PRO MAX) depuis un BTT CB1"
 license = "GPL-3.0-or-later"
