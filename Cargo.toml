@@ -3,6 +3,10 @@ name = "cnc-ecran"
 version = "0.1.0"
 edition = "2024"
 description = "Interface tactile pour piloter une CNC GRBL (Genmitsu 4040-PRO MAX) depuis un BTT CB1"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Relixik/cnc-ecran"
+readme = "README.md"
+publish = false
 
 [dependencies]
 serialport = { version = "4.10", default-features = false }

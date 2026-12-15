@@ -1,10 +1,11 @@
 ﻿# Compile pour le CB1 (via Docker) puis installe et redémarre l'écran CNC.
-# Usage : powershell -File deploy\deployer.ps1 [-Ip 192.168.1.50] [-SansCompiler] [-Force] [-Macros Demander|Garder|Remplacer]
+# Adresse, utilisateur et mot de passe : deploy\cible.psd1 (ignoré par git, modèle : cible.exemple.psd1) ou paramètres.
+# Usage : powershell -File deploy\deployer.ps1 [-Ip ...] [-User ...] [-Password ...] [-SansCompiler] [-Force] [-Macros Demander|Garder|Remplacer]
 param(
-    [string]$Ip = "192.168.1.50",
-    [string]$User = "cnc",
-    [string]$Password = "",
-    [string]$HostKey = "",
+    [string]$Ip,
+    [string]$User,
+    [string]$Password,
+    [string]$HostKey,
     [switch]$SansCompiler,
     # Redémarre même si l'état de l'écran est illisible (appli plantée).
     [switch]$Force,
@@ -14,6 +15,15 @@ param(
 )
 $ErrorActionPreference = "Stop"
 $racine = Split-Path -Parent $PSScriptRoot
+$fichier = Join-Path $PSScriptRoot "cible.psd1"
+$cible = if (Test-Path $fichier) { Import-PowerShellDataFile $fichier } else { @{} }
+if (-not $Ip) { $Ip = $cible.Ip }
+if (-not $User) { $User = $cible.User }
+if (-not $Password) { $Password = $cible.Password }
+if (-not $HostKey) { $HostKey = $cible.HostKey }
+if (-not ($Ip -and $User -and $Password)) {
+    throw "carte inconnue : copier deploy\cible.exemple.psd1 en deploy\cible.psd1 et le remplir"
+}
 $bin = Join-Path $racine "target-cb1\aarch64-unknown-linux-gnu\release\cnc-ecran"
 
 if (-not $SansCompiler) {
@@ -25,7 +35,9 @@ if (-not $SansCompiler) {
     if ($LASTEXITCODE -ne 0) { throw "échec de la compilation" }
 }
 
-$ssh = @("-batch", "-hostkey", $HostKey, "-pw", $Password)
+$ssh = @("-batch", "-pw", $Password)
+# Sans empreinte, PuTTY prend celle acceptée à la première connexion manuelle (plink utilisateur@adresse).
+if ($HostKey) { $ssh += @("-hostkey", $HostKey) }
 pscp @ssh -q $bin "${User}@${Ip}:/home/${User}/cnc-ecran/cnc-ecran.new"
 if ($LASTEXITCODE -ne 0) { throw "échec de la copie du programme" }
 pscp @ssh -q (Join-Path $racine "deploy\cnc-ecran.service") "${User}@${Ip}:/tmp/cnc-ecran.service"
@@ -33,7 +45,7 @@ if ($LASTEXITCODE -ne 0) { throw "échec de la copie du service" }
 # Les fins de ligne Windows (CRLF) cassent le script bash côté CB1 : on les retire.
 $distant = @"
 set -e
-S() { echo $Password | sudo -S "`$@" 2>&1 | grep -v 'password for' || true; }
+S() { echo '$Password' | sudo -S "`$@" 2>&1 | grep -v 'password for' || true; }
 if [ -f /tmp/cnc-ecran-macros.txt ]; then
   mkdir -p ~/.config/cnc-ecran
   if [ -f ~/.config/cnc-ecran/macros.txt ]; then cp ~/.config/cnc-ecran/macros.txt ~/.config/cnc-ecran/macros.txt.bak; fi
@@ -41,6 +53,7 @@ if [ -f /tmp/cnc-ecran-macros.txt ]; then
   echo 'macros remplacées (ancienne version : ~/.config/cnc-ecran/macros.txt.bak)'
 fi
 mv ~/cnc-ecran/cnc-ecran.new ~/cnc-ecran/cnc-ecran && chmod +x ~/cnc-ecran/cnc-ecran
+sed -i 's/__USER__/$User/g' /tmp/cnc-ecran.service
 S install -m 644 /tmp/cnc-ecran.service /etc/systemd/system/cnc-ecran.service
 # Guillemets en octal (\042) : PowerShell 5 retire les " des arguments passés à plink.
 printf 'SUBSYSTEM==\042tty\042, KERNEL==\042tty[01]\042, GROUP=\042tty\042, MODE=\0420660\042\n' > /tmp/60-cnc-ecran-tty0.rules
@@ -49,7 +62,7 @@ S udevadm control --reload
 S udevadm trigger --subsystem-match=tty
 # Bouton « Éteindre le CB1 » : cette seule commande, sans mot de passe, vérifiée par visudo avant installation.
 printf '%s ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff\n' $User > /tmp/cnc-ecran-poweroff
-if echo $Password | sudo -S visudo -cf /tmp/cnc-ecran-poweroff >/dev/null 2>&1; then
+if echo '$Password' | sudo -S visudo -cf /tmp/cnc-ecran-poweroff >/dev/null 2>&1; then
   S install -m 440 -o root -g root /tmp/cnc-ecran-poweroff /etc/sudoers.d/cnc-ecran-poweroff
 fi
 S systemctl daemon-reload

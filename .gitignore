@@ -7,3 +7,9 @@
 /config/reprise.txt
 /config/historique.csv
 /config/carte-hauteurs.json
+# Adresse et identifiants de ta carte.
+/deploy/cible.psd1
+# Notes personnelles et réglages locaux de Claude Code.
+/CLAUDE.local.md
+/.claude/memory/local/
+/.claude/settings*.json
