@@ -1,10 +1,11 @@
+# À installer à la main (caméra, facultatif) : remplacer __USER__ par l'utilisateur de la carte.
 [Unit]
 Description=Flux webcam MJPEG pour CNCjs (ustreamer)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=cnc
+User=__USER__
 Group=video
 # MJPEG natif de la caméra transmis sans réencodage (--encoder=HW) : quasi aucune charge CPU.
 ExecStart=/usr/bin/ustreamer --device=/dev/video0 --format=MJPEG --encoder=HW --resolution=1280x720 --desired-fps=15 --host=0.0.0.0 --port=8080 --device-timeout=5 --slowdown
