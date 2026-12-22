@@ -7,7 +7,6 @@ Version 0.1.1. Known limits and open items; contributions welcome on any of them
 - A greyed control does not say why it is refused (the Rust side does not publish the reason).
 - No « palpage en cours » state shown while probing.
 - Screen accessibility (`accessible-role`) not done.
-- The remaining time grows during a pause or a tool change: the elapsed time includes the stop.
 - The top message box cuts long text to two lines.
 - Slint 1.19 forwards no second finger: STOP on the screen is not delivered while another finger rests on it.
 - The browser allows 6 connections per host, shared by every tab: several tabs plus downloads can delay the web STOP.

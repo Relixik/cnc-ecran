@@ -295,3 +295,14 @@ What: the project is public under GPL-3.0-or-later, first tagged version 0.1.0. 
 live in `deploy/cible.psd1`, git-ignored.
 Why: Slint is GPL-3.0, royalty-free or commercial, and its royalty-free licence excludes embedded devices such as the
 CB1. A GPL project can use it as is.
+
+## 2026-12-17 — Durations follow GRBL's planner, folders on the screen
+What: the estimate (`Toolpath::remaining_times`, `duration` in `web/gcode.js`, kept identical) computes the junction
+speed from `$11`, the acceleration limits forwards and backwards over the whole path, arcs from `$12`, and adds G4.
+Pauses and tool changes no longer count in the correction of the time left. The screen lists one folder at a time
+(was: three levels flattened) and can create, rename and move; the USB tab opens, on the screen and the web, on the
+first folder holding anything other than a single folder (`files::start_folder`). A move is a rename to another
+folder; names are checked in `job/files.rs` for both front ends.
+Why: on a machine at 20 mm/s², four real jobs of 699, 700, 305 and 945 s were announced 613, 607, 286 and 521 s; the
+new model gives 693, 694, 303 and 937 s. A folder could not be created from the screen, and on the web Enter in the
+name dialog pressed « Annuler », the form's first submit button.

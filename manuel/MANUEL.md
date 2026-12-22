@@ -239,6 +239,12 @@ le montre en 3D.
 
 - **Fichiers** : le dossier des programmes du CB1 (`/home/cnc/gcodes`). On y dépose les
   fichiers depuis la page web (1.9).
+- **Dossiers** : **Nouveau dossier…** (en haut à droite) en crée un dans le dossier affiché. Un appui sur
+  un dossier le choisit, un second appui ou **Ouvrir** l'ouvre ; **Dossier parent** remonte.
+- **Renommer…** et **Déplacer…** agissent sur le fichier ou le dossier choisi. **Supprimer** sur un
+  dossier efface aussi tout son contenu.
+- **Durée** : calculée comme GRBL conduit la machine, avec ses réglages (`$11`, `$12`, `$110` à `$122`). Elle
+  ne compte ni les pauses ni les changements de fraise.
 - **Clé USB** : les fichiers d'une clé branchée sur le CB1.
 - **Historique** : chaque usinage avec sa durée et sa fin. Un usinage interrompu se recharge avec
   **Recharger**, puis se reprend à la ligne enregistrée (2.9).
@@ -365,7 +371,7 @@ Ouvre `http://adresse-du-cb1/` dans le navigateur du PC ou du téléphone, sur l
 7. **Démarrer** et **Reprendre…** ; un bouton grisé dit pourquoi sous la barre.
 8. **Corrections**.
 9. **Fichiers** / **Clé USB** / **Historique** : glisse un fichier sur la liste pour l'envoyer.
-10. Menu **⋮** d'un fichier : **Aperçu**, **Télécharger**, **Renommer…**, **Supprimer** (deux appuis).
+10. Menu **⋮** d'un fichier : **Aperçu**, **Télécharger**, **Renommer…**, **Déplacer…** (vers un autre dossier), **Supprimer** (deux appuis).
 11. **Console** : **Masquer ok**, **Effacer** ; ↑ / ↓ rappellent les commandes précédentes.
 
 Ce que la page web fait en plus de l'écran :
