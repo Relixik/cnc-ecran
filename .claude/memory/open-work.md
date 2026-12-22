@@ -1,6 +1,6 @@
 # Open work
 
-Version 0.1.1. Known limits and open items; contributions welcome on any of them.
+Version 0.1.2. Known limits and open items; contributions welcome on any of them.
 
 ## Interface
 
