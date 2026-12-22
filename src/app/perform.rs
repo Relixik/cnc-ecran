@@ -8,7 +8,7 @@ use slint::Model;
 use super::autolevel;
 use crate::AppWindow;
 use crate::actions::{self, Action, Gate, Goto, Origin};
-use crate::job::{files, gcode, resume};
+use crate::job::{gcode, resume};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
@@ -474,11 +474,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 a,
                 [dx, dy, dz],
                 step,
-                capped_feed(dx, dy, dz, feed, a.rates),
+                capped_feed(dx, dy, dz, feed, a.kin.rates),
             )?);
         }
         Action::JogStart { dx, dy, dz, feed, hold } => {
-            let feed = capped_feed(dx, dy, dz, feed, a.rates);
+            let feed = capped_feed(dx, dy, dz, feed, a.kin.rates);
             let dist = cont_dist([dx, dy, dz], feed);
             send(&jog_line(a, [dx, dy, dz], dist, feed)?);
             if origin == Origin::Web {
@@ -742,7 +742,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         Action::Surfacing => {
             let s = a.settings.surfacing();
             let prog = s.program()?;
-            let dir = files::Roots::from_env().gcodes;
+            let dir = a.roots.gcodes.clone();
             let path = dir.join(s.file_name());
             std::fs::create_dir_all(&dir)
                 .and_then(|()| std::fs::write(&path, prog.join("\n") + "\n"))
@@ -771,7 +771,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err(format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)));
             }
             *a.settings.field_mut(field) = value;
-            apply_settings(ui, &a.settings);
+            apply_settings(ui, &a.settings, &a.kin);
             match a.settings.save() {
                 Ok(()) => set_msg(ui, "Réglage enregistré", false),
                 Err(e) => set_msg(ui, &format!("Réglage non enregistré : {e}"), true),

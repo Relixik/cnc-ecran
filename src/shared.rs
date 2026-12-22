@@ -42,6 +42,8 @@ pub struct Snapshot {
     /// durations use them, like the screen's estimate.
     pub rates: [f32; 3],
     pub accel: [f32; 3],
+    /// Junction deviation ($11) and arc tolerance ($12), mm: the other two inputs of the duration.
+    pub junction: [f32; 2],
     /// Active pins of the last status report (`Pn:`): X Y Z limit switches, P probe, D door, H hold, R reset, S start.
     pub pins: String,
     /// Machine travel in work coordinates (min, max), once `$130-$132` and the work offset are known.

@@ -266,15 +266,21 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
                     a.homing_dir = d as u32;
                     a.path_dirty = true;
                 }
-                (110..=112 | 120..=122, Some(r)) => {
-                    if n < 120 {
-                        a.rates[(n - 110) as usize] = r;
-                    } else {
-                        a.accel[(n - 120) as usize] = r;
+                (11 | 12 | 110..=112 | 120..=122, Some(r)) => {
+                    let mut kin = a.kin;
+                    match n {
+                        11 => kin.junction = r,
+                        12 => kin.arc = r,
+                        110..=112 => kin.rates[(n - 110) as usize] = r,
+                        _ => kin.accel[(n - 120) as usize] = r,
                     }
-                    if !a.tp.is_empty() {
-                        a.est = a.tp.remaining_times(a.rates, a.accel);
-                        ui.set_loaded_info(job_info(a).into());
+                    if kin != a.kin {
+                        a.kin = kin;
+                        ui.set_surf_summary(a.settings.surfacing().summary(&kin).into());
+                        if !a.tp.is_empty() {
+                            a.est = a.tp.remaining_times(&kin);
+                            ui.set_loaded_info(job_info(a).into());
+                        }
                     }
                 }
                 // Illisible : la course redevient inconnue, l'ancienne ne vaut plus.
@@ -355,12 +361,14 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             a.job_id += 1;
             a.job_start = Some(Instant::now());
             a.job_end = None;
+            a.job_held = Duration::ZERO;
+            a.held_since = None;
             a.progress = (0, total);
             // `perform` a déjà parcouru le programme depuis la position de départ ; avec l'autonivelage, la fraise suit
             // le parcours corrigé.
             if let Some(tp) = a.level_tp.take() {
                 a.tp = tp;
-                a.est = a.tp.remaining_times(a.rates, a.accel);
+                a.est = a.tp.remaining_times(&a.kin);
             }
             // Reprise : tout ce qui précède la ligne de départ est déjà usiné.
             let first = a.job_first;
@@ -539,6 +547,21 @@ pub(super) fn resume_line(a: &App) -> usize {
     })
 }
 
+/// Temps passé à usiner : `elapsed` sans les pauses ni les changements d'outil, qui ne disent rien de la vitesse.
+pub(super) fn cutting_time(a: &mut App, suspended: bool, elapsed: Duration) -> Duration {
+    let held = a.job_running && (suspended || a.state.starts_with("Hold") || a.state.starts_with("Door"));
+    match a.held_since {
+        None if held => a.held_since = Some(Instant::now()),
+        Some(since) if !held => {
+            a.job_held += since.elapsed();
+            a.held_since = None;
+        }
+        _ => {}
+    }
+    let current = a.held_since.map_or(Duration::ZERO, |s| s.elapsed());
+    elapsed.saturating_sub(a.job_held + current)
+}
+
 /// Où en est la fraise sur le parcours (GRBL accepte les lignes en avance), point de reprise et avancement affiché.
 fn track_job(ui: &AppWindow, a: &mut App) {
     if a.job_running && a.probe_run.is_none() && !a.job_test {
@@ -582,6 +605,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
             .into(),
         );
         ui.set_progress_elapsed(fmt_duration(elapsed).into());
+        let cutting = cutting_time(a, ui.get_job_suspended(), elapsed);
         let left = if a.job_running && done >= total && frac >= 0.99 {
             "fin des mouvements…".to_string()
         } else if !a.job_running && a.job_end.is_some() && !a.tp.is_empty() && a.exec_seg >= a.tp.segs.len() {
@@ -591,7 +615,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
             let left = a.est[a.exec_seg.min(a.est.len() - 1)];
             let done_est = a.est[a.start_seg.min(a.est.len() - 1)] - left;
             let ratio = if done_est > 5.0 {
-                (elapsed.as_secs_f32() / done_est).clamp(0.5, 3.0)
+                (cutting.as_secs_f32() / done_est).clamp(0.5, 3.0)
             } else {
                 1.0
             };

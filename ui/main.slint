@@ -2,7 +2,7 @@
 import { ListView } from "std-widgets.slint";
 import { Icons } from "icons.slint";
 import { Pal, Type, Space } from "theme.slint";
-import { Icon, Btn, BtnRole, ArmedBtn, NavItem, Hint, HoldBtn, WcsRow, Dialog, Feedback } from "widgets.slint";
+import { Icon, Btn, BtnRole, ArmedBtn, NavItem, Hint, HoldBtn, WcsRow, Dialog, Feedback, SelectRow } from "widgets.slint";
 import "fonts/BarlowSemiCondensed-Medium.ttf";
 import "fonts/BarlowSemiCondensed-Bold.ttf";
 
@@ -109,7 +109,11 @@ export component AppWindow inherits Window {
 
     // --- Fichiers / usinage ---
     in property <[FileEntry]> files;
-    in property <string> files-dir;
+    // Sous-dossier affiché, relatif à gcodes ou à la clé ; vide au premier niveau
+    in property <string> files-folder;
+    // Déplacement d'un fichier : dossiers possibles (vide : gcodes)
+    in-out property <bool> move-open: false;
+    in property <[string]> move-folders;
     in-out property <int> selected-file: -1;
     // Onglet de la page Fichiers : 0 dossier gcodes, 1 clé USB, 2 historique
     in-out property <int> files-root: 0;
@@ -151,6 +155,9 @@ export component AppWindow inherits Window {
     in property <bool> keypad-alpha: false;
     // Numéro de ligne : ni signe ni virgule.
     in property <bool> keypad-integer: false;
+    // Nom de fichier ou de dossier : clavier complet.
+    in property <bool> keypad-text: false;
+    in-out property <bool> keypad-shift: false;
     in property <string> keypad-title;
     in property <string> keypad-value;
 
@@ -180,6 +187,9 @@ export component AppWindow inherits Window {
     callback restart-app();
     callback power-off();
     callback delete-file(int);
+    callback folder-up();
+    callback choose-move(int);
+    callback move-to(string);
     callback show-bounds();
     callback toggle-hide-ok();
     callback start-job();
@@ -486,7 +496,7 @@ export component AppWindow inherits Window {
                 // ---- Fichiers ----
                 if root.page == 1: FilesPage {
                     usb-available: root.usb-available;
-                    files-dir: root.files-dir;
+                    files-folder: root.files-folder;
                     files: root.files;
                     preview-image: root.preview-image;
                     selected-detail: root.selected-detail;
@@ -500,6 +510,9 @@ export component AppWindow inherits Window {
                     load-file(a0) => { root.load-file(a0); }
                     page <=> root.page;
                     delete-file(a0) => { root.delete-file(a0); }
+                    folder-up => { root.folder-up(); }
+                    choose-move(a0) => { root.choose-move(a0); }
+                    edit(a0) => { root.edit(a0); }
                 }
 
                 // ---- Usinage ----
@@ -605,6 +618,42 @@ export component AppWindow inherits Window {
         }
     }
 
+    // ===== Déplacement d'un fichier ou d'un dossier =====
+    if root.move-open: Dialog {
+        y: Space.top-bar;
+        height: root.height - Space.top-bar;
+        title: "Déplacer vers";
+        icon: Icons.folder-move;
+        card-height: 440px;
+        close => { root.move-open = false; }
+        if root.move-folders.length == 0: Hint { text: "Aucun autre dossier : crée-en un avec Nouveau dossier…"; }
+        ListView {
+            for d in root.move-folders: SelectRow {
+                height: Space.target;
+                clicked => {
+                    root.move-open = false;
+                    root.move-to(d);
+                }
+                Rectangle {
+                    y: parent.height - 1px;
+                    height: 1px;
+                    background: Pal.line;
+                }
+                HorizontalLayout {
+                    padding-left: Space.lg;
+                    padding-right: Space.xl;
+                    spacing: Space.lg;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 0;
+                        Icon { commands: Icons.files; s: Space.icon-lg; fill: Pal.dim; }
+                    }
+                    Text { text: d == "" ? "gcodes (premier niveau)" : d; color: Pal.text; font-size: Type.button-lg; vertical-alignment: center; overflow: elide; }
+                }
+            }
+        }
+    }
+
     // ===== Réglages GRBL ($$), en lecture =====
     if root.settings-open: Dialog {
         y: Space.top-bar;
@@ -669,9 +718,9 @@ export component AppWindow inherits Window {
         y: Space.top-bar;
         height: root.height - Space.top-bar;
         title: root.keypad-title;
-        icon: root.keypad-alpha ? Icons.keyboard : Icons.edit;
+        icon: root.keypad-alpha || root.keypad-text ? Icons.keyboard : Icons.edit;
         closable: false;
-        card-width: root.keypad-alpha ? 820px : 420px;
+        card-width: root.keypad-text ? 920px : root.keypad-alpha ? 820px : 420px;
         card-height: 530px;
         Rectangle {
             height: Space.top-bar;
@@ -689,7 +738,7 @@ export component AppWindow inherits Window {
                 color: Pal.text;
                 font-size: Type.value-lg;
                 font-weight: 700;
-                horizontal-alignment: root.keypad-alpha && self.preferred-width <= self.width ? left : right;
+                horizontal-alignment: (root.keypad-alpha || root.keypad-text) && self.preferred-width <= self.width ? left : right;
                 vertical-alignment: center;
             }
         }
@@ -707,7 +756,32 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            VerticalLayout {
+            if root.keypad-text: VerticalLayout {
+                spacing: Space.sm;
+                for row in [["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"], ["a", "z", "e", "r", "t", "y", "u", "i", "o", "p"], ["q", "s", "d", "f", "g", "h", "j", "k", "l", "m"]]: HorizontalLayout {
+                    spacing: Space.sm;
+                    for k in row: Btn {
+                        text: root.keypad-shift ? k.to-uppercase() : k;
+                        size: Type.value-md;
+                        clicked => { root.keypad-key(self.text); }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: Space.sm;
+                    Btn {
+                        text: "Maj";
+                        role: root.keypad-shift ? BtnRole.toggle-on : BtnRole.normal;
+                        clicked => { root.keypad-shift = !root.keypad-shift; }
+                    }
+                    for k in ["w", "x", "c", "v", "b", "n", "-", "_"]: Btn {
+                        text: root.keypad-shift ? k.to-uppercase() : k;
+                        size: Type.value-md;
+                        clicked => { root.keypad-key(self.text); }
+                    }
+                    Btn { text: "espace"; clicked => { root.keypad-key("␣"); } }
+                }
+            }
+            if !root.keypad-text: VerticalLayout {
                 spacing: Space.sm;
                 for row in [["7", "8", "9"], ["4", "5", "6"], ["1", "2", "3"], ["-", "0", "."]]: HorizontalLayout {
                     spacing: Space.sm;
@@ -725,7 +799,7 @@ export component AppWindow inherits Window {
             vertical-stretch: 0;
             spacing: Space.sm;
             Btn { icon: Icons.backspace; icon-size: Space.icon-lg; clicked => { root.keypad-key("⌫"); } }
-            Btn { text: "Effacer"; clicked => { root.keypad-key("C"); } }
+            Btn { text: "Effacer"; clicked => { root.keypad-key("⌧"); } }
             Btn { text: "Annuler"; icon: Icons.close; clicked => { root.keypad-cancel(); } }
             Btn { text: "Valider"; icon: Icons.check; role: BtnRole.primary; clicked => { root.keypad-ok(); } }
         }

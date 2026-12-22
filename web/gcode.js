@@ -77,7 +77,8 @@ const GCODE = (() => {
   }
 
   /**
-   * Toolpath of a file: { count, segs (ax ay az bx by bz), rapid, line, feed, min, max, lines }.
+   * Toolpath of a file: { count, segs (ax ay az bx by bz), rapid, line, feed, dwells ([next
+   * segment, seconds] of each G4), min, max, lines }.
    * `start`: tool position (work coordinates) the first move leaves from.
    */
   function parse(text, start = [0, 0, 0]) {
@@ -85,6 +86,7 @@ const GCODE = (() => {
     const rapid = [];
     const lineOf = [];
     const feeds = [];
+    const dwells = [];
     let pos = start.slice();
     const known = [false, false, false];
     const min = [Infinity, Infinity, Infinity];
@@ -107,6 +109,10 @@ const GCODE = (() => {
       if (l === null) continue;
       cur = ++n;
       const w = words(l);
+      if (w.some(([c, v]) => c === "G" && Math.round(v * 10) === 40)) {
+        const secs = w.find(([c]) => c === "P")?.[1] ?? 0;
+        if (secs > 0) dwells.push([rapid.length, secs]);
+      }
       let skip = false;
       let lineMotion = null;
       for (const [c, v] of w) {
@@ -165,61 +171,72 @@ const GCODE = (() => {
       rapid: Uint8Array.from(rapid),
       line: Uint32Array.from(lineOf),
       feed: Float32Array.from(feeds),
+      dwells,
       min,
       max,
       lines: n + 1,
     };
   }
 
-  /** Estimated total duration (s), same model as Toolpath::remaining_times. */
-  function duration(tp, rates = [3000, 3000, 1000], accel = [300, 300, 300]) {
-    const info = [];
+  /** Settings of a 4040-PRO MAX, until the page knows the machine's: max rates ($110-$112, mm/min), accelerations
+   * ($120-$122, mm/s²), junction deviation and arc tolerance ($11, $12, mm). */
+  const KIN = { rates: [2000, 2000, 2000], accel: [20, 20, 20], junction: [0.01, 0.002] };
+
+  /** Per-axis limit along the direction `u` (GRBL's limit_value_by_axis_maximum). */
+  function along(u, limits) {
+    let m = Number.MAX_VALUE;
+    for (let k = 0; k < 3; k++) if (Math.abs(u[k]) > 1e-6) m = Math.min(m, limits[k] / Math.abs(u[k]));
+    return m;
+  }
+
+  /** Squared speed allowed in the corner between two moves: toolpath.rs `corner_speed2`. */
+  function cornerSpeed2(p, c, sameArc, accel, [deviation, tolerance]) {
+    const cos = -(p.u[0] * c.u[0] + p.u[1] * c.u[1] + p.u[2] * c.u[2]);
+    if (cos > 0.999999) return 0;
+    if (cos < -0.999999) return Number.MAX_VALUE;
+    const j = c.u.map((v, k) => v - p.u[k]);
+    const jl = Math.hypot(j[0], j[1], j[2]);
+    const acc = Math.max(along(j.map((v) => v / jl), accel), 1);
+    if (sameArc) return (acc * (Math.min(p.len, c.len) / Math.acos(-cos)) * deviation) / Math.max(tolerance, 1e-4);
+    const sinHalf = Math.sqrt(0.5 * (1 - cos));
+    return (acc * deviation * sinHalf) / (1 - sinHalf);
+  }
+
+  /** Estimated total duration (s): GRBL's planner, same model as Toolpath::remaining_times. */
+  function duration(tp, { rates, accel, junction } = KIN) {
+    const s = tp.segs;
+    const blocks = [];
     for (let i = 0; i < tp.count; i++) {
-      const s = tp.segs;
       const o = i * 6;
       const d = [s[o + 3] - s[o], s[o + 4] - s[o + 1], s[o + 5] - s[o + 2]];
       const len = Math.hypot(d[0], d[1], d[2]);
-      if (len < 1e-6) {
-        info.push([[0, 0, 0], 0, 1, 1]);
-        continue;
-      }
+      if (len < 1e-6) continue;
       const u = d.map((v) => v / len);
-      let vmax = Number.MAX_VALUE;
-      let amax = Number.MAX_VALUE;
-      for (let k = 0; k < 3; k++) {
-        if (Math.abs(u[k]) > 1e-6) {
-          vmax = Math.min(vmax, rates[k] / 60 / Math.abs(u[k]));
-          amax = Math.min(amax, accel[k] / Math.abs(u[k]));
-        }
-      }
+      const vmax = along(u, rates) / 60;
       const f = tp.feed[i];
       const v = tp.rapid[i] || f <= 0 ? vmax : Math.min(f / 60, vmax);
-      info.push([u, len, Math.max(v, 0.01), Math.max(amax, 1)]);
+      blocks.push({ i, u, len, v: Math.max(v, 0.01), a: Math.max(along(u, accel), 1) });
     }
+    const n = blocks.length;
+    const v2 = new Float64Array(n + 1);
+    let dw = 0;
+    for (let k = 1; k < n; k++) {
+      const [p, c] = [blocks[k - 1], blocks[k]];
+      let stop = false;
+      for (; dw < tp.dwells.length && tp.dwells[dw][0] <= c.i; dw++) stop ||= tp.dwells[dw][0] > p.i;
+      if (!stop) v2[k] = Math.min(cornerSpeed2(p, c, tp.line[p.i] === tp.line[c.i], accel, junction), p.v * p.v, c.v * c.v);
+    }
+    for (let k = n - 1; k >= 0; k--) v2[k] = Math.min(v2[k], v2[k + 1] + 2 * blocks[k].a * blocks[k].len);
     let total = 0;
-    let vIn = 0;
-    for (let i = 0; i < info.length; i++) {
-      const [u, len, v, a] = info[i];
-      if (len === 0) continue;
-      let vOut = 0;
-      if (i + 1 < info.length) {
-        const [u2, l2, v2] = info[i + 1];
-        if (l2 !== 0) {
-          const cos = u[0] * u2[0] + u[1] * u2[1] + u[2] * u2[2];
-          vOut = Math.min(v, v2) * Math.min(1, Math.max(0, (1 + cos) / 2));
-        }
-      }
-      const v0 = Math.min(vIn, v);
-      const v1 = Math.min(vOut, v);
-      const dAcc = (v * v - v0 * v0) / (2 * a);
-      const dDec = (v * v - v1 * v1) / (2 * a);
-      if (dAcc + dDec <= len) total += (v - v0) / a + (v - v1) / a + (len - dAcc - dDec) / v;
-      else {
-        const vp = Math.sqrt((2 * a * len + v0 * v0 + v1 * v1) / 2);
-        total += vp > Math.max(v0, v1) ? (vp - v0) / a + (vp - v1) / a : (2 * len) / Math.max(v0 + v1, 0.01);
-      }
-      vIn = v1;
+    for (let k = 0; k < n; k++) {
+      const { len, v, a } = blocks[k];
+      const reach = 2 * a * len;
+      v2[k + 1] = Math.min(v2[k + 1], v2[k] + reach);
+      const top = Math.min(v, Math.sqrt((reach + v2[k] + v2[k + 1]) / 2));
+      const cruise = len - (2 * top * top - v2[k] - v2[k + 1]) / (2 * a);
+      total += (2 * top - Math.sqrt(v2[k]) - Math.sqrt(v2[k + 1])) / a + Math.max(cruise, 0) / top;
     }
+    for (const [, secs] of tp.dwells) total += secs;
     return total;
   }
 
@@ -233,14 +250,14 @@ const GCODE = (() => {
 if (typeof importScripts === "function") {
   const running = {};
   onmessage = async (e) => {
-    const { id, kind, url, start, withDuration, rates, accel } = e.data;
+    const { id, kind, url, start, withDuration, kin } = e.data;
     running[kind]?.abort();
     const ctl = (running[kind] = new AbortController());
     try {
       const r = await fetch(url, { signal: ctl.signal });
       if (!r.ok) return postMessage({ id, ok: false });
       const tp = GCODE.parse(await r.text(), start);
-      const duration = withDuration ? GCODE.duration(tp, rates, accel) : null;
+      const duration = withDuration ? GCODE.duration(tp, kin) : null;
       postMessage({ id, ok: true, tp, duration }, [tp.segs.buffer, tp.rapid.buffer, tp.line.buffer, tp.feed.buffer]);
     } catch {
       postMessage({ id, ok: false, aborted: ctl.signal.aborted });

@@ -12,11 +12,11 @@ use crate::machine::link::{self, SIM_PORT, rt};
 use crate::settings::fmt_num;
 use crate::{AppWindow, ConsoleLine};
 
-use super::AppRef;
-use super::file_list::{file_detail, file_preview, gcodes_relative, read_program, refresh_files};
+use super::file_list::{file_detail, file_preview, folder_detail, gcodes_relative, read_program, refresh_files};
 use super::perform::{free_step, gate, jog_params, power_off, screen_act, screen_command};
 use super::publish::set_msg;
-use super::settings_view::{edit_title, setting_field, surf_values};
+use super::settings_view::{NEW_FOLDER, RENAME, edit_title, setting_field, surf_values};
+use super::{App, AppRef};
 
 /// Modèle de la console de l'écran, avec le filtre « masquer ok ».
 pub fn console(ui: &AppWindow) -> Rc<VecModel<ConsoleLine>> {
@@ -190,17 +190,25 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
                 30 => (a.resume_hint.unwrap_or(0) + 1).to_string(),
                 40 => ui.get_custom_step().to_string(),
                 41 => ui.get_z_custom_step().to_string(),
+                RENAME => {
+                    let i = ui.get_selected_file() as usize;
+                    a.files_target = a.files.get(i).cloned();
+                    a.files_target.as_deref().map(editable_name).unwrap_or_default()
+                }
                 _ => String::new(),
             };
             a.keypad_target = target;
             a.keypad_load = a.load_id;
             a.keypad_value = current.clone();
-            a.keypad_fresh = true;
+            // Un nom se corrige : la première touche ne l'efface pas.
+            a.keypad_fresh = target != RENAME;
             a.keypad_armed = false;
             ui.set_keypad_title(edit_title(target).into());
             ui.set_keypad_value(current.into());
             ui.set_keypad_alpha(target == 20);
             ui.set_keypad_integer(target == 30);
+            ui.set_keypad_text(is_name(target));
+            ui.set_keypad_shift(false);
             ui.set_keypad_open(true);
         }
     });
@@ -209,17 +217,21 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
         move |k| {
             let mut a = app.borrow_mut();
             let fresh = std::mem::replace(&mut a.keypad_fresh, false);
-            if fresh && !matches!(k.as_str(), "⌫" | "C") {
+            if fresh && !matches!(k.as_str(), "⌫" | "⌧") {
                 a.keypad_value.clear();
             }
             match k.as_str() {
                 "⌫" => {
                     a.keypad_value.pop();
                 }
-                "C" => a.keypad_value.clear(),
+                "⌧" => a.keypad_value.clear(),
                 "␣" => a.keypad_value.push(' '),
                 k => {
-                    let max = if a.keypad_target == 20 { 70 } else { 12 };
+                    let max = match a.keypad_target {
+                        20 => 70,
+                        t if is_name(t) => 60,
+                        _ => 12,
+                    };
                     if a.keypad_value.len() < max {
                         a.keypad_value.push_str(k);
                     }
@@ -262,6 +274,19 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
                     Err(e) => return set_msg(&ui, &e, true),
                 }
                 return ui.set_keypad_open(false);
+            }
+            if is_name(target) {
+                let mut a = app.borrow_mut();
+                let r = if target == RENAME {
+                    rename_target(&a, &text).map(|()| format!("Renommé en {text}"))
+                } else {
+                    files::mkdir(&a.roots, &a.files_sub, &text)
+                        .map(|()| format!("Dossier {text} créé"))
+                };
+                if files_done(&ui, &mut a, r) {
+                    ui.set_keypad_open(false);
+                }
+                return;
             }
             // La défonceuse a son propre interrupteur : sans ce second appui, la fraise plongerait à l'arrêt.
             if target == 30 && !std::mem::replace(&mut app.borrow_mut().keypad_armed, true) {
@@ -396,6 +421,61 @@ fn probing(ui: &AppWindow, app: &AppRef) {
     });
 }
 
+fn is_name(target: i32) -> bool {
+    matches!(target, NEW_FOLDER | RENAME)
+}
+
+/// Nom d'un fichier sans son extension, remise par `rename_target` ; nom entier d'un dossier.
+fn editable_name(p: &Path) -> String {
+    let name = if p.is_dir() { p.file_name() } else { p.file_stem() };
+    name.unwrap_or_default().to_string_lossy().into_owned()
+}
+
+/// Déplace ou renomme le fichier ou dossier retenu (`files_target`) vers le chemin que `to` tire de l'ancien.
+fn rename_to(a: &App, to: impl Fn(&Path, &str) -> String) -> Result<(), String> {
+    let src = a.files_target.as_deref().ok_or("Choisis d'abord un fichier")?;
+    let from = gcodes_relative(&a.roots, src).ok_or("Fichier hors du dossier gcodes")?;
+    let busy = a.shared.lock().ok().and_then(|s| s.job_file.clone());
+    files::rename(&a.roots, &from, &to(src, &from), busy.as_deref())
+}
+
+fn rename_target(a: &App, name: &str) -> Result<(), String> {
+    // Vide, `with_extension` donnerait « .nc », refusé par un message obscur.
+    if name.is_empty() {
+        return Err("Donne un nom".into());
+    }
+    rename_to(a, |src, from| {
+        files::join(files::split(from).0, &with_extension(name, src))
+    })
+}
+
+/// Nom tapé, suivi de l'extension de `src` sauf si une extension G-code est tapée ; un dossier n'en a pas.
+/// Le nom proposé inchangé (`piece.nc` pour `piece.nc.gcode`) reprend toujours son extension.
+pub(super) fn with_extension(name: &str, src: &Path) -> String {
+    let proposed = src.file_stem().is_some_and(|s| s == name);
+    match src.extension() {
+        Some(e) if !src.is_dir() && (proposed || !files::is_gcode(Path::new(name))) => {
+            format!("{name}.{}", e.to_string_lossy())
+        }
+        _ => name.to_string(),
+    }
+}
+
+/// Résultat d'une opération sur les fichiers : message, et liste relue si elle a réussi.
+fn files_done(ui: &AppWindow, a: &mut App, r: Result<String, String>) -> bool {
+    match r {
+        Ok(text) => {
+            set_msg(ui, &text, false);
+            refresh_files(ui, a);
+            true
+        }
+        Err(e) => {
+            set_msg(ui, &e, true);
+            false
+        }
+    }
+}
+
 fn file_pages(ui: &AppWindow, app: &AppRef) {
     let act = actor(ui, app);
     refresh_files(ui, &mut app.borrow_mut());
@@ -408,6 +488,53 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
         }
     });
 
+    ui.on_folder_up({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move || {
+            if let Some(ui) = weak.upgrade() {
+                let mut a = app.borrow_mut();
+                a.files_sub = files::split(&a.files_sub).0.to_string();
+                a.files_auto = false;
+                refresh_files(&ui, &mut a);
+            }
+        }
+    });
+    // Destinations d'un déplacement : tous les dossiers, sauf celui où il est et, pour un dossier, lui-même et son contenu.
+    ui.on_choose_move({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |i| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            let Some(path) = a.files.get(i as usize).cloned() else {
+                return;
+            };
+            let Some(from) = gcodes_relative(&a.roots, &path) else {
+                return;
+            };
+            let inside = format!("{from}/");
+            let names: Vec<SharedString> = std::iter::once(String::new())
+                .chain(files::folders(&a.roots))
+                .filter(|d| d != files::split(&from).0 && *d != from && !d.starts_with(&inside))
+                .map(Into::into)
+                .collect();
+            a.files_target = Some(path);
+            ui.set_move_folders(ModelRc::new(VecModel::from(names)));
+            ui.set_move_open(true);
+        }
+    });
+    ui.on_move_to({
+        let (app, weak) = (app.clone(), ui.as_weak());
+        move |folder| {
+            let Some(ui) = weak.upgrade() else { return };
+            let mut a = app.borrow_mut();
+            let r = rename_to(&a, |_, from| {
+                files::join(&folder, from.rsplit('/').next().unwrap_or(from))
+            });
+            let place = if folder.is_empty() { "gcodes" } else { folder.as_str() };
+            files_done(&ui, &mut a, r.map(|()| format!("Déplacé dans {place}")));
+        }
+    });
+
     // Page Usinage seulement si le chargement réussit : refusé, l'ancien programme reste chargé.
     ui.on_load_file({
         let (app, weak, act) = (app.clone(), ui.as_weak(), act.clone());
@@ -415,6 +542,13 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
             let Some(ui) = weak.upgrade() else { return };
             if ui.get_files_root() != 2 {
                 let path = app.borrow().files.get(i as usize).cloned();
+                if let Some(dir) = path.as_deref().filter(|p| p.is_dir()) {
+                    let mut a = app.borrow_mut();
+                    let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                    a.files_sub = files::join(&a.files_sub, &name);
+                    a.files_auto = false;
+                    return refresh_files(&ui, &mut a);
+                }
                 if let Some(path) = path
                     && act(Action::LoadFile { path })
                 {
@@ -426,7 +560,7 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                 return;
             };
             // Le chemin vient d'un fichier texte : il doit rester dans les dossiers G-code.
-            let Some(path) = files::inside_roots(&files::Roots::from_env(), Path::new(&record.path)) else {
+            let Some(path) = files::inside_roots(&app.borrow().roots, Path::new(&record.path)) else {
                 set_msg(&ui, "Fichier introuvable dans les dossiers G-code", true);
                 return;
             };
@@ -459,6 +593,11 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                 true => a.history.get(i as usize).map(|r| PathBuf::from(&r.path)),
                 false => a.files.get(i as usize).cloned(),
             };
+            if let Some(dir) = path.as_deref().filter(|p| !history && p.is_dir()) {
+                ui.set_selected_detail(folder_detail(dir).into());
+                ui.set_preview_image(slint::Image::default());
+                return;
+            }
             let prog = path.as_deref().and_then(read_program);
             let detail = match (history, a.history.get(i as usize)) {
                 (true, Some(r)) => {
@@ -469,7 +608,7 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                     };
                     format!("{}{why}", r.path)
                 }
-                (false, _) if path.is_some() => file_detail(prog.as_ref(), a.rates, a.accel),
+                (false, _) if path.is_some() => file_detail(prog.as_ref(), &a.kin),
                 _ => String::new(),
             };
             ui.set_selected_detail(detail.into());
@@ -500,20 +639,14 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                 return;
             };
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-            let r = gcodes_relative(&path)
+            let r = gcodes_relative(&a.roots, &path)
                 .ok_or_else(|| "Fichier hors du dossier gcodes".to_string())
                 .and_then(|rel| {
                     // Le chargé est protégé : LANCER l'usinerait encore.
                     let busy = a.shared.lock().ok().and_then(|s| s.job_file.clone());
-                    files::delete(&files::Roots::from_env(), files::Root::Gcodes, &rel, busy.as_deref())
+                    files::delete(&a.roots, files::Root::Gcodes, &rel, busy.as_deref())
                 });
-            match r {
-                Ok(()) => {
-                    set_msg(&ui, &format!("{name} supprimé"), false);
-                    refresh_files(&ui, &mut a);
-                }
-                Err(e) => set_msg(&ui, &e, true),
-            }
+            files_done(&ui, &mut a, r.map(|()| format!("{name} supprimé")));
         }
     });
     ui.on_show_bounds({

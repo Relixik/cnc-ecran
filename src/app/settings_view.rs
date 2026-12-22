@@ -4,8 +4,13 @@ use slint::{ModelRc, SharedString, VecModel};
 
 use super::format::group_thousands;
 use crate::actions::SettingField;
+use crate::job::toolpath::Kinematics;
 use crate::settings::{self, Settings, fmt_num};
 use crate::{AppWindow, FileEntry};
+
+/// Cibles du pavé de la page Fichiers : des noms, saisis au clavier complet.
+pub(super) const NEW_FOLDER: i32 = 60;
+pub(super) const RENAME: i32 = 61;
 
 pub(super) fn setting_field(target: i32) -> Option<SettingField> {
     Some(match target {
@@ -60,11 +65,13 @@ pub(super) fn edit_base_title(target: i32) -> &'static str {
         20 => "Commande G-code à envoyer",
         40 => "Pas de déplacement X / Y (mm, de 0.001 à 400)",
         41 => "Pas de déplacement Z (mm, de 0.001 à 400)",
+        NEW_FOLDER => "Nom du nouveau dossier",
+        RENAME => "Nouveau nom",
         _ => "",
     }
 }
 
-pub(super) fn apply_settings(ui: &AppWindow, s: &Settings) {
+pub(super) fn apply_settings(ui: &AppWindow, s: &Settings, kin: &Kinematics) {
     ui.set_probe_plate(fmt_num(s.plate).into());
     ui.set_probe_depth(fmt_num(s.depth).into());
     ui.set_probe_feed(fmt_num(s.feed).into());
@@ -76,7 +83,7 @@ pub(super) fn apply_settings(ui: &AppWindow, s: &Settings) {
             .map(|v| SharedString::from(group_thousands(&fmt_num(v))))
             .to_vec(),
     )));
-    ui.set_surf_summary(s.surfacing().summary().into());
+    ui.set_surf_summary(s.surfacing().summary(kin).into());
     ui.set_spindle_relay(s.spindle_relay);
 }
 
@@ -145,7 +152,7 @@ pub(super) fn settings_rows(map: &std::collections::BTreeMap<u32, String>) -> Mo
         .map(|(n, v)| FileEntry {
             name: format!("${n} = {v}").into(),
             info: grbl_setting_label(*n).into(),
-            badge: "".into(),
+            ..Default::default()
         })
         .collect();
     ModelRc::new(VecModel::from(rows))

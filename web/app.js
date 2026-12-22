@@ -65,11 +65,11 @@ const parseFile = (() => {
     waiting.get(e.data.id)?.(e.data);
     waiting.delete(e.data.id);
   };
-  return (url, { kind, start, withDuration, rates, accel } = {}) =>
+  return (url, { kind, start, withDuration, kin } = {}) =>
     new Promise((resolve) => {
       const id = ++next;
       waiting.set(id, resolve);
-      worker.postMessage({ id, kind, url, start, withDuration, rates, accel });
+      worker.postMessage({ id, kind, url, start, withDuration, kin });
     });
 })();
 
@@ -151,8 +151,9 @@ function button(label, action, rule, cls = "", iconName = "") {
 const ROUTER_ON = "La défonceuse a son propre interrupteur : rallume-la avant de reprendre l'usinage.";
 
 /** Dialog in place of prompt() / confirm(), under the header so STOP stays reachable. Resolves the typed text
- * (`value` given), true (a confirmation), or null when cancelled. */
-function ask({ title, text = "", value = null, numeric = true, ok = "Valider", danger = false }) {
+ * (`value` given), true (a confirmation), or null when cancelled. `enter: false`: Enter does not validate (a
+ * resume moves the machine, the screen asks for two presses). */
+function ask({ title, text = "", value = null, numeric = true, ok = "Valider", danger = false, enter = true }) {
   const d = $("dialog");
   if (d.open) d.close();
   $("dialog-title").textContent = title;
@@ -163,6 +164,7 @@ function ask({ title, text = "", value = null, numeric = true, ok = "Valider", d
   input.value = value ?? "";
   input.inputMode = numeric ? "decimal" : "text";
   input.setAttribute("aria-label", title);
+  input.onkeydown = enter ? null : (e) => e.key === "Enter" && e.preventDefault();
   const okB = $("dialog-ok");
   okB.textContent = ok;
   okB.className = danger ? "destructive" : "primary";
@@ -181,7 +183,7 @@ function ask({ title, text = "", value = null, numeric = true, ok = "Valider", d
     };
   });
 }
-$("scrim").onclick = () => $("dialog").close();
+$("scrim").onclick = $("dialog-cancel").onclick = () => $("dialog").close();
 
 const ARMED_SUB = "Appuie encore pour confirmer";
 const armedHtml = (label) => `<span class="lines"><span>${esc(label)}</span><span class="sub">${ARMED_SUB}</span></span>`;
@@ -530,8 +532,17 @@ const SORTS = {
   duration: (a, b) => (b.duration ?? -1) - (a.duration ?? -1),
 };
 
-// The $110-$122 settings are part of the key: a duration computed with other settings is computed again.
-const metaKey = (root, rel, e) => `cnc-meta:${root}:${rel}:${e.size}:${e.modified}:${snap.rates}:${snap.accel}`;
+/** The GRBL settings a duration depends on; undefined before the first state: `gcode.js` has defaults. */
+const kinOf = (s) => (s ? { rates: s.rates, accel: s.accel, junction: s.junction } : undefined);
+const kinKey = (s) => `${s.rates}:${s.accel}:${s.junction}`;
+// These settings are part of the key: a duration computed with other settings is computed again. « 2 »: the model
+// changed, the durations kept by an older page are wrong and go away.
+const metaKey = (root, rel, e) => `cnc-meta2:${root}:${rel}:${e.size}:${e.modified}:${kinKey(snap)}`;
+try {
+  for (const k of Object.keys(localStorage)) if (k.startsWith("cnc-meta:")) localStorage.removeItem(k);
+} catch {
+  // No storage: nothing was kept.
+}
 function metaCached(root, rel, e) {
   try {
     return JSON.parse(store.get(metaKey(root, rel, e))) || {};
@@ -542,13 +553,16 @@ function metaCached(root, rel, e) {
 
 function fileBrowser(root) {
   // `loaded`: false until the first listing answers (« Chargement… », not « Dossier vide »).
-  const st = { path: "", sort: "date", desc: false, search: "", entries: [], rev: -1, live: "", loaded: false };
+  // `auto`: the path is the server's `start` (as the screen's `files_auto`), followed until the user picks a folder.
+  const st = { path: "", auto: true, sort: "date", desc: false, search: "", entries: [], rev: -1, live: "", loaded: false };
   const join = (name) => (st.path ? `${st.path}/${name}` : name);
   const q = (p) => `root=${root}&path=${encodeURIComponent(p)}`;
   // Whole real paths: `a.nc` here is not `old/a.nc`, nor `a.nc` on the USB key.
   const norm = (p) => p.replaceAll("\\", "/");
   const inDir = (path, name) => !!path && !!st.dir && norm(path) === `${norm(st.dir)}/${name}`;
   const isBusy = (name) => !!snap && inDir(snap.busy_path, name);
+  // The loaded file, or a folder holding it: what the server refuses to rename, move or delete.
+  const holdsJob = (name) => isBusy(name) || (!!snap?.busy_path && !!st.dir && norm(snap.busy_path).startsWith(`${norm(st.dir)}/${name}/`));
   const isResume = (name) => !!snap && inDir(snap.resume_path, name);
   let body = null;
 
@@ -556,7 +570,12 @@ function fileBrowser(root) {
     const r = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ root, ...data }) });
     const j = await r.json().catch(() => ({}));
     if (!r.ok) toast(j.error || `Erreur ${r.status}`);
-    else reload();
+    else {
+      // The refusal of the try before no longer holds.
+      notice.local = "";
+      paintNotice();
+      reload();
+    }
     return r.ok;
   }
   async function reload() {
@@ -573,9 +592,14 @@ function fileBrowser(root) {
       draw();
       if (st.path) {
         st.path = "";
+        st.auto = true;
         return reload();
       }
       return;
+    }
+    if (st.auto && j.start !== undefined && j.start !== st.path) {
+      st.path = j.start;
+      return reload();
     }
     st.entries = j.entries;
     st.dir = j.dir;
@@ -591,7 +615,7 @@ function fileBrowser(root) {
     try {
       for (let e; (e = st.entries.find((x) => !x.dir && x.dims === undefined)); ) {
         const rel = join(e.name);
-        const { ok, aborted, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { kind: "meta", withDuration: true, rates: snap?.rates, accel: snap?.accel });
+        const { ok, aborted, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { kind: "meta", withDuration: true, kin: kinOf(snap) });
         // The other explorer took the worker's slot: this list resumes at its next display.
         if (aborted) return;
         const m = ok && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration } : { dims: null, duration: null };
@@ -622,13 +646,40 @@ function fileBrowser(root) {
       x.send(file);
     });
   }
-  async function rename(rel, name) {
-    const to = await ask({ title: `Renommer ${name}`, value: name, numeric: false, ok: "Renommer" });
-    if (to && to !== name) post("/api/files/rename", { from: rel, to: join(to.trim()) });
+  /** The extension is not typed: it is put back, as on the screen, unless another G-code one is typed. */
+  async function rename(rel, e) {
+    const ext = e.dir ? "" : e.name.slice(e.name.lastIndexOf("."));
+    const proposed = e.name.slice(0, e.name.length - ext.length);
+    const typed = await ask({ title: `Renommer ${e.name}`, value: proposed, numeric: false, ok: "Renommer" });
+    if (typed === null) return;
+    const name = typed.trim();
+    // Same list as GCODE_EXT in src/job/files.rs. The proposed name unchanged (piece.nc of piece.nc.gcode) keeps its extension.
+    const to = ext && (name === proposed || !/\.(nc|gcode|ngc|tap|gc|cnc)$/i.test(name)) ? name + ext : name;
+    if (!name) toast("Donne un nom");
+    // The server takes an unchanged last name as a move: « a/x » would move x.nc into a.
+    else if (name.includes("/")) toast("Nom refusé : pas de « / » dans un nom");
+    else if (to !== e.name) post("/api/files/rename", { from: rel, to: join(to) });
+  }
+  /** Second menu: every folder but the one the entry is in and, for a folder, itself and its content. */
+  async function move(anchor, e) {
+    const rel = join(e.name);
+    const r = await fetch("/api/files/folders");
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) return toast(j.error || "Dossiers illisibles");
+    const to = ["", ...j.folders].filter((d) => d !== st.path && d !== rel && !d.startsWith(`${rel}/`));
+    if (!to.length) return toast("Aucun autre dossier : crée-en un avec Nouveau dossier…");
+    // The list may have been drawn again meanwhile.
+    const at = anchor.isConnected ? anchor : body.querySelector(".mkdir");
+    if (!at) return;
+    popupMenu(
+      at,
+      to.map((d) => ({ label: d ? `Vers ${d}` : "Vers gcodes (premier niveau)", run: () => post("/api/files/rename", { from: rel, to: d ? `${d}/${e.name}` : e.name }) })),
+    );
   }
   function menuFor(anchor, e) {
     const rel = join(e.name);
-    const busy = isBusy(e.name);
+    const busy = holdsJob(e.name);
+    const why = e.dir ? " (programme chargé dedans)" : " (fichier chargé)";
     const items = e.dir
       ? []
       : [
@@ -637,10 +688,11 @@ function fileBrowser(root) {
         ];
     if (root === "usb" && !e.dir) items.push({ label: "Copier dans gcodes", run: () => post("/api/files/copy", { from: rel, to: "" }) });
     if (root === "gcodes") {
-      items.push({ label: busy ? "Renommer (fichier chargé)" : "Renommer…", disabled: busy, run: () => rename(rel, e.name) });
+      items.push({ label: busy ? `Renommer${why}` : "Renommer…", disabled: busy, run: () => rename(rel, e) });
+      items.push({ label: busy ? `Déplacer${why}` : "Déplacer…", disabled: busy, run: () => move(anchor, e) });
       // Destructive and last, armed in place as the screen's Supprimer: no dialog to read.
       items.push({
-        label: busy ? "Supprimer (fichier chargé)" : e.dir ? "Supprimer le dossier et son contenu" : "Supprimer",
+        label: busy ? `Supprimer${why}` : e.dir ? "Supprimer le dossier et son contenu" : "Supprimer",
         disabled: busy,
         cls: "destructive",
         confirm: e.dir ? "Supprimer tout le dossier" : `Supprimer ${e.name}`,
@@ -687,7 +739,12 @@ function fileBrowser(root) {
     if (mk)
       mk.onclick = async () => {
         const name = await ask({ title: "Nouveau dossier", value: "", numeric: false, ok: "Créer" });
-        if (name) post("/api/files/mkdir", { path: join(name.trim()) });
+        if (name === null) return;
+        if (await post("/api/files/mkdir", { path: st.path, name: name.trim() })) {
+          // A filter would hide the new folder.
+          st.search = search.value = "";
+          draw();
+        }
       };
   }
   function draw() {
@@ -746,6 +803,7 @@ function fileBrowser(root) {
   }
   function go(path) {
     st.path = path;
+    st.auto = false;
     reload();
   }
   return {
@@ -771,7 +829,7 @@ function fileBrowser(root) {
       if (snap) reload();
     },
     onState(s) {
-      const machine = `${s.rates}:${s.accel}`;
+      const machine = kinKey(s);
       if (s.files_rev !== st.rev || machine !== st.machine) {
         st.rev = s.files_rev;
         st.machine = machine;
@@ -1378,6 +1436,7 @@ function setupControls() {
       text: `Ligne n° : la fraise remonte, va au départ de cette ligne, redescend puis continue.\n${ROUTER_ON}`,
       value: String((snap.resume_hint ?? 0) + 1),
       ok: "Reprendre",
+      enter: false,
     });
     if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
     return null;
@@ -1575,7 +1634,7 @@ const historyTab = (() => {
         const j = await r.json().catch(() => ({}));
         if (!r.ok) return toast(j.error || `Erreur ${r.status}`);
         // Line checked by the server against the file's content: none if it was regenerated.
-        const n = await ask({ title: "Fichier rechargé : reprendre à la ligne", text: ROUTER_ON, value: String(j.resume_line ?? ""), ok: "Reprendre" });
+        const n = await ask({ title: "Fichier rechargé : reprendre à la ligne", text: ROUTER_ON, value: String(j.resume_line ?? ""), ok: "Reprendre", enter: false });
         if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
       };
     }

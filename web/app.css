@@ -192,8 +192,8 @@ kbd { font: var(--fs-caption) var(--mono); padding: 1px var(--sp-xs); border: 1p
 @media (pointer: coarse) { .keys { display: none; } }
 
 /* Pop-up menus (« Reprendre… », the actions of a file, the work offset). */
-.menu { position: fixed; z-index: 4; background: var(--header); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--sp-xs); display: flex; flex-direction: column; min-width: 220px; box-shadow: 0 6px 20px #000a; }
-.menu button { justify-content: flex-start; background: transparent; }
+.menu { position: fixed; z-index: 4; background: var(--header); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--sp-xs); display: flex; flex-direction: column; min-width: 220px; max-width: calc(100vw - 16px); max-height: 60vh; overflow-y: auto; box-shadow: 0 6px 20px #000a; }
+.menu button { flex: none; justify-content: flex-start; background: transparent; }
 .menu button.sel { background: var(--primary); color: var(--bg); }
 .menu button:disabled { background: transparent; }
 .menu button.destructive { box-shadow: none; border-top: 1px solid var(--line); border-radius: 0; }
