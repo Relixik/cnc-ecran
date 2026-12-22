@@ -8,7 +8,11 @@ Wants=network-online.target
 User=__USER__
 Group=video
 # MJPEG natif de la caméra transmis sans réencodage (--encoder=HW) : quasi aucune charge CPU.
-ExecStart=/usr/bin/ustreamer --device=/dev/video0 --format=MJPEG --encoder=HW --resolution=1280x720 --desired-fps=15 --host=0.0.0.0 --port=8080 --device-timeout=5 --slowdown
+# Le coût réel est le Wi-Fi : en 1280x720, ~2 Mo/s par client et un tiers de cœur pour le pilote Wi-Fi mesurés
+# à 15 i/s ; 20 i/s, choisi pour un suivi plus fluide, en demande environ un tiers de plus (~2,7 Mo/s par client).
+# 640x360 : ~0,6 Mo/s par client à 20 i/s si le Wi-Fi sature. --device=/dev/v4l/by-id/... évite de changer de caméra
+# si un autre périphérique vidéo prend /dev/video0. --device-timeout=5 : certaines caméras mettent >1 s à démarrer.
+ExecStart=/usr/bin/ustreamer --device=/dev/video0 --format=MJPEG --encoder=HW --resolution=1280x720 --desired-fps=20 --host=0.0.0.0 --port=8080 --device-timeout=5 --slowdown
 Restart=always
 RestartSec=5
 
