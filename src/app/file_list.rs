@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use slint::{ModelRc, VecModel};
 
-use crate::job::toolpath::{self, Renderer, Scene, Toolpath, View};
+use crate::job::toolpath::{self, Kinematics, Renderer, Scene, Toolpath, View};
 use crate::job::{files, history};
 use crate::machine::grbl;
 use crate::settings;
@@ -148,7 +148,7 @@ pub(super) fn gcodes_relative(p: &Path) -> Option<String> {
 }
 
 /// Dimensions et durée estimée d'un fichier de la liste (lu à la sélection seulement).
-pub(super) fn file_detail(prog: Option<&(usize, Toolpath)>, rates: [f32; 3], accel: [f32; 3]) -> String {
+pub(super) fn file_detail(prog: Option<&(usize, Toolpath)>, kin: &Kinematics) -> String {
     let Some((lines, tp)) = prog else {
         return "Fichier illisible".into();
     };
@@ -156,7 +156,7 @@ pub(super) fn file_detail(prog: Option<&(usize, Toolpath)>, rates: [f32; 3], acc
         return format!("{lines} lignes, aucun déplacement");
     }
     let d = [0, 1, 2].map(|k| tp.max[k] - tp.min[k]);
-    let t = tp.remaining_times(rates, accel).first().copied().unwrap_or(0.0);
+    let t = tp.remaining_times(kin).first().copied().unwrap_or(0.0);
     format!(
         "{:.0} × {:.0} × {:.0} mm  ·  {} lignes  ·  durée ≈ {}",
         d[0],

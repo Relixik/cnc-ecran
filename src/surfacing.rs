@@ -4,6 +4,7 @@
 //! sweeps the whole zone and goes past each X end by its radius plus 1 mm, so it plunges outside the part.
 
 use crate::actions::SettingField as F;
+use crate::job::toolpath::Kinematics;
 use crate::settings::{fmt_num, range};
 
 /// Above this, a pass is plunged at this feed (mm/min).
@@ -116,12 +117,22 @@ impl Surfacing {
         Ok(out)
     }
 
-    /// Cutting length (mm) and duration (s), approaches left out.
-    pub fn estimate(&self) -> (f64, f64) {
+    /// Duration (s), approaches left out. GRBL nearly stops in the right angle at both ends of a row: each move
+    /// speeds up from rest and brakes to it. In closed form, the summary being rebuilt at every screen tick.
+    fn seconds(&self, kin: &Kinematics) -> f64 {
+        let time = |len: f64, axis: usize| {
+            let v = self.feed.min(f64::from(kin.rates[axis])).max(1.0) / 60.0;
+            let a = f64::from(kin.accel[axis]).max(1.0);
+            if len > v * v / a {
+                len / v + v / a
+            } else {
+                2.0 * (len / a).sqrt()
+            }
+        };
         let rows = self.rows().len() as f64;
-        let len = (self.x + self.tool + 2.0) * rows + self.y;
-        let total = len * self.passes().len() as f64;
-        (total, total / self.feed * 60.0)
+        let across = time(self.x + self.tool + 2.0, 0) * rows;
+        let steps = time(self.y / (rows - 1.0), 1) * (rows - 1.0);
+        (across + steps) * self.passes().len() as f64
     }
 
     pub fn file_name(&self) -> String {
@@ -130,11 +141,11 @@ impl Surfacing {
     }
 
     /// One line for the screen and the web.
-    pub fn summary(&self) -> String {
+    pub fn summary(&self, kin: &Kinematics) -> String {
         if let Err(e) = self.check() {
             return e;
         }
-        let (_, secs) = self.estimate();
+        let secs = self.seconds(kin);
         let plural = |n: usize| if n > 1 { "s" } else { "" };
         let (rows, passes) = (self.rows().len(), self.passes().len());
         format!(
@@ -201,8 +212,27 @@ mod tests {
         assert!(lines.iter().any(|l| l == "M3S10000"));
     }
 
+    /// The closed form agrees with the estimate of the program it writes.
+    #[test]
+    fn the_announced_duration_is_the_one_of_the_program() {
+        let kin = Kinematics::default();
+        let lines: Vec<String> = job()
+            .program()
+            .unwrap()
+            .iter()
+            .filter_map(|l| crate::machine::grbl::clean_gcode_line(l))
+            .collect();
+        let program = f64::from(crate::job::toolpath::parse(&lines).estimate(0, &kin));
+        let announced = job().seconds(&kin);
+        assert!(
+            announced < program && announced > 0.8 * program,
+            "{announced} {program}"
+        );
+    }
+
     #[test]
     fn bad_values_are_refused_and_named() {
+        let kin = Kinematics::default();
         assert!(
             Surfacing { tool: 0.0, ..job() }
                 .program()
@@ -210,9 +240,12 @@ mod tests {
                 .contains("fraise")
         );
         assert!(Surfacing { overlap: 95.0, ..job() }.program().is_err());
-        assert_eq!(Surfacing { x: 500.0, ..job() }.summary(), "Zone de 1 à 400 mm de côté");
         assert_eq!(
-            Surfacing { pass: 0.01, ..job() }.summary(),
+            Surfacing { x: 500.0, ..job() }.summary(&kin),
+            "Zone de 1 à 400 mm de côté"
+        );
+        assert_eq!(
+            Surfacing { pass: 0.01, ..job() }.summary(&kin),
             "Profondeur de 0,05 à 20 mm, passes de 0,05 à 5 mm"
         );
         // Every value the keypad accepts makes a program: the two checks cannot disagree.
@@ -234,9 +267,9 @@ mod tests {
         assert_eq!(job().file_name(), "surfacage-100x50.nc");
         assert_eq!(Surfacing { x: 80.5, ..job() }.file_name(), "surfacage-80_5x50.nc");
         assert!(
-            job().summary().starts_with("6 rangées × 3 passes"),
+            job().summary(&kin).starts_with("6 rangées × 3 passes"),
             "{}",
-            job().summary()
+            job().summary(&kin)
         );
     }
 }

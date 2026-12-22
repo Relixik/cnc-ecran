@@ -469,7 +469,7 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                     };
                     format!("{}{why}", r.path)
                 }
-                (false, _) if path.is_some() => file_detail(prog.as_ref(), a.rates, a.accel),
+                (false, _) if path.is_some() => file_detail(prog.as_ref(), &a.kin),
                 _ => String::new(),
             };
             ui.set_selected_detail(detail.into());

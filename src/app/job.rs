@@ -157,7 +157,7 @@ pub(super) fn toolpath_from_here(a: &mut App) {
     if let (Some((_, lines)), Some(w)) = (&a.job, a.wpos) {
         a.tp = toolpath::parse_from(lines, w);
         a.cut_zone = a.tp.cut_bounds();
-        a.est = a.tp.remaining_times(a.rates, a.accel);
+        a.est = a.tp.remaining_times(&a.kin);
         a.renderer.invalidate();
         a.path_dirty = true;
     }
@@ -466,7 +466,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     ui.set_progress_elapsed("-".into());
     set_msg(ui, &format!("{name} chargé"), false);
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
-    a.est = a.tp.remaining_times(a.rates, a.accel);
+    a.est = a.tp.remaining_times(&a.kin);
     (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
     a.cut_zone = a.tp.cut_bounds();
     a.prog_wcs = gcode::wcs_used(&lines);

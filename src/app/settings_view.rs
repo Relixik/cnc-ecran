@@ -4,6 +4,7 @@ use slint::{ModelRc, SharedString, VecModel};
 
 use super::format::group_thousands;
 use crate::actions::SettingField;
+use crate::job::toolpath::Kinematics;
 use crate::settings::{self, Settings, fmt_num};
 use crate::{AppWindow, FileEntry};
 
@@ -64,7 +65,7 @@ pub(super) fn edit_base_title(target: i32) -> &'static str {
     }
 }
 
-pub(super) fn apply_settings(ui: &AppWindow, s: &Settings) {
+pub(super) fn apply_settings(ui: &AppWindow, s: &Settings, kin: &Kinematics) {
     ui.set_probe_plate(fmt_num(s.plate).into());
     ui.set_probe_depth(fmt_num(s.depth).into());
     ui.set_probe_feed(fmt_num(s.feed).into());
@@ -76,7 +77,7 @@ pub(super) fn apply_settings(ui: &AppWindow, s: &Settings) {
             .map(|v| SharedString::from(group_thousands(&fmt_num(v))))
             .to_vec(),
     )));
-    ui.set_surf_summary(s.surfacing().summary().into());
+    ui.set_surf_summary(s.surfacing().summary(kin).into());
     ui.set_spindle_relay(s.spindle_relay);
 }
 

@@ -2,7 +2,7 @@
 //! (projection orthographique, tracé anti-crénelé) dans une image RGB.
 //! Pas de GPU : tout est calculé au processeur, assez vite pour le CB1.
 
-use crate::job::gcode::{Tracker, words};
+use crate::job::gcode::{Tracker, code, words};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 use std::f32::consts::PI;
 
@@ -17,6 +17,95 @@ pub struct Seg {
     pub feed: f32,
 }
 
+/// Réglages GRBL dont dépend la durée d'un parcours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Kinematics {
+    /// Vitesses max par axe ($110-$112, mm/min).
+    pub rates: [f32; 3],
+    /// Accélérations par axe ($120-$122, mm/s²).
+    pub accel: [f32; 3],
+    /// Déviation de jonction ($11, mm) : fixe la vitesse de passage dans un angle.
+    pub junction: f32,
+    /// Tolérance d'arc ($12, mm) : longueur des cordes qui remplacent un G2/G3.
+    pub arc: f32,
+}
+
+impl Default for Kinematics {
+    /// Valeurs lues sur une 4040-PRO MAX, en attendant `$$`.
+    fn default() -> Self {
+        Kinematics {
+            rates: [2000.0; 3],
+            accel: [20.0; 3],
+            junction: 0.01,
+            arc: 0.002,
+        }
+    }
+}
+
+/// Limite par axe ramenée sur la direction `u` (`limit_value_by_axis_maximum` de GRBL).
+fn along(u: [f32; 3], limits: [f32; 3]) -> f32 {
+    (0..3)
+        .filter(|&k| u[k].abs() > 1e-6)
+        .map(|k| limits[k] / u[k].abs())
+        .fold(f32::MAX, f32::min)
+}
+
+/// Segment non nul vu par le planificateur de GRBL : index, direction, longueur (mm), vitesse visée (mm/s) et
+/// accélération (mm/s²).
+struct Block {
+    i: usize,
+    u: [f32; 3],
+    len: f32,
+    v: f32,
+    a: f32,
+}
+
+impl Block {
+    fn new(i: usize, s: &Seg, kin: &Kinematics) -> Option<Block> {
+        let d = [s.b[0] - s.a[0], s.b[1] - s.a[1], s.b[2] - s.a[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if len < 1e-6 {
+            return None;
+        }
+        let u = d.map(|x| x / len);
+        let vmax = along(u, kin.rates) / 60.0;
+        let v = if s.rapid || s.feed <= 0.0 {
+            vmax
+        } else {
+            (s.feed / 60.0).min(vmax)
+        };
+        Some(Block {
+            i,
+            u,
+            len,
+            v: v.max(0.01),
+            a: along(u, kin.accel).max(1.0),
+        })
+    }
+}
+
+/// Carré de la vitesse permise dans l'angle entre deux segments (`plan_buffer_line` de GRBL 1.1). `same_arc` : les
+/// deux sont des cordes du même G2/G3, que GRBL redécoupe selon `$12`, plus finement que l'affichage.
+fn corner_speed2(p: &Block, c: &Block, same_arc: bool, kin: &Kinematics) -> f32 {
+    let cos = -(p.u[0] * c.u[0] + p.u[1] * c.u[1] + p.u[2] * c.u[2]);
+    if cos > 0.999_999 {
+        return 0.0;
+    }
+    if cos < -0.999_999 {
+        return f32::MAX;
+    }
+    let j = [c.u[0] - p.u[0], c.u[1] - p.u[1], c.u[2] - p.u[2]];
+    let jl = (j[0] * j[0] + j[1] * j[1] + j[2] * j[2]).sqrt();
+    let acc = along(j.map(|x| x / jl), kin.accel).max(1.0);
+    if same_arc {
+        // Rayon = corde / angle ; la formule de GRBL se réduit à a·r·$11/$12 pour des cordes de flèche $12.
+        let radius = p.len.min(c.len) / (-cos).acos();
+        return acc * radius * kin.junction / kin.arc.max(1e-4);
+    }
+    let sin_half = (0.5 * (1.0 - cos)).sqrt();
+    acc * kin.junction * sin_half / (1.0 - sin_half)
+}
+
 #[derive(Default)]
 pub struct Toolpath {
     pub segs: Vec<Seg>,
@@ -24,6 +113,8 @@ pub struct Toolpath {
     pub max: [f32; 3],
     /// Longueur cumulée au début de chaque segment (pour l'avancement en %).
     pub cum: Vec<f32>,
+    /// Temporisations G4 : segment qui suit l'arrêt, et secondes.
+    pub dwells: Vec<(usize, f32)>,
 }
 
 impl Toolpath {
@@ -62,81 +153,57 @@ impl Toolpath {
     }
 
     /// Durée estimée (secondes) du segment `from` jusqu'à la fin.
-    /// `rates` : vitesses max par axe ($110-$112, mm/min), `accel` : accélérations ($120-$122, mm/s²).
-    /// Modèle simple : trapèze de vitesse par segment, vitesse de passage d'un segment au
-    /// suivant réduite selon l'angle entre les deux.
     #[cfg(test)]
-    pub fn estimate(&self, from: usize, rates: [f32; 3], accel: [f32; 3]) -> f32 {
-        self.remaining_times(rates, accel)[from.min(self.segs.len())]
+    pub fn estimate(&self, from: usize, kin: &Kinematics) -> f32 {
+        self.remaining_times(kin)[from.min(self.segs.len())]
     }
 
     /// Temps restant estimé (s) à partir de chaque segment ; `len() == segs.len() + 1`.
-    pub fn remaining_times(&self, rates: [f32; 3], accel: [f32; 3]) -> Vec<f32> {
-        let segs = &self.segs[..];
-        let n = segs.len();
-        let mut seg_t = vec![0.0f32; n];
-        let info: Vec<([f32; 3], f32, f32, f32)> = segs
+    /// Même calcul que le planificateur de GRBL : vitesse limitée dans chaque angle, puis par la distance qu'il faut
+    /// pour freiner et pour accélérer, sur tout le parcours. À garder identique à `duration` de `web/gcode.js`.
+    pub fn remaining_times(&self, kin: &Kinematics) -> Vec<f32> {
+        let n = self.segs.len();
+        let blocks: Vec<Block> = self
+            .segs
             .iter()
-            .map(|s| {
-                let d = [s.b[0] - s.a[0], s.b[1] - s.a[1], s.b[2] - s.a[2]];
-                let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                if len < 1e-6 {
-                    return ([0.0; 3], 0.0, 1.0, 1.0);
-                }
-                let u = [d[0] / len, d[1] / len, d[2] / len];
-                // Limites par axe ramenées sur la direction du segment.
-                let mut vmax = f32::MAX;
-                let mut amax = f32::MAX;
-                for k in 0..3 {
-                    if u[k].abs() > 1e-6 {
-                        vmax = vmax.min(rates[k] / 60.0 / u[k].abs());
-                        amax = amax.min(accel[k] / u[k].abs());
-                    }
-                }
-                let v = if s.rapid || s.feed <= 0.0 {
-                    vmax
-                } else {
-                    (s.feed / 60.0).min(vmax)
-                };
-                (u, len, v.max(0.01), amax.max(1.0))
-            })
+            .enumerate()
+            .filter_map(|(i, s)| Block::new(i, s, kin))
             .collect();
-        let mut v_in = 0.0f32;
-        for i in 0..n {
-            let (u, len, v, a) = info[i];
-            if len == 0.0 {
-                continue;
+        // Carré de la vitesse à l'entrée de chaque bloc ; nulle au départ, à la fin et après un G4.
+        let mut v2 = vec![0.0f32; blocks.len() + 1];
+        let mut dwells = self.dwells.iter().peekable();
+        for k in 1..blocks.len() {
+            let (p, c) = (&blocks[k - 1], &blocks[k]);
+            let mut stop = false;
+            while let Some(d) = dwells.next_if(|d| d.0 <= c.i) {
+                stop |= d.0 > p.i;
             }
-            let v_out = if i + 1 < n {
-                let (u2, l2, v2, _) = info[i + 1];
-                if l2 == 0.0 {
-                    0.0
-                } else {
-                    let cos = u[0] * u2[0] + u[1] * u2[1] + u[2] * u2[2];
-                    v.min(v2) * ((1.0 + cos) / 2.0).clamp(0.0, 1.0)
-                }
-            } else {
-                0.0
-            };
-            let v0 = v_in.min(v);
-            let v1 = v_out.min(v);
-            let d_acc = (v * v - v0 * v0) / (2.0 * a);
-            let d_dec = (v * v - v1 * v1) / (2.0 * a);
-            seg_t[i] = if d_acc + d_dec <= len {
-                (v - v0) / a + (v - v1) / a + (len - d_acc - d_dec) / v
-            } else {
-                let vp = ((2.0 * a * len + v0 * v0 + v1 * v1) / 2.0).sqrt();
-                if vp > v0.max(v1) {
-                    (vp - v0) / a + (vp - v1) / a
-                } else {
-                    2.0 * len / (v0 + v1).max(0.01)
-                }
-            };
-            v_in = v1;
+            if !stop {
+                let same_arc = self.segs[p.i].line == self.segs[c.i].line;
+                v2[k] = corner_speed2(p, c, same_arc, kin).min(p.v * p.v).min(c.v * c.v);
+            }
         }
+        for k in (0..blocks.len()).rev() {
+            v2[k] = v2[k].min(v2[k + 1] + 2.0 * blocks[k].a * blocks[k].len);
+        }
+        // Temps propre à chaque segment, G4 qui le précède compris.
+        let mut t = vec![0.0f64; n + 1];
+        for (k, b) in blocks.iter().enumerate() {
+            let reach = 2.0 * b.a * b.len;
+            v2[k + 1] = v2[k + 1].min(v2[k] + reach);
+            let top = b.v.min(((reach + v2[k] + v2[k + 1]) / 2.0).sqrt());
+            let ramps = (2.0 * top - v2[k].sqrt() - v2[k + 1].sqrt()) / b.a;
+            let cruise = b.len - (2.0 * top * top - v2[k] - v2[k + 1]) / (2.0 * b.a);
+            t[b.i] = f64::from(ramps + cruise.max(0.0) / top);
+        }
+        for &(i, s) in &self.dwells {
+            t[i.min(n)] += f64::from(s);
+        }
+        let mut left = 0.0;
         let mut out = vec![0.0f32; n + 1];
-        for i in (0..n).rev() {
-            out[i] = out[i + 1] + seg_t[i];
+        for i in (0..=n).rev() {
+            left += t[i];
+            out[i] = left as f32;
         }
         out
     }
@@ -176,6 +243,7 @@ pub fn parse(lines: &[String]) -> Toolpath {
 /// Comme `parse`, en partant de la position actuelle de la fraise (repère pièce).
 pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
     let mut segs = Vec::new();
+    let mut dwells = Vec::new();
     let mut t = Tracker::new(start.map(f64::from));
     // Étendue calculée seulement sur les axes déjà programmés : la position de départ
     // (fraise garée loin de la pièce) ne doit pas fausser le cadrage.
@@ -185,6 +253,9 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
 
     for (n, l) in lines.iter().enumerate() {
         let before = t.pos;
+        if let Some(s) = dwell(l) {
+            dwells.push((segs.len(), s));
+        }
         // G10/G28/G30/G53/G92 et G80 ne font pas de trajet pièce (voir `Tracker::step`).
         let Some(m) = t.step(l) else { continue };
         if (382..=385).contains(&m.motion) {
@@ -250,6 +321,7 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
     let mut tp = Toolpath {
         segs,
         cum,
+        dwells,
         ..Default::default()
     };
     if !tp.segs.is_empty() {
@@ -263,6 +335,14 @@ pub fn parse_from(lines: &[String], start: [f32; 3]) -> Toolpath {
         tp.max = max;
     }
     tp
+}
+
+/// Secondes d'une ligne `G4 P…`.
+fn dwell(line: &str) -> Option<f32> {
+    let w = words(line);
+    w.iter().find(|(c, v)| *c == b'G' && code(*v) == 40)?;
+    let s = w.iter().find(|(c, _)| *c == b'P')?.1 as f32;
+    (s > 0.0).then_some(s)
 }
 
 fn f3(p: [f64; 3]) -> [f32; 3] {
@@ -722,20 +802,68 @@ mod tests {
         assert_eq!(t.segs.last().map(|s| s.a), Some([10.0, 0.0, 5.0]));
     }
 
+    fn kin(rates: [f32; 3], accel: f32) -> Kinematics {
+        Kinematics {
+            rates,
+            accel: [accel; 3],
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn estimate_is_reasonable() {
         // 100 mm à 600 mm/min = 10 s, plus un peu d'accélération.
         let t = tp(&["G1X100F600"]);
-        let e = t.estimate(0, [3000.0; 3], [500.0; 3]);
+        let e = t.estimate(0, &kin([3000.0; 3], 500.0));
         assert!(e > 10.0 && e < 10.5, "{e}");
         // Rapide limité par l'axe le plus lent (Z à 600 mm/min : 30 mm = 3 s).
         let t = tp(&["G0Z-30"]);
-        let e = t.estimate(0, [3000.0, 3000.0, 600.0], [500.0; 3]);
+        let e = t.estimate(0, &kin([3000.0, 3000.0, 600.0], 500.0));
         assert!(e > 3.0 && e < 3.2, "{e}");
         // Aller-retour : arrêt complet au demi-tour.
         let t = tp(&["G1X10F6000", "X0"]);
-        let e = t.estimate(0, [6000.0; 3], [100.0; 3]);
+        let e = t.estimate(0, &kin([6000.0; 3], 100.0));
         assert!(e > 1.2, "{e}");
+    }
+
+    /// À 20 mm/s², GRBL s'arrête presque dans un angle droit : 100 côtés de 2 mm à F560 durent environ 56 s, pas 21 s.
+    #[test]
+    fn corners_slow_a_low_acceleration_machine() {
+        let mut l = vec!["G91".to_string(), "G1F560".to_string()];
+        for i in 0..100 {
+            l.push(if i % 2 == 0 { "X2" } else { "Y2" }.into());
+        }
+        let e = parse(&l).estimate(0, &Kinematics::default());
+        assert!(e > 52.0 && e < 60.0, "{e}");
+    }
+
+    /// Une ligne droite coupée en petits segments dure autant que d'un trait.
+    #[test]
+    fn a_split_line_takes_the_same_time() {
+        let mut l = vec!["G91".to_string(), "G1F1500".to_string()];
+        l.extend((0..200).map(|_| "X0.5".to_string()));
+        let split = parse(&l).estimate(0, &Kinematics::default());
+        let whole = tp(&["G1X100F1500"]).estimate(0, &Kinematics::default());
+        assert!((split - whole).abs() < 0.1, "{split} {whole}");
+    }
+
+    /// GRBL découpe un arc plus finement que l'affichage : un grand cercle se fait à l'avance programmée.
+    #[test]
+    fn a_wide_arc_keeps_its_feed() {
+        let e = tp(&["G2X0Y0I20F1000"]).estimate(0, &Kinematics::default());
+        let len = 2.0 * PI * 20.0;
+        let v = 1000.0 / 60.0;
+        assert!((e - (len / v + v / 20.0)).abs() < 0.2, "{e}");
+    }
+
+    #[test]
+    fn dwells_count_and_stop_the_bit() {
+        let kin = Kinematics::default();
+        let plain = tp(&["G1X50F600", "X100"]).estimate(0, &kin);
+        let t = tp(&["G4P2", "G1X50F600", "G4P3", "X100", "G4P1"]);
+        let e = t.estimate(0, &kin);
+        assert!((e - plain - 6.5).abs() < 0.05, "{e} {plain}");
+        assert_eq!(t.estimate(2, &kin), 1.0);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use slint::VecModel;
 
 use crate::actions::JogGuard;
-use crate::job::toolpath::{Renderer, Toolpath, View};
+use crate::job::toolpath::{Kinematics, Renderer, Toolpath, View};
 use crate::job::{gcode, history};
 use crate::leveling::heightmap;
 use crate::machine::grbl::Pos;
@@ -59,6 +59,9 @@ pub(super) struct App {
     job_running: bool,
     job_start: Option<Instant>,
     job_end: Option<Instant>,
+    /// Temps passé en pause ou en changement d'outil pendant l'usinage, et début de l'arrêt en cours.
+    job_held: Duration,
+    held_since: Option<Instant>,
     progress: (usize, usize),
     console: Rc<VecModel<ConsoleLine>>,
     settings: Settings,
@@ -78,9 +81,8 @@ pub(super) struct App {
     path_dirty: bool,
     path_fit: bool,
     path_last: (Option<usize>, Option<[f32; 3]>),
-    /// Vitesses max ($110-$112, mm/min) et accélérations ($120-$122, mm/s²) pour l'estimation.
-    rates: [f32; 3],
-    accel: [f32; 3],
+    /// Vitesses, accélérations et déviation lues avec `$$`, pour l'estimation de durée.
+    kin: Kinematics,
     /// Temps restant estimé depuis chaque segment du programme chargé.
     est: Vec<f32>,
     /// Résumé du fichier chargé (sans la durée) et ses bornes détaillées.
@@ -236,6 +238,8 @@ impl App {
             job_running: false,
             job_start: None,
             job_end: None,
+            job_held: Duration::ZERO,
+            held_since: None,
             progress: (0, 0),
             console,
             settings: Settings::load(),
@@ -255,9 +259,7 @@ impl App {
             exec_seg: 0,
             start_seg: 0,
             job_warning: String::new(),
-            // Vitesse max annoncée de la 4040-PRO MAX, en attendant `$110`-`$112`.
-            rates: [2000.0, 2000.0, 1000.0],
-            accel: [300.0, 300.0, 300.0],
+            kin: Kinematics::default(),
             est: Vec::new(),
             job_summary: String::new(),
             job_bounds: String::new(),
@@ -343,7 +345,7 @@ impl App {
         if let Some((p, l)) = &a.pending_resume {
             ui.set_message(publish::interrupted_msg(p, *l).into());
         }
-        apply_settings(ui, &a.settings);
+        apply_settings(ui, &a.settings, &a.kin);
         show_macros(ui, &a.macros);
     }
 }

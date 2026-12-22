@@ -474,11 +474,11 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 a,
                 [dx, dy, dz],
                 step,
-                capped_feed(dx, dy, dz, feed, a.rates),
+                capped_feed(dx, dy, dz, feed, a.kin.rates),
             )?);
         }
         Action::JogStart { dx, dy, dz, feed, hold } => {
-            let feed = capped_feed(dx, dy, dz, feed, a.rates);
+            let feed = capped_feed(dx, dy, dz, feed, a.kin.rates);
             let dist = cont_dist([dx, dy, dz], feed);
             send(&jog_line(a, [dx, dy, dz], dist, feed)?);
             if origin == Origin::Web {
@@ -771,7 +771,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 return Err(format!("Valeur hors limites ({} à {})", fmt_num(lo), fmt_num(hi)));
             }
             *a.settings.field_mut(field) = value;
-            apply_settings(ui, &a.settings);
+            apply_settings(ui, &a.settings, &a.kin);
             match a.settings.save() {
                 Ok(()) => set_msg(ui, "Réglage enregistré", false),
                 Err(e) => set_msg(ui, &format!("Réglage non enregistré : {e}"), true),

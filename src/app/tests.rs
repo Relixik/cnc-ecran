@@ -6,7 +6,7 @@ use slint::VecModel;
 
 use crate::actions::{self, Action, Goto};
 use crate::job::gcode::MachineMove;
-use crate::job::toolpath;
+use crate::job::toolpath::{self, Kinematics};
 
 use super::format::fmt_ago;
 use super::job::{
@@ -1490,7 +1490,7 @@ fn no_preview_while_the_machine_moves() {
 fn an_absurd_coordinate_does_not_crash_the_estimate() {
     let lines = vec!["G21G90".to_string(), "G1X100000000000000000000F100".to_string()];
     let tp = toolpath::parse_from(&lines, [0.0; 3]);
-    let detail = super::file_list::file_detail(Some(&(lines.len(), tp)), [1000.0; 3], [10.0; 3]);
+    let detail = super::file_list::file_detail(Some(&(lines.len(), tp)), &Kinematics::default());
     assert!(detail.ends_with("durée ≈ ?"), "{detail}");
 }
 
@@ -1815,4 +1815,30 @@ fn resume_at_takes_any_line() {
         load: a.load_id,
     };
     assert!(super::perform::perform(&ui, &mut a, r, Origin::Web).is_err());
+}
+
+/// The remaining time is corrected by the speed seen so far: a pause says nothing about the speed.
+#[test]
+fn a_pause_is_not_cutting_time() {
+    let mut a = homed_app("VZH", 3, [0.0; 3]);
+    let s = Duration::from_secs;
+    a.job_running = true;
+    a.state = "Run".into();
+    assert_eq!(super::events::cutting_time(&mut a, false, s(10)), s(10));
+    a.state = "Hold:0".into();
+    super::events::cutting_time(&mut a, false, s(10));
+    a.held_since = a.held_since.map(|t| t - s(60));
+    assert_eq!(
+        super::events::cutting_time(&mut a, false, s(70)).as_secs_f32().round(),
+        10.0
+    );
+    a.state = "Run".into();
+    assert_eq!(
+        super::events::cutting_time(&mut a, false, s(75)).as_secs_f32().round(),
+        15.0
+    );
+    assert!(a.held_since.is_none());
+    // A tool change: GRBL says Idle, the job waits.
+    super::events::cutting_time(&mut a, true, s(75));
+    assert!(a.held_since.is_some());
 }

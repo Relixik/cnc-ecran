@@ -65,11 +65,11 @@ const parseFile = (() => {
     waiting.get(e.data.id)?.(e.data);
     waiting.delete(e.data.id);
   };
-  return (url, { kind, start, withDuration, rates, accel } = {}) =>
+  return (url, { kind, start, withDuration, kin } = {}) =>
     new Promise((resolve) => {
       const id = ++next;
       waiting.set(id, resolve);
-      worker.postMessage({ id, kind, url, start, withDuration, rates, accel });
+      worker.postMessage({ id, kind, url, start, withDuration, kin });
     });
 })();
 
@@ -530,8 +530,17 @@ const SORTS = {
   duration: (a, b) => (b.duration ?? -1) - (a.duration ?? -1),
 };
 
-// The $110-$122 settings are part of the key: a duration computed with other settings is computed again.
-const metaKey = (root, rel, e) => `cnc-meta:${root}:${rel}:${e.size}:${e.modified}:${snap.rates}:${snap.accel}`;
+/** The GRBL settings a duration depends on; undefined before the first state: `gcode.js` has defaults. */
+const kinOf = (s) => (s ? { rates: s.rates, accel: s.accel, junction: s.junction } : undefined);
+const kinKey = (s) => `${s.rates}:${s.accel}:${s.junction}`;
+// These settings are part of the key: a duration computed with other settings is computed again. « 2 »: the model
+// changed, the durations kept by an older page are wrong and go away.
+const metaKey = (root, rel, e) => `cnc-meta2:${root}:${rel}:${e.size}:${e.modified}:${kinKey(snap)}`;
+try {
+  for (const k of Object.keys(localStorage)) if (k.startsWith("cnc-meta:")) localStorage.removeItem(k);
+} catch {
+  // No storage: nothing was kept.
+}
 function metaCached(root, rel, e) {
   try {
     return JSON.parse(store.get(metaKey(root, rel, e))) || {};
@@ -591,7 +600,7 @@ function fileBrowser(root) {
     try {
       for (let e; (e = st.entries.find((x) => !x.dir && x.dims === undefined)); ) {
         const rel = join(e.name);
-        const { ok, aborted, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { kind: "meta", withDuration: true, rates: snap?.rates, accel: snap?.accel });
+        const { ok, aborted, tp, duration } = await parseFile(`/api/files/download?${q(rel)}`, { kind: "meta", withDuration: true, kin: kinOf(snap) });
         // The other explorer took the worker's slot: this list resumes at its next display.
         if (aborted) return;
         const m = ok && tp.count ? { dims: [0, 1, 2].map((k) => tp.max[k] - tp.min[k]), duration } : { dims: null, duration: null };
@@ -771,7 +780,7 @@ function fileBrowser(root) {
       if (snap) reload();
     },
     onState(s) {
-      const machine = `${s.rates}:${s.accel}`;
+      const machine = kinKey(s);
       if (s.files_rev !== st.rev || machine !== st.machine) {
         st.rev = s.files_rev;
         st.machine = machine;
