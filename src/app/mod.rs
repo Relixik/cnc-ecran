@@ -10,7 +10,7 @@ use slint::VecModel;
 
 use crate::actions::JogGuard;
 use crate::job::toolpath::{Kinematics, Renderer, Toolpath, View};
-use crate::job::{gcode, history};
+use crate::job::{files, gcode, history};
 use crate::leveling::heightmap;
 use crate::machine::grbl::Pos;
 use crate::machine::link::Cmd;
@@ -54,7 +54,16 @@ pub(super) struct App {
     wco: Pos,
     state: String,
     ports: Vec<String>,
+    /// Dossiers G-code de l'écran, lus une fois (un test les remplace par un dossier temporaire).
+    roots: files::Roots,
     files: Vec<PathBuf>,
+    /// Onglet et sous-dossier (relatif, vide au premier niveau) que montre la page Fichiers.
+    files_root: i32,
+    files_sub: String,
+    /// `files_sub` choisi par `files::start_folder`, pas par l'utilisateur : recalculé à chaque relecture, il suit la clé USB.
+    files_auto: bool,
+    /// Fichier ou dossier à renommer ou à déplacer, retenu à l'ouverture de la fenêtre : la liste peut changer dessous.
+    files_target: Option<PathBuf>,
     job: Option<(String, Vec<String>)>,
     job_running: bool,
     job_start: Option<Instant>,
@@ -233,7 +242,12 @@ impl App {
             wco: Pos::default(),
             state: String::new(),
             ports: Vec::new(),
+            roots: files::Roots::from_env(),
             files: Vec::new(),
+            files_root: 0,
+            files_sub: String::new(),
+            files_auto: true,
+            files_target: None,
             job: None,
             job_running: false,
             job_start: None,

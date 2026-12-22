@@ -173,11 +173,13 @@ pub fn list(roots: &Roots, root: Root, rel: &str) -> Result<Vec<Entry>, String> 
     for e in rd.flatten() {
         let (p, Ok(m)) = (e.path(), e.metadata()) else { continue };
         let dir = m.is_dir();
-        if !dir && !is_gcode(&p) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        // Hidden folders are the system's (`.Trash-1000` on a USB key).
+        if (dir && name.starts_with('.')) || (!dir && !is_gcode(&p)) {
             continue;
         }
         out.push(Entry {
-            name: e.file_name().to_string_lossy().into_owned(),
+            name,
             dir,
             size: if dir { 0 } else { m.len() },
             modified: mtime(&m),
@@ -186,19 +188,119 @@ pub fn list(roots: &Roots, root: Root, rel: &str) -> Result<Vec<Entry>, String> 
     Ok(out)
 }
 
-pub fn mkdir(roots: &Roots, rel: &str) -> Result<(), String> {
-    let p = resolve(roots, Root::Gcodes, rel)?;
-    std::fs::create_dir(&p).map_err(|e| format!("Création impossible : {e}"))
+/// Every folder of `gcodes` as a relative path, sorted: the destinations of a move.
+pub fn folders(roots: &Roots) -> Vec<String> {
+    fn walk(dir: &Path, rel: &str, depth: u32, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            // `file_type` does not follow a symlink: no loop, nothing outside the root.
+            if name.starts_with('.') || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let path = join(rel, &name);
+            if depth > 0 {
+                walk(&e.path(), &path, depth - 1, out);
+            }
+            out.push(path);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&roots.gcodes, "", 8, &mut out);
+    out.sort_by_key(|p| p.to_lowercase());
+    out
 }
 
+/// Folder a tab opens on, the same for the screen and the web: on the USB key, the first one holding anything other than
+/// a single folder. A key is mounted at `/media/<name>` or lower; stopping at `/media` would cost one or two taps.
+/// Only a readable folder is entered: the web goes back here when a listing fails.
+pub fn start_folder(roots: &Roots, root: Root) -> String {
+    let mut rel = String::new();
+    if root != Root::Usb {
+        return rel;
+    }
+    let mut entries = list(roots, root, &rel).unwrap_or_default();
+    for _ in 0..3 {
+        let [only] = entries.as_slice() else { break };
+        let inner = join(&rel, &only.name);
+        let Some(e) = only.dir.then(|| list(roots, root, &inner).ok()).flatten() else {
+            break;
+        };
+        (rel, entries) = (inner, e);
+    }
+    rel
+}
+
+/// `name` inside the folder `rel` (`""` = top level).
+pub fn join(rel: &str, name: &str) -> String {
+    if rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel}/{name}")
+    }
+}
+
+/// The reverse of `join`: (folder, name), the folder `""` at the top level.
+pub fn split(rel: &str) -> (&str, &str) {
+    rel.rsplit_once('/').unwrap_or(("", rel))
+}
+
+/// Refuses a name the user typed that the CB1, or Windows when the file is taken back, could not hold. A leading dot
+/// would hide the folder from the list.
+fn check_name(rel: &str) -> Result<(), String> {
+    let name = rel.rsplit('/').next().unwrap_or_default();
+    if name.trim().is_empty() {
+        return Err("Donne un nom".into());
+    }
+    if name.starts_with('.')
+        || name.ends_with(['.', ' '])
+        || name.contains(['\\', ':', '*', '?', '"', '<', '>', '|'])
+        || name.contains(char::is_control)
+    {
+        return Err(format!(
+            "Nom refusé : « {name} » (pas de point au début, ni de point ou d'espace à la fin, ni \\ / : * ? \" < > |)"
+        ));
+    }
+    Ok(())
+}
+
+/// Creates the folder `name` inside the folder `rel`.
+pub fn mkdir(roots: &Roots, rel: &str, name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.contains('/') {
+        return Err("Nom refusé : pas de « / » dans un nom de dossier".into());
+    }
+    check_name(name)?;
+    let p = resolve(roots, Root::Gcodes, &join(rel, name))?;
+    if p.exists() {
+        return Err(format!("« {name} » existe déjà"));
+    }
+    std::fs::create_dir(&p).map_err(|e| format!("Création du dossier impossible : {e}"))
+}
+
+/// Renames, or moves when `to` is in another folder. A move keeps the name, which nobody typed: it is not checked; a
+/// rename stays in its folder.
 pub fn rename(roots: &Roots, from: &str, to: &str, busy: Option<&Path>) -> Result<(), String> {
+    let ((from_dir, from_name), (to_dir, to_name)) = (split(from), split(to));
+    if from_name != to_name {
+        if from_dir != to_dir {
+            return Err("Nom refusé : pas de « / » dans un nom".into());
+        }
+        check_name(to)?;
+    }
     let (src, dst) = (resolve(roots, Root::Gcodes, from)?, resolve(roots, Root::Gcodes, to)?);
     not_busy(&src, busy)?;
+    if dst == src {
+        return Ok(());
+    }
     if !src.is_dir() && !is_gcode(&dst) {
         return Err("Extension G-code attendue (.nc, .gcode, .ngc, .tap, .gc, .cnc)".into());
     }
+    if dst.starts_with(&src) {
+        return Err("Un dossier ne peut pas aller dans lui-même".into());
+    }
     if dst.exists() {
-        return Err("Ce nom existe déjà".into());
+        return Err("Ce nom existe déjà dans ce dossier".into());
     }
     std::fs::rename(&src, &dst).map_err(|e| format!("Renommage impossible : {e}"))
 }
@@ -285,11 +387,7 @@ pub fn copy_usb(roots: &Roots, rel_usb: &str, rel_dir: &str) -> Result<(), Strin
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let rel = if rel_dir.is_empty() {
-        name
-    } else {
-        format!("{rel_dir}/{name}")
-    };
+    let rel = join(rel_dir, &name);
     let mut f = std::fs::File::open(&src).map_err(|e| format!("Lecture impossible : {e}"))?;
     upload(roots, &rel, &mut f, false, None)
 }
@@ -343,13 +441,89 @@ mod tests {
     #[test]
     fn upload_then_list() {
         let r = roots("upload");
-        mkdir(&r, "a").unwrap();
+        mkdir(&r, "", "a").unwrap();
         upload(&r, "a/b.nc", &mut "G0 X1".as_bytes(), false, None).unwrap();
         let list = list(&r, Root::Gcodes, "a").unwrap();
         let e = list.iter().find(|e| e.name == "b.nc").unwrap();
         assert_eq!(e.size, 5);
         assert!(!e.dir);
         assert!(no_part(&r.gcodes.join("a")));
+    }
+
+    #[test]
+    fn mkdir_names_what_it_refuses() {
+        let r = roots("mkdir");
+        mkdir(&r, "", " Boîtes 2026 ").unwrap();
+        mkdir(&r, "Boîtes 2026", "fond").unwrap();
+        assert!(r.gcodes.join("Boîtes 2026/fond").is_dir());
+        assert!(mkdir(&r, "", "Boîtes 2026").unwrap_err().contains("existe déjà"));
+        assert_eq!(mkdir(&r, "", "  ").unwrap_err(), "Donne un nom");
+        for bad in ["a/b", ".cache", "..", "a:b", "quoi ?", "a."] {
+            assert!(mkdir(&r, "", bad).unwrap_err().starts_with("Nom refusé"), "{bad}");
+        }
+        // Windows drops a trailing dot or space: the folder would change name on the PC.
+        assert!(
+            rename(&r, "Boîtes 2026", "fin ", None)
+                .unwrap_err()
+                .starts_with("Nom refusé")
+        );
+        assert_eq!(folders(&r), ["Boîtes 2026", "Boîtes 2026/fond"]);
+    }
+
+    #[test]
+    fn rename_moves_between_folders() {
+        let r = roots("move");
+        mkdir(&r, "", "a").unwrap();
+        mkdir(&r, "a", "b").unwrap();
+        upload(&r, "x.nc", &mut "G0".as_bytes(), false, None).unwrap();
+        rename(&r, "x.nc", "a/b/x.nc", None).unwrap();
+        assert!(r.gcodes.join("a/b/x.nc").is_file() && !r.gcodes.join("x.nc").exists());
+        assert!(rename(&r, "a", "a/b/a", None).unwrap_err().contains("lui-même"));
+        let busy = r.gcodes.join("a/b/x.nc");
+        assert!(rename(&r, "a/b", "b", Some(&busy)).is_err());
+        rename(&r, "a/b", "b", None).unwrap();
+        assert_eq!(folders(&r), ["a", "b"]);
+    }
+
+    /// A new name with a folder in front is refused. The same name in another folder is a move, which the server cannot
+    /// tell from a typed « a/x »: the web's Renommer… refuses a « / » itself.
+    #[test]
+    fn rename_does_not_move() {
+        let r = roots("rename-slash");
+        mkdir(&r, "", "a").unwrap();
+        upload(&r, "x.nc", &mut "G0".as_bytes(), false, None).unwrap();
+        assert!(
+            rename(&r, "x.nc", "a/y.nc", None)
+                .unwrap_err()
+                .starts_with("Nom refusé")
+        );
+        assert!(r.gcodes.join("x.nc").is_file() && !r.gcodes.join("a/y.nc").exists());
+    }
+
+    /// Renommer… opened then confirmed unchanged: nothing to do, not « existe déjà ».
+    #[test]
+    fn rename_to_itself_does_nothing() {
+        let r = roots("same");
+        upload(&r, "x.nc", &mut "G0".as_bytes(), false, None).unwrap();
+        mkdir(&r, "", "a").unwrap();
+        rename(&r, "x.nc", "x.nc", None).unwrap();
+        rename(&r, "a", "a", None).unwrap();
+        assert!(r.gcodes.join("x.nc").is_file() && r.gcodes.join("a").is_dir());
+    }
+
+    /// A name the upload let in (here from a Mac) still moves: only a name the user types is checked.
+    #[test]
+    fn move_keeps_a_name_nobody_typed() {
+        let r = roots("move-name");
+        mkdir(&r, "", "a").unwrap();
+        upload(&r, ".essai.nc", &mut "G0".as_bytes(), false, None).unwrap();
+        rename(&r, ".essai.nc", "a/.essai.nc", None).unwrap();
+        assert!(r.gcodes.join("a/.essai.nc").is_file());
+        assert!(
+            rename(&r, "a/.essai.nc", "a/.autre.nc", None)
+                .unwrap_err()
+                .starts_with("Nom refusé")
+        );
     }
 
     #[test]
@@ -466,7 +640,7 @@ mod tests {
         let r = roots("hide");
         std::fs::write(r.gcodes.join("notes.pdf"), "x").unwrap();
         std::fs::write(r.gcodes.join("ok.NC"), "G0").unwrap();
-        mkdir(&r, "dossier").unwrap();
+        mkdir(&r, "", "dossier").unwrap();
         let names: Vec<String> = list(&r, Root::Gcodes, "")
             .unwrap()
             .into_iter()

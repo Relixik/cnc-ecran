@@ -146,6 +146,42 @@ fn upload_list_load_and_traversal() {
     assert_eq!(path, dir.join("a.nc").canonicalize().unwrap());
 }
 
+/// The web opens the USB tab where the screen does: past the folders that each hold a single folder.
+#[test]
+fn usb_listing_names_the_start_folder() {
+    let dir = std::env::temp_dir().join(format!("cnc-web-usb-start-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("media/cnc/CLE")).unwrap();
+    std::fs::create_dir_all(dir.join("gcodes")).unwrap();
+    std::fs::write(dir.join("media/cnc/CLE/a.nc"), "G0 X1").unwrap();
+    let (tx, _rx) = mpsc::channel::<WebReq>();
+    let roots = Roots {
+        gcodes: dir.join("gcodes"),
+        usb: Some(dir.join("media")),
+    };
+    let port = start("127.0.0.1:0", SharedRef::default(), tx, roots, dir.join("config")).unwrap();
+    let r = request(port, "GET", "/api/files?root=usb&path=", "");
+    assert!(r.contains("\"start\":\"cnc/CLE\""), "{r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn folders_are_created_listed_and_filled() {
+    let (port, dir, _seen, _) = server_with(Ok(()), "folders");
+    let mkdir = |body: &str| request(port, "POST", "/api/files/mkdir", body);
+    assert!(mkdir(r#"{"path":"","name":"a"}"#).starts_with("HTTP/1.1 200"));
+    assert!(mkdir(r#"{"path":"a","name":"b"}"#).starts_with("HTTP/1.1 200"));
+    let r = mkdir(r#"{"path":"","name":"a"}"#);
+    assert!(r.starts_with("HTTP/1.1 409") && r.contains("existe déjà"), "{r}");
+    assert!(mkdir(r#"{"path":"..","name":"x"}"#).starts_with("HTTP/1.1 409"));
+    let r = request(port, "GET", "/api/files/folders", "");
+    assert!(r.contains(r#""folders":["a","a/b"]"#), "{r}");
+    request(port, "PUT", "/api/files/upload?path=x.nc", "G0 X1");
+    let r = request(port, "POST", "/api/files/rename", r#"{"from":"x.nc","to":"a/b/x.nc"}"#);
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert!(dir.join("a/b/x.nc").is_file());
+}
+
 /// Loading a big file takes the UI thread seconds (1.5 million lines: 2.2 s on a PC, more on the CB1): the page must
 /// get the result, not a timeout, or « Recharger et reprendre » loses its resume line.
 #[test]

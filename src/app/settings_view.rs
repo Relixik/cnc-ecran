@@ -8,6 +8,10 @@ use crate::job::toolpath::Kinematics;
 use crate::settings::{self, Settings, fmt_num};
 use crate::{AppWindow, FileEntry};
 
+/// Cibles du pavé de la page Fichiers : des noms, saisis au clavier complet.
+pub(super) const NEW_FOLDER: i32 = 60;
+pub(super) const RENAME: i32 = 61;
+
 pub(super) fn setting_field(target: i32) -> Option<SettingField> {
     Some(match target {
         1 => SettingField::Plate,
@@ -61,6 +65,8 @@ pub(super) fn edit_base_title(target: i32) -> &'static str {
         20 => "Commande G-code à envoyer",
         40 => "Pas de déplacement X / Y (mm, de 0.001 à 400)",
         41 => "Pas de déplacement Z (mm, de 0.001 à 400)",
+        NEW_FOLDER => "Nom du nouveau dossier",
+        RENAME => "Nouveau nom",
         _ => "",
     }
 }
@@ -146,7 +152,7 @@ pub(super) fn settings_rows(map: &std::collections::BTreeMap<u32, String>) -> Mo
         .map(|(n, v)| FileEntry {
             name: format!("${n} = {v}").into(),
             info: grbl_setting_label(*n).into(),
-            badge: "".into(),
+            ..Default::default()
         })
         .collect();
     ModelRc::new(VecModel::from(rows))

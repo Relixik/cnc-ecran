@@ -9,7 +9,8 @@ import { FileEntry } from "../types.slint";
 export component FilesPage inherits VerticalLayout {
     in property <bool> usb-available;
     in-out property <int> files-root;
-    in property <string> files-dir;
+    // Sous-dossier affiché (« boites/fond »), vide au premier niveau
+    in property <string> files-folder;
     in-out property <int> files-sort;
     in property <[FileEntry]> files;
     in-out property <int> selected-file;
@@ -22,11 +23,23 @@ export component FilesPage inherits VerticalLayout {
     callback select-file(int);
     callback load-file(int);
     callback delete-file(int);
+    callback folder-up();
+    callback choose-move(int);
+    callback edit(int);
+
+    property <bool> chosen: root.selected-file >= 0;
+    property <bool> folder-chosen: root.chosen && root.files[root.selected-file].dir;
+    // Programme chargé ou dossier qui le contient : grisés comme sur le web, avant toute saisie au clavier.
+    property <bool> chosen-busy: root.chosen && root.files[root.selected-file].busy;
 
     padding: Space.md;
     Panel {
         title: "Fichiers";
         icon: Icons.files;
+        // La clé USB est en lecture seule.
+        action-text: root.files-root == 0 ? "Nouveau dossier…" : "";
+        action-icon: Icons.folder-add;
+        action => { root.edit(60); }
         VerticalLayout {
             padding: Space.md;
             spacing: Space.md;
@@ -49,7 +62,7 @@ export component FilesPage inherits VerticalLayout {
                     picked(i) => { root.files-root = i == 1 ? 2 : 0; root.refresh-files(); }
                 }
                 // Le chemin ne décrit pas l'historique.
-                Caption { text: root.files-root == 2 ? "" : root.files-dir; overflow: elide; wrap: no-wrap; }
+                Caption { text: root.files-root == 2 ? "" : (root.files-root == 1 ? "Clé USB" : "gcodes") + (root.files-folder == "" ? "" : "/" + root.files-folder); overflow: elide; wrap: no-wrap; }
                 Segmented {
                     width: Space.seg-sort;
                     values: ["Date", "Nom"];
@@ -62,37 +75,63 @@ export component FilesPage inherits VerticalLayout {
             }
             HorizontalLayout {
                 spacing: Space.md;
-                ListView {
-                    for f[i] in root.files: SelectRow {
+                VerticalLayout {
+                    spacing: Space.xxs;
+                    if root.files-folder != "": SelectRow {
+                        vertical-stretch: 0;
                         height: Space.target;
-                        selected: i == root.selected-file;
-                        clicked => {
-                            root.selected-file = i;
-                            root.delete-armed = false;
-                            root.select-file(i);
-                        }
-                        Rectangle {
-                            y: parent.height - 1px;
-                            height: 1px;
-                            background: Pal.line;
-                        }
+                        clicked => { root.folder-up(); }
                         HorizontalLayout {
                             padding-left: Space.lg;
-                            padding-right: Space.xl;
                             spacing: Space.lg;
                             VerticalLayout {
                                 alignment: center;
-                                Icon { commands: Icons.file; s: Space.icon-lg; fill: i == root.selected-file ? Pal.text : Pal.dim; }
+                                Icon { commands: Icons.up; s: Space.icon-lg; fill: Pal.dim; }
                             }
-                            VerticalLayout {
-                                alignment: center;
-                                spacing: Space.xxs;
-                                Text { text: f.name; color: Pal.text; font-size: Type.button-lg; overflow: elide; }
-                                Text { text: f.info; color: Pal.dim; font-size: Type.label; overflow: elide; }
+                            Text { text: "Dossier parent"; color: Pal.text; font-size: Type.button-lg; vertical-alignment: center; }
+                        }
+                    }
+                    ListView {
+                        for f[i] in root.files: SelectRow {
+                            height: Space.target;
+                            selected: i == root.selected-file;
+                            clicked => {
+                                // Un second appui sur un dossier choisi l'ouvre.
+                                if (f.dir && i == root.selected-file) {
+                                    root.load-file(i);
+                                    return;
+                                }
+                                root.selected-file = i;
+                                root.delete-armed = false;
+                                root.select-file(i);
                             }
-                            if f.badge != "": VerticalLayout {
-                                alignment: center;
-                                Badge { text: f.badge; c: f.badge == "chargé" ? Pal.text : Pal.warning-text; }
+                            Rectangle {
+                                y: parent.height - 1px;
+                                height: 1px;
+                                background: Pal.line;
+                            }
+                            HorizontalLayout {
+                                padding-left: Space.lg;
+                                padding-right: Space.xl;
+                                spacing: Space.lg;
+                                VerticalLayout {
+                                    alignment: center;
+                                    Icon { commands: f.dir ? Icons.files : Icons.file; s: Space.icon-lg; fill: i == root.selected-file ? Pal.text : Pal.dim; }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    spacing: Space.xxs;
+                                    Text { text: f.name; color: Pal.text; font-size: Type.button-lg; overflow: elide; }
+                                    Text { text: f.info; color: Pal.dim; font-size: Type.label; overflow: elide; }
+                                }
+                                if f.badge != "": VerticalLayout {
+                                    alignment: center;
+                                    Badge { text: f.badge; c: f.badge == "chargé" ? Pal.text : Pal.warning-text; }
+                                }
+                                if f.dir: VerticalLayout {
+                                    alignment: center;
+                                    Icon { commands: Icons.chevron; s: Space.icon-lg; fill: Pal.dim; }
+                                }
                             }
                         }
                     }
@@ -106,8 +145,9 @@ export component FilesPage inherits VerticalLayout {
                         border-radius: Space.radius;
                         background: Pal.path-bg;
                         clip: true;
-                        if root.selected-file >= 0: Image { width: parent.width; height: parent.height; source: root.preview-image; image-fit: contain; }
-                        if root.selected-file < 0: Text {
+                        if root.chosen && !root.folder-chosen: Image { width: parent.width; height: parent.height; source: root.preview-image; image-fit: contain; }
+                        if root.folder-chosen: Icon { commands: Icons.files; s: Space.axis-plate; fill: Pal.dim; }
+                        if !root.chosen: Text {
                             width: parent.width - 2 * Space.lg;
                             text: root.files.length == 0 ? "" : root.files-root == 2 ? "Choisis un usinage dans la liste pour voir son parcours." : "Choisis un fichier dans la liste pour voir son parcours.";
                             color: Pal.dim;
@@ -118,10 +158,17 @@ export component FilesPage inherits VerticalLayout {
                     }
                     if root.selected-file >= 0: Text { text: root.selected-detail; color: Pal.text; font-size: Type.body; wrap: word-wrap; }
                     Rectangle { }
+                    // Grisés, jamais masqués : l'aperçu ne saute pas au choix d'un fichier ; la clé USB est en lecture seule.
+                    if root.files-root != 2: HorizontalLayout {
+                        height: Space.target-min;
+                        spacing: Space.md;
+                        Btn { text: "Renommer…"; icon: Icons.edit; enabled: root.chosen && root.files-root == 0 && !root.chosen-busy; clicked => { root.edit(61); } }
+                        Btn { text: "Déplacer…"; icon: Icons.folder-move; enabled: root.chosen && root.files-root == 0 && !root.chosen-busy; clicked => { root.choose-move(root.selected-file); } }
+                    }
                 }
             }
             if root.files.length == 0: Hint {
-                text: root.files-root == 2 ? "Aucun usinage enregistré." : "Aucun fichier G-code (.nc, .gcode, .ngc, .tap) dans ce dossier.";
+                text: root.files-root == 2 ? "Aucun usinage enregistré." : "Dossier vide : aucun fichier G-code (.nc, .gcode, .ngc, .tap).";
                 horizontal-alignment: center;
             }
             HorizontalLayout {
@@ -129,11 +176,11 @@ export component FilesPage inherits VerticalLayout {
                 spacing: Space.md;
                 Btn {
                     text: root.selected-file < 0 ? (root.files-root == 2 ? "Recharger" : "Charger")
-                        : (root.files-root == 2 ? "Recharger " : "Charger ") + root.files[root.selected-file].name;
-                    icon: Icons.job;
+                        : (root.folder-chosen ? "Ouvrir " : root.files-root == 2 ? "Recharger " : "Charger ") + root.files[root.selected-file].name;
+                    icon: root.folder-chosen ? Icons.files : Icons.job;
                     big: true;
                     role: BtnRole.primary;
-                    enabled: root.selected-file >= 0 && !root.job-running;
+                    enabled: root.chosen && (root.folder-chosen || !root.job-running);
                     clicked => {
                         root.load-file(root.selected-file);
                     }
@@ -142,10 +189,10 @@ export component FilesPage inherits VerticalLayout {
                 if root.files-root != 2: ArmedBtn {
                     width: Space.side-col;
                     label: "Supprimer";
-                    armed-text: "Confirmer la suppression";
+                    armed-text: root.folder-chosen ? "Supprimer tout le dossier" : "Confirmer la suppression";
                     icon: Icons.delete;
                     armed <=> root.delete-armed;
-                    enabled: root.files-root == 0 && root.selected-file >= 0;
+                    enabled: root.files-root == 0 && root.selected-file >= 0 && !root.chosen-busy;
                     confirmed => { root.delete-file(root.selected-file); }
                 }
             }

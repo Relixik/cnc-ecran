@@ -1842,3 +1842,234 @@ fn a_pause_is_not_cutting_time() {
     super::events::cutting_time(&mut a, true, s(75));
     assert!(a.held_since.is_some());
 }
+
+/// Names are typed on the full keyboard: an upper-case C is a letter, not the Clear key.
+#[test]
+fn a_folder_name_takes_every_letter() {
+    let ui = crate::testutil::window();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let app = Rc::new(std::cell::RefCell::new(App::new(tx, Rc::new(VecModel::default()))));
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    ui.invoke_edit(super::settings_view::NEW_FOLDER);
+    assert!(ui.get_keypad_text() && ui.get_keypad_open());
+    for k in ["B", "C", "␣", "2"] {
+        ui.invoke_keypad_key(k.into());
+    }
+    assert_eq!(ui.get_keypad_value(), "BC 2");
+    ui.invoke_keypad_key("⌧".into());
+    assert_eq!(ui.get_keypad_value(), "");
+    // Refused: the keyboard stays open on the name.
+    ui.invoke_keypad_ok();
+    assert!(ui.get_keypad_open() && ui.get_message_error());
+}
+
+/// The extension is put back on a typed name, unless the name already ends with a G-code one.
+#[test]
+fn a_rename_keeps_a_typed_gcode_extension() {
+    use super::callbacks::with_extension;
+    let src = std::path::Path::new("a.nc");
+    assert_eq!(with_extension("piece", src), "piece.nc");
+    assert_eq!(with_extension("piece.gcode", src), "piece.gcode");
+    assert_eq!(with_extension("v1.2", src), "v1.2.nc");
+    // The proposed name, validated unchanged, gives the file its own name back.
+    let double = std::path::Path::new("piece.nc.gcode");
+    assert_eq!(with_extension("piece.nc", double), "piece.nc.gcode");
+    assert_eq!(with_extension("autre.nc", double), "autre.nc");
+}
+
+/// The detail of a folder names everything its deletion would remove, not only what the list shows.
+#[test]
+fn folder_detail_counts_what_delete_removes() {
+    let dir = std::env::temp_dir().join(format!("cnc-folder-detail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".cache")).unwrap();
+    std::fs::write(dir.join("piece.stl"), "").unwrap();
+    std::fs::write(dir.join("plan.pdf"), "").unwrap();
+    assert_eq!(super::file_list::folder_detail(&dir), "Dossier : 3 autres éléments");
+    std::fs::create_dir(dir.join("sous")).unwrap();
+    std::fs::write(dir.join("x.nc"), "").unwrap();
+    assert_eq!(
+        super::file_list::folder_detail(&dir),
+        "Dossier : 1 dossier, 1 fichier, 3 autres éléments"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Fresh `gcodes` tree with `a/b/x.nc`, `c/` and `y.nc`, wired to a window.
+fn files_window(name: &str) -> (crate::AppWindow, super::AppRef, PathBuf) {
+    let ui = crate::testutil::window();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let dir = std::env::temp_dir().join(format!("cnc-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a/b")).unwrap();
+    std::fs::create_dir_all(dir.join("c")).unwrap();
+    std::fs::write(dir.join("a/b/x.nc"), "G0 X1\n").unwrap();
+    std::fs::write(dir.join("y.nc"), "G0 X1\n").unwrap();
+    let app = Rc::new(std::cell::RefCell::new(App::new(tx, Rc::new(VecModel::default()))));
+    app.borrow_mut().roots = crate::job::files::Roots {
+        gcodes: dir.clone(),
+        usb: None,
+    };
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    // By name: folders created in the same second have no date order.
+    ui.set_files_sort(1);
+    super::file_list::refresh_files(&ui, &mut app.borrow_mut());
+    (ui, app, dir)
+}
+
+/// Same destinations as the web's Déplacer… (`web/app.js` `move`): neither the folder the entry is in, nor the folder
+/// itself or its content.
+#[test]
+fn move_offers_every_other_folder() {
+    use slint::Model;
+    let (ui, _app, dir) = files_window("move-dest");
+    let offered = |ui: &crate::AppWindow| {
+        let m = ui.get_move_folders();
+        (0..m.row_count())
+            .filter_map(|i| m.row_data(i))
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+    };
+    // Rows: a, c, y.nc.
+    ui.invoke_choose_move(0);
+    assert_eq!(offered(&ui), ["c"]);
+    ui.invoke_choose_move(2);
+    assert_eq!(offered(&ui), ["a", "a/b", "c"]);
+    ui.invoke_load_file(0);
+    ui.invoke_choose_move(0);
+    assert_eq!(offered(&ui), ["", "c"]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file renamed from the screen stays in its folder and keeps its extension; a move puts it in the chosen folder.
+#[test]
+fn rename_and_move_from_the_screen() {
+    let (ui, _app, dir) = files_window("rename-move");
+    // Rows: a, c, y.nc; then b; then x.nc.
+    ui.invoke_load_file(0);
+    ui.invoke_load_file(0);
+    ui.set_selected_file(0);
+    ui.invoke_edit(super::settings_view::RENAME);
+    assert_eq!(ui.get_keypad_value(), "x");
+    ui.invoke_keypad_key("⌧".into());
+    ui.invoke_keypad_ok();
+    assert_eq!(ui.get_message(), "Donne un nom");
+    for k in ["x", "2"] {
+        ui.invoke_keypad_key(k.into());
+    }
+    ui.invoke_keypad_ok();
+    assert!(dir.join("a/b/x2.nc").is_file(), "{}", ui.get_message());
+    ui.invoke_choose_move(0);
+    ui.invoke_move_to("c".into());
+    assert!(dir.join("c/x2.nc").is_file(), "{}", ui.get_message());
+    assert!(!dir.join("a/b/x2.nc").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The loaded file and the folders holding it are marked busy, as the web greys their Renommer, Déplacer, Supprimer.
+#[test]
+fn the_loaded_file_and_its_folders_are_busy() {
+    use slint::Model;
+    let (ui, app, dir) = files_window("busy-rows");
+    app.borrow_mut().job_path = Some(dir.join("a/b/x.nc").canonicalize().unwrap());
+    super::file_list::refresh_files(&ui, &mut app.borrow_mut());
+    let busy = |ui: &crate::AppWindow| {
+        let f = ui.get_files();
+        (0..f.row_count())
+            .filter_map(|i| f.row_data(i))
+            .map(|f| f.busy)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(busy(&ui), [true, false, false]);
+    ui.invoke_load_file(0);
+    ui.invoke_load_file(0);
+    assert_eq!(busy(&ui), [true]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A key pulled out then plugged back opens on its files again, not on `/media`; a folder the user went up to stays.
+#[test]
+fn the_usb_tab_reopens_on_the_key() {
+    use slint::Model;
+    let ui = crate::testutil::window();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let dir = std::env::temp_dir().join(format!("cnc-usb-replug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = dir.join("media/cnc/CLE");
+    std::fs::create_dir_all(&key).unwrap();
+    std::fs::write(key.join("k.nc"), "G0 X1\n").unwrap();
+    let app = Rc::new(std::cell::RefCell::new(App::new(tx, Rc::new(VecModel::default()))));
+    app.borrow_mut().roots = crate::job::files::Roots {
+        gcodes: dir.join("gcodes"),
+        usb: Some(dir.join("media")),
+    };
+    std::fs::create_dir_all(dir.join("gcodes")).unwrap();
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    let shown = |ui: &crate::AppWindow| {
+        let files = ui.get_files();
+        (
+            ui.get_files_folder().to_string(),
+            (0..files.row_count())
+                .filter_map(|i| files.row_data(i))
+                .map(|f| f.name.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let refresh = |ui: &crate::AppWindow| super::file_list::refresh_files(ui, &mut app.borrow_mut());
+    ui.set_files_root(1);
+    refresh(&ui);
+    assert_eq!(shown(&ui), ("cnc/CLE".into(), vec!["k.nc".into()]));
+    std::fs::remove_dir_all(&key).unwrap();
+    refresh(&ui);
+    assert_eq!(shown(&ui), ("cnc".into(), vec![]));
+    std::fs::create_dir_all(&key).unwrap();
+    std::fs::write(key.join("k.nc"), "G0 X1\n").unwrap();
+    refresh(&ui);
+    assert_eq!(shown(&ui), ("cnc/CLE".into(), vec!["k.nc".into()]));
+    ui.invoke_folder_up();
+    refresh(&ui);
+    assert_eq!(shown(&ui), ("cnc".into(), vec!["CLE".into()]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// One folder at a time: a tap enters a folder, the arrow goes back up, and a folder deleted meanwhile (from the web)
+/// brings the list back to the top level.
+#[test]
+fn the_files_page_walks_folders() {
+    let ui = crate::testutil::window();
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let dir = std::env::temp_dir().join(format!("cnc-walk-folders-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a/b")).unwrap();
+    std::fs::write(dir.join("a/x.nc"), "G0 X1\n").unwrap();
+    std::fs::write(dir.join("y.nc"), "G0 X1\n").unwrap();
+    let app = Rc::new(std::cell::RefCell::new(App::new(tx, Rc::new(VecModel::default()))));
+    app.borrow_mut().roots = crate::job::files::Roots {
+        gcodes: dir.clone(),
+        usb: None,
+    };
+    let _refresh_ports = super::callbacks::wire(&ui, &app);
+    let shown = |ui: &crate::AppWindow| {
+        use slint::Model;
+        let files = ui.get_files();
+        (
+            ui.get_files_folder().to_string(),
+            (0..files.row_count())
+                .filter_map(|i| files.row_data(i))
+                .map(|f| f.name.to_string())
+                .collect::<Vec<_>>(),
+        )
+    };
+    super::file_list::refresh_files(&ui, &mut app.borrow_mut());
+    assert_eq!(shown(&ui), ("".into(), vec!["a".into(), "y.nc".into()]));
+    ui.invoke_load_file(0);
+    assert_eq!(shown(&ui), ("a".into(), vec!["b".into(), "x.nc".into()]));
+    ui.invoke_load_file(0);
+    assert_eq!(shown(&ui), ("a/b".into(), vec![]));
+    ui.invoke_folder_up();
+    assert_eq!(shown(&ui).0, "a");
+    std::fs::remove_dir_all(dir.join("a")).unwrap();
+    super::file_list::refresh_files(&ui, &mut app.borrow_mut());
+    assert_eq!(shown(&ui), ("".into(), vec!["y.nc".into()]));
+    let _ = std::fs::remove_dir_all(dir);
+}

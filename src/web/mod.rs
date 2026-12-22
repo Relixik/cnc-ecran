@@ -335,6 +335,9 @@ struct FileReq {
     root: Option<Root>,
     #[serde(default)]
     path: String,
+    /// Folder to create inside `path`.
+    #[serde(default)]
+    name: String,
     #[serde(default)]
     from: String,
     #[serde(default)]
@@ -366,14 +369,18 @@ fn files_route(mut req: Request, ctx: &Arc<Ctx>, path: &str, url: &str) {
             Ok(entries) => {
                 let usb = ctx.roots.usb.as_ref().is_some_and(|u| u.is_dir());
                 let dir = files::folder(&ctx.roots, root, &rel).ok();
+                let start = files::start_folder(&ctx.roots, root);
                 send_json(
                     req,
                     200,
-                    serde_json::json!({ "entries": entries, "usb": usb, "dir": dir }),
+                    serde_json::json!({ "entries": entries, "usb": usb, "dir": dir, "start": start }),
                 );
             }
             Err(e) => send_error(req, 400, &e),
         },
+        (Method::Get, "/api/files/folders") => {
+            send_json(req, 200, serde_json::json!({ "folders": files::folders(&ctx.roots) }));
+        }
         (Method::Get, "/api/files/download") => match files::resolve(&ctx.roots, root, &rel) {
             Ok(p) => match std::fs::File::open(&p) {
                 Ok(f) => {
@@ -408,7 +415,7 @@ fn files_route(mut req: Request, ctx: &Arc<Ctx>, path: &str, url: &str) {
             };
             let root = f.root.unwrap_or(Root::Gcodes);
             match path {
-                "/api/files/mkdir" => done(req, files::mkdir(&ctx.roots, &f.path)),
+                "/api/files/mkdir" => done(req, files::mkdir(&ctx.roots, &f.path, &f.name)),
                 "/api/files/rename" => done(req, files::rename(&ctx.roots, &f.from, &f.to, busy)),
                 "/api/files/delete" => done(req, files::delete(&ctx.roots, root, &f.path, busy)),
                 "/api/files/copy" => done(req, files::copy_usb(&ctx.roots, &f.from, &f.to)),

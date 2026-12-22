@@ -40,11 +40,19 @@ fn base(ui: &AppWindow) {
         name: n.into(),
         info: "12 ko  ·  modifié il y a 3 h".into(),
         badge: b.into(),
+        busy: b == "chargé",
+        ..Default::default()
     });
-    ui.set_files(ModelRc::new(VecModel::from(files.to_vec())));
+    let folder = FileEntry {
+        name: "Boîtes".into(),
+        info: "dossier".into(),
+        dir: true,
+        ..Default::default()
+    };
+    let files: Vec<FileEntry> = std::iter::once(folder).chain(files).collect();
+    ui.set_files(ModelRc::new(VecModel::from(files)));
     let ports: Vec<SharedString> = vec!["/dev/ttyUSB0".into(), "Simulateur".into()];
     ui.set_ports(ModelRc::new(VecModel::from(ports)));
-    ui.set_files_dir("/home/cnc/gcodes".into());
 }
 
 fn loaded(ui: &AppWindow) {
@@ -118,12 +126,28 @@ fn screen_snapshots() {
         }),
         ("fichiers", 1, |ui| {
             ui.set_usb_available(true);
-            ui.set_selected_file(1);
+            ui.set_selected_file(2);
             ui.set_selected_detail("40 × 40 × 13 mm  ·  2 450 lignes  ·  durée ≈ 12m30s".into());
         }),
         ("fichiers-supprimer", 1, |ui| {
-            ui.set_selected_file(2);
+            ui.set_selected_file(3);
             ui.set_delete_armed(true);
+        }),
+        ("fichiers-dossier", 1, |ui| {
+            ui.set_files_folder("Boîtes 2026/fonds".into());
+            ui.set_selected_file(0);
+            ui.set_selected_detail("Dossier : 1 dossier, 3 fichiers".into());
+        }),
+        ("fichiers-nouveau-dossier", 1, |ui| {
+            ui.set_keypad_title("Nom du nouveau dossier".into());
+            ui.set_keypad_value("Boites 2026".into());
+            ui.set_keypad_text(true);
+            ui.set_keypad_open(true);
+        }),
+        ("fichiers-deplacer", 1, |ui| {
+            let d: Vec<SharedString> = vec!["".into(), "Boîtes".into(), "Boîtes/fonds".into()];
+            ui.set_move_folders(ModelRc::new(VecModel::from(d)));
+            ui.set_move_open(true);
         }),
         ("pave-usinage", 2, |ui| {
             running(ui);
@@ -150,7 +174,7 @@ fn screen_snapshots() {
             .map(|(n, i)| FileEntry {
                 name: n.into(),
                 info: i.into(),
-                badge: "".into(),
+                ..Default::default()
             });
             ui.set_grbl_settings(ModelRc::new(VecModel::from(rows.to_vec())));
             ui.set_settings_open(true);
@@ -165,6 +189,7 @@ fn screen_snapshots() {
                 name: n.into(),
                 info: i.into(),
                 badge: b.into(),
+                ..Default::default()
             });
             ui.set_files(ModelRc::new(VecModel::from(rows.to_vec())));
         }),

@@ -11,6 +11,10 @@ export struct FileEntry {
     info: string,
     // « chargé », « interrompu L20 »… (vide : aucun)
     badge: string,
+    // Dossier de la page Fichiers
+    dir: bool,
+    // Programme chargé, ou dossier qui le contient : ni renommer, ni déplacer, ni supprimer
+    busy: bool,
 }
 
 // kind : 0 reçu, 1 envoyé, 2 erreur

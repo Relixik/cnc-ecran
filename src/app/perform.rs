@@ -8,7 +8,7 @@ use slint::Model;
 use super::autolevel;
 use crate::AppWindow;
 use crate::actions::{self, Action, Gate, Goto, Origin};
-use crate::job::{files, gcode, resume};
+use crate::job::{gcode, resume};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, JobLines, rt};
 use crate::settings::{self, fmt_num};
@@ -742,7 +742,7 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
         Action::Surfacing => {
             let s = a.settings.surfacing();
             let prog = s.program()?;
-            let dir = files::Roots::from_env().gcodes;
+            let dir = a.roots.gcodes.clone();
             let path = dir.join(s.file_name());
             std::fs::create_dir_all(&dir)
                 .and_then(|()| std::fs::write(&path, prog.join("\n") + "\n"))
