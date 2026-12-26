@@ -3,5 +3,6 @@
 pub mod files;
 pub mod gcode;
 pub mod history;
+pub mod program;
 pub mod resume;
 pub mod toolpath;

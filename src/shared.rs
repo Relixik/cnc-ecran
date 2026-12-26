@@ -63,17 +63,19 @@ pub struct Snapshot {
     pub tool_change_text: String,
     pub job_warning: String,
     pub progress: f32,
+    /// Last program line sent and last program line, numbered as in the file.
     pub lines_done: usize,
     pub lines_total: usize,
     pub elapsed: String,
     pub left: String,
-    /// Cleaned-line index (as `grbl::clean_gcode_line` keeps them) being executed; the browser draws
+    /// Cleaned-line index (as `grbl::clean_line` keeps them) being executed; the browser draws
     /// every move of earlier lines as done.
     pub exec_line: usize,
+    /// File line (1-based) offered for a resume.
     pub resume_hint: Option<usize>,
     /// Name of the last interrupted program (`reload_resume` loads it again), until a job ends normally.
     pub resume_file: Option<String>,
-    /// Full path and 0-based line of that interrupted program, for the « interrompu » badge of the file list.
+    /// Full path and file line (1-based) of that interrupted program, for the « interrompu » badge of the file list.
     pub resume_path: Option<PathBuf>,
     pub resume_line: Option<usize>,
     /// Loaded program (what LANCER machines): the web refuses to delete, rename or overwrite it.

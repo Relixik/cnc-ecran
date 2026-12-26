@@ -7,6 +7,8 @@ use serde::Serialize;
 
 const FILE: &str = "historique.csv";
 const KEEP: usize = 1000;
+/// Last field of a line whose `line` counts the file's lines, comments included.
+const FILE_NUMBERED: &str = "f";
 
 #[derive(Serialize, Clone, PartialEq, Debug)]
 pub struct Record {
@@ -18,10 +20,10 @@ pub struct Record {
     /// `terminé`, `interrompu` or `arrêté`.
     pub result: String,
     pub reason: String,
-    /// Last executed line, 1-based, for an unfinished job.
+    /// Last executed line of the file, 1-based, for an unfinished job.
     pub line: Option<usize>,
-    /// `files::text_hash` of the program: its `line` is offered again only in the same content. Absent from lines
-    /// written by older versions.
+    /// `files::text_hash` of the program: its `line` is offered again only in the same content. Dropped when read
+    /// from a line written by 0.1.2 or older, whose `line` skipped comments and blank lines and would shift a resume.
     #[serde(skip)]
     pub hash: Option<u64>,
 }
@@ -70,7 +72,7 @@ fn to_line(r: &Record) -> String {
     ];
     let hash = r.hash.map(|h| h.to_string()).unwrap_or_default();
     format!(
-        "{};{};{};{line};{hash}",
+        "{};{};{};{line};{hash};{FILE_NUMBERED}",
         fields.join(";"),
         quote(&r.result),
         quote(&r.reason)
@@ -81,7 +83,8 @@ fn from_line(l: &str) -> Option<Record> {
     let f = split(l);
     let (start, file, path, seconds, result, reason, line, hash) = match f.as_slice() {
         [s, f, p, sec, r, why, l] => (s, f, p, sec, r, why, l, None),
-        [s, f, p, sec, r, why, l, h] => (s, f, p, sec, r, why, l, h.parse().ok()),
+        [s, f, p, sec, r, why, l, _] => (s, f, p, sec, r, why, l, None),
+        [s, f, p, sec, r, why, l, h, n] if n == FILE_NUMBERED => (s, f, p, sec, r, why, l, h.parse().ok()),
         _ => return None,
     };
     Some(Record {
@@ -171,6 +174,20 @@ mod tests {
         let old = &read(&d).unwrap()[0];
         assert_eq!((old.line, old.hash), (Some(121), None));
         assert_eq!(old.resume_line(7), None);
+    }
+
+    /// Up to 0.1.2 the line skipped comments and blank lines: offered again, it would resume elsewhere in the file.
+    /// It is still shown.
+    #[test]
+    fn a_line_counted_without_comments_is_not_offered() {
+        let d = dir("numbering");
+        std::fs::write(
+            d.join(FILE),
+            "1700000001;f1.nc;/home/cnc/gcodes/f1.nc;1;interrompu;liaison fermée;121;7\n",
+        )
+        .unwrap();
+        let old = &read(&d).unwrap()[0];
+        assert_eq!((old.line, old.resume_line(7)), (Some(121), None));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Generated G-code test files in the user's format: GRBL, G21 G90, G0/G1 only, G1 segments of 1 mm at most,
 //! comments in parentheses, M3 S… / M5, G4 P3 at start. Origin X0 Y0 at the front-left corner, Z0 on the surface.
 
-use crate::machine::grbl::clean_gcode_line;
+use crate::job::program::Program;
 
 fn header(out: &mut Vec<String>, name: &str) {
     out.push(format!("({name})"));
@@ -81,7 +81,7 @@ pub fn contour() -> String {
 
 /// Lines as the screen loads them.
 pub fn cleaned(text: &str) -> Vec<String> {
-    text.lines().filter_map(clean_gcode_line).collect()
+    Program::clean(text).expect("fixture comments are balanced").lines
 }
 
 #[cfg(test)]

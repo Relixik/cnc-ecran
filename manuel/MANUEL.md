@@ -252,7 +252,8 @@ le montre en 3D.
 
 Au chargement, l'écran lit tout le fichier et **refuse** ce qui ferait faire n'importe quoi à la
 machine : ligne trop longue pour GRBL, commande `$` dans le programme, G92 / G10 / G43.1 qui
-déplacent le zéro, M6 dans un programme en relatif. Le message dit quelle ligne corriger
+déplacent le zéro, G43 que GRBL ne connaît pas, M6 dans un programme en relatif, commentaire mal
+fermé. Le message dit quelle ligne corriger
 (Partie 3).
 
 ## 1.6 Usinage
@@ -296,6 +297,9 @@ pouces ou en relatif. L'encadré dit quoi corriger (Partie 3).
 
 **Reprendre…** demande un numéro de ligne : la fraise remonte, va au point de départ de cette
 ligne, redescend, puis continue le programme. Sert à reprendre un usinage interrompu (2.9).
+Les numéros sont ceux du fichier ouvert dans un éditeur de texte, commentaires et lignes vides
+compris, comme dans les messages, l'avancement et l'historique. Sur un commentaire ou une ligne
+vide, la reprise part de la ligne de G-code suivante.
 
 ![Lancement bloqué : l'encadré jaune dit quoi régler, Démarrer est grisé.](img/17-hors-limites.png)
 <!-- repères: 664,196 716,352 -->
@@ -534,6 +538,14 @@ Quelle que soit la FAO :
 - Pas de commande `$`, `G92`, `G10`, `G43` ni `G43.1` dans le fichier : l'écran fait les zéros
   et refuse ces lignes au chargement.
 - Extensions acceptées : `.nc`, `.gcode`, `.ngc`, `.tap`, `.gc`, `.cnc`.
+- **Commentaires** : `( … )`, n'importe où dans la ligne, et tout ce qui suit un `;`. L'écran les
+  retire avant les contrôles et ne les envoie pas : ils peuvent être aussi longs que tu veux et
+  contenir des accents. Une parenthèse jamais fermée, ou une `)` sans `(`, fait refuser le
+  fichier : un commentaire s'arrête à la première `)`, donc pas de parenthèses dans un
+  commentaire.
+- **80 caractères** : GRBL lit au plus 79 caractères par ligne. On compte la ligne telle
+  qu'elle part, sans commentaires ni espaces : `G1 X10 (texte) Y5 F150` compte 11 caractères
+  (`G1X10Y5F150`). Une ligne de G-code plus longue est refusée au chargement.
 
 **Une fraise ou plusieurs ?** Deux façons de faire un travail à plusieurs fraises :
 
@@ -864,7 +876,9 @@ pièce plane des deux côtés : surface une face, retourne la pièce, surface l'
 | « ligne … : G53 / G28 … hors de la course machine » | Le fichier va sur un contact d'origine (souvent `G28` ou `G53 G0 Z0` en fin de programme). Retire la ligne en FAO, ou remplace-la par `G53 G0 Z-1` |
 | « Ligne N du fichier : commande $ … interdite » | Le post-processeur a ajouté `$H` ou `$X`. Retire-la ; fais la prise d'origine depuis l'écran |
 | « Ligne N du fichier : G92 (ou G10, G43.1) déplace l'origine pièce » | Le fichier refait ses zéros : retire la ligne en FAO et fais les zéros depuis l'écran |
-| « Ligne N du fichier trop longue pour GRBL » | Plus de 79 caractères utiles : régénère avec moins de décimales |
+| « Ligne N du fichier : G43 (longueur d'outil) inconnu de GRBL » | Mauvais post-processeur (Fanuc, Mach3…) : régénère avec le post **GRBL**, et refais le zéro Z à chaque fraise |
+| « Ligne N du fichier trop longue pour GRBL » | Plus de 79 caractères utiles (commentaires et espaces ne comptent pas) : régénère avec moins de décimales |
+| « Ligne N du fichier : parenthèse « ( » jamais fermée » ou « « ) » sans « ( » » | Un commentaire mal fermé, ou une parenthèse dans un commentaire. Corrige la ligne N dans un éditeur de texte ou dans la FAO |
 | « Ligne N … changement d'outil (M6) dans un programme en relatif (G91) » | Régénère le fichier en absolu (G90) |
 | « Unités : GRBL est resté en pouces » ou « Mode relatif » | Tape `G21` (ou `G90`) dans la console, ou ajoute-le en tête du fichier |
 | « Reprise impossible : depuis ce zéro Z, le programme sort de la course » | Après un changement d'outil : la nouvelle fraise dépasse trop. Sors-la moins de la pince et refais le zéro Z |

@@ -210,7 +210,7 @@ fn actions_that_load_a_file_are_awaited() {
         r#"{"action":"reload_resume"}"#,
         r#"{"action":"surfacing"}"#,
         r#"{"action":"start_job","load":0}"#,
-        r#"{"action":"resume_at","load":0,"line":5}"#,
+        r#"{"action":"resume_at","load":0,"file_line":5}"#,
     ];
     for (i, action) in bodies.into_iter().enumerate() {
         let (port, _dir, _seen, _) = server_slow(

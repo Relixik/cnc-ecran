@@ -8,6 +8,7 @@ use slint::Model;
 use super::autolevel;
 use crate::AppWindow;
 use crate::actions::{self, Action, Gate, Goto, Origin};
+use crate::job::program::{file_line, index_at};
 use crate::job::{gcode, resume};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, JobLines, rt};
@@ -220,15 +221,16 @@ fn raise_z(a: &App, prog_top: f32) -> resume::Raise {
     }
 }
 
-/// Remontée de la reprise à une ligne du programme `prog`. Sans origine Z, le plus haut du programme n'est pas sûr
-/// s'il se dégage en cotes machine : il passait au-dessus des brides à une hauteur que l'écran ne connaît pas.
-pub(super) fn resume_raise(a: &App, prog: &[String], prog_top: f32) -> Result<resume::Raise, String> {
+/// Remontée de la reprise du programme chargé. Sans origine Z, le plus haut du programme n'est pas sûr s'il se dégage
+/// en cotes machine : il passait au-dessus des brides à une hauteur que l'écran ne connaît pas. Le programme nivelé
+/// n'a pas de cotes machine (l'autonivelage les refuse) : celles du programme chargé valent pour lui.
+pub(super) fn resume_raise(a: &App, prog_top: f32) -> Result<resume::Raise, String> {
     if !a.homed[2]
-        && let Some(m) = gcode::machine_moves(prog).iter().find(|m| m.target[2].is_some())
+        && let Some(m) = a.prog_machine.iter().find(|m| m.target[2].is_some())
     {
         return Err(format!(
             "ligne {} : le programme se dégage en cotes machine ({}), hauteur sûre inconnue sans prise d'origine. Active et fais la prise d'origine.",
-            m.line + 1,
+            file_line(&a.file_lines, m.line),
             gcode::g_word(m.code)
         ));
     }
@@ -642,9 +644,13 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                     Some(JobLines {
                         lines: lv.lines,
                         source: lv.source,
+                        file_lines: a.file_lines.clone(),
                     })
                 }
-                Some((_, lines)) => Some(lines.clone().into()),
+                Some((_, lines)) => Some(JobLines {
+                    file_lines: a.file_lines.clone(),
+                    ..lines.clone().into()
+                }),
                 None => None,
             };
             if let Some(job) = job {
@@ -661,14 +667,20 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             };
         }
         Action::ResumeAt { line, .. } => {
-            let n = line.saturating_add(1);
-            let total = a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0);
-            if n < 2 || n > total {
-                return Err(format!("Ligne à choisir entre 2 et {total}"));
-            }
             let Some((_, lines)) = &a.job else {
                 return Err("Aucun programme chargé".into());
             };
+            // `line` : ligne du fichier. Sur un commentaire ou une ligne vide, la reprise part de la ligne du programme
+            // qui suit ; la première ligne du programme n'a rien avant elle.
+            let total = lines.len();
+            let Some(start) = index_at(&a.file_lines, line).filter(|&i| i >= 1 && i < total) else {
+                return Err(format!(
+                    "Ligne à choisir entre {} et {}",
+                    file_line(&a.file_lines, 1),
+                    file_line(&a.file_lines, total.saturating_sub(1))
+                ));
+            };
+            let n = file_line(&a.file_lines, start);
             // Autonivelage : la reprise part du programme corrigé, à sa première ligne issue de la ligne choisie.
             let (lv, tp_lv) = if a.level_on {
                 let (l, t) = autolevel::leveled(a, lines)?;
@@ -681,10 +693,10 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
                 _ => (lines, &a.tp),
             };
             let at = match &lv {
-                Some(l) => l.source.iter().position(|&s| s as usize >= line),
-                None => Some(line),
+                Some(l) => l.source.iter().position(|&s| s as usize >= start),
+                None => Some(start),
             };
-            let (at, r) = resume_raise(a, prog, tp.max[2])
+            let (at, r) = resume_raise(a, tp.max[2])
                 .and_then(|raise| {
                     at.ok_or_else(|| "aucun déplacement avant".to_string())
                         .map(|at| (at, raise))
@@ -697,9 +709,14 @@ pub(super) fn perform(ui: &AppWindow, a: &mut App, action: Action, origin: Origi
             };
             let source = std::iter::repeat_n(link::ADDED, r.preamble).chain(after).collect();
             a.level_tp = lv.as_ref().zip(tp_lv).map(|(l, t)| l.track(t));
-            a.job_first = line;
-            a.sent_line = line;
-            let _ = tx.send(Cmd::StartJob(JobLines { lines: r.lines, source }));
+            a.job_first = start;
+            a.sent_line = start;
+            let file_lines = a.file_lines.clone();
+            let _ = tx.send(Cmd::StartJob(JobLines {
+                lines: r.lines,
+                source,
+                file_lines,
+            }));
             a.job_starting = true;
             a.start_notice = Some(match travel(a) {
                 Travel::NoHoming => (NO_HOMING_NOTICE.into(), true),

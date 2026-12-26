@@ -12,7 +12,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::grbl::{LINE_MAX, clean_gcode_line};
+use super::grbl::{LINE_MAX, clean_line};
 use crate::job::gcode::{code, is_motion};
 
 const PLANNER: usize = 15;
@@ -634,7 +634,7 @@ impl Sim {
 
     /// Mot `M` ou `G` de la ligne parmi `m` ou `g` (codes de `code`), hors commande `$`.
     fn has_code(raw: &str, m: &[i32], g: &[i32]) -> bool {
-        clean_gcode_line(raw).is_some_and(|l| {
+        clean_line(raw).ok().flatten().is_some_and(|l| {
             !l.starts_with('$')
                 && Self::words(&l).iter().any(|&(c, v)| match c {
                     'M' => m.contains(&code(v)),
@@ -660,7 +660,7 @@ impl Sim {
     /// Comme `gcode.c` : M2/M30 et G4 vident toujours la file ; la broche (`spindle_sync`) et l'arrosage
     /// (`coolant_sync`) seulement quand leur état change, vitesse comprise broche en marche.
     fn syncs(&self, raw: &str) -> bool {
-        let Some(l) = clean_gcode_line(raw).filter(|l| !l.starts_with('$')) else {
+        let Some(l) = clean_line(raw).ok().flatten().filter(|l| !l.starts_with('$')) else {
             return false;
         };
         let w = Self::words(&l);
@@ -681,7 +681,8 @@ impl Sim {
     }
 
     fn block(&mut self, raw: &str) -> Result<(), u32> {
-        let Some(line) = clean_gcode_line(raw) else {
+        // GRBL garde une `)` isolée, que l'analyseur refuse ensuite (error:1) ; l'écran n'en envoie jamais.
+        let Some(line) = clean_line(raw).map_err(|_| 1u32)? else {
             return Ok(());
         };
         if line.len() > LINE_MAX {

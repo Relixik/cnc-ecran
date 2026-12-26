@@ -6,7 +6,6 @@ use slint::{ComponentHandle, Image, ModelRc, PhysicalSize, Rgb8Pixel, SharedStri
 
 use super::Offscreen;
 use crate::job::toolpath::{self, Renderer, Scene, View};
-use crate::machine::grbl;
 use crate::{AppWindow, AxisInfo, FileEntry};
 
 const W: u32 = 1024;
@@ -66,7 +65,7 @@ fn loaded(ui: &AppWindow) {
 /// voit dans les images. `done` : segments déjà usinés, fraise sur le dernier.
 fn path_image(done: Option<usize>) -> Image {
     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/gcodes/exemple_poche.nc")).unwrap();
-    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let lines = crate::job::program::Program::clean(&text).unwrap().lines;
     let tp = toolpath::parse_from(&lines, [0.0; 3]);
     let (w, h) = (548, 420);
     let mut view = View::default();

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use crate::AppWindow;
 use crate::actions;
+use crate::job::program::{self, Program};
 use crate::job::toolpath::{self, Toolpath};
 use crate::job::{files, gcode};
 use crate::machine::grbl;
@@ -111,8 +112,8 @@ fn machine_travel(a: &App, t: [f32; 3]) -> ([f32; 3], [f32; 3]) {
 }
 
 /// Déplacements en cotes machine (G53, G28, G30) qui sortent de la course machine : avec l'origine GRBL standard,
-/// le 0 machine est sur un contact d'origine.
-pub(super) fn machine_text(moves: &[gcode::MachineMove], lo: [f32; 3], hi: [f32; 3]) -> String {
+/// le 0 machine est sur un contact d'origine. `file_lines` : numéros du fichier (`program::file_line`).
+pub(super) fn machine_text(moves: &[gcode::MachineMove], file_lines: &[u32], lo: [f32; 3], hi: [f32; 3]) -> String {
     let tol = 0.01;
     moves
         .iter()
@@ -133,7 +134,7 @@ pub(super) fn machine_text(moves: &[gcode::MachineMove], lo: [f32; 3], hi: [f32;
             };
             Some(format!(
                 "ligne {} : {what}, hors de la course machine ({axis} de {:.1} à {:.1}), sur un contact. Retire ou corrige la ligne.",
-                m.line + 1,
+                program::file_line(file_lines, m.line),
                 lo[k],
                 hi[k]
             ))
@@ -192,17 +193,23 @@ pub(super) fn travel_problem(a: &App) -> String {
     let machine = match (travel(a), a.travel) {
         (Travel::Known(..), [Some(x), Some(y), Some(z)]) => {
             let (lo, hi) = machine_travel(a, [x, y, z]);
-            machine_text(&a.prog_machine, lo, hi)
+            machine_text(&a.prog_machine, &a.file_lines, lo, hi)
         }
         // Même refus que pour une ligne saisie : sans prise d'origine possible, ces cibles ne correspondent à rien.
         (Travel::NoHoming, _) => a
             .prog_machine
             .first()
-            .map(|m| format!("ligne {} : {}.", m.line + 1, actions::HOMING_OFF))
+            .map(|m| {
+                format!(
+                    "ligne {} : {}.",
+                    program::file_line(&a.file_lines, m.line),
+                    actions::HOMING_OFF
+                )
+            })
             .unwrap_or_default(),
         // Sans parcours pièce (que du G53/G28/G30), `limits_text` ne dit rien : ces lignes demandent la course aussi.
         (t, _) if bounds.is_none() => match (a.prog_machine.first(), unchecked_text(&t)) {
-            (Some(m), Some(why)) => format!("ligne {} : {why}", m.line + 1),
+            (Some(m), Some(why)) => format!("ligne {} : {why}", program::file_line(&a.file_lines, m.line)),
             _ => String::new(),
         },
         _ => String::new(),
@@ -362,7 +369,10 @@ pub(super) use crate::job::files::text_hash;
 /// `hash` : empreinte du fichier, pour ne pas proposer la ligne dans un fichier régénéré sous le même nom.
 pub(super) fn save_resume(path: &Path, line: usize, hash: u64) {
     let _ = std::fs::create_dir_all(settings::config_dir());
-    let text = format!("fichier={}\nligne={line}\nempreinte={hash:016x}\n", path.display());
+    let text = format!(
+        "fichier={}\nligne_fichier={line}\nempreinte={hash:016x}\n",
+        path.display()
+    );
     let _ = settings::write_atomic(&resume_file(), &text);
 }
 
@@ -383,7 +393,8 @@ pub(super) fn parse_resume(text: &str) -> Option<(PathBuf, usize, Option<u64>)> 
         if let Some(v) = l.strip_prefix("fichier=") {
             file = Some(PathBuf::from(v));
         }
-        if let Some(v) = l.strip_prefix("ligne=") {
+        // `ligne=` (versions d'avant) comptait les lignes sans commentaire : relue, elle décalerait la reprise.
+        if let Some(v) = l.strip_prefix("ligne_fichier=") {
             line = v.trim().parse().ok();
         }
         if let Some(v) = l.strip_prefix("empreinte=") {
@@ -420,44 +431,17 @@ pub(super) fn resume_offer(
 
 pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<(), String> {
     // Lu et marqué chargé sous le verrou : un envoi depuis le PC ne peut pas le remplacer entre les deux.
-    let text = {
+    let (text, Program { lines, file_lines }) = {
         let mut shared = a.shared.lock().ok();
         let text = files::read_for_load(&path)?;
-        if let Some((n, len)) = grbl::too_long_line(&text) {
-            return Err(format!(
-                "Ligne {n} du fichier trop longue pour GRBL : {len} caractères utiles, {} au maximum",
-                grbl::LINE_MAX
-            ));
-        }
-        if let Some(n) = grbl::forbidden_char_line(&text) {
-            return Err(format!(
-                "Ligne {n} du fichier : caractère que GRBL prendrait pour une commande temps réel (accent, ! ~ ?) hors commentaire. Fichier abîmé ? Régénère-le en FAO."
-            ));
-        }
-        if let Some(n) = grbl::system_command_line(&text) {
-            return Err(format!(
-                "Ligne {n} du fichier : commande $ (origine, déverrouillage…) interdite dans un programme. Retire-la et fais-la depuis l'écran."
-            ));
-        }
-        if let Some((n, g)) = gcode::origin_change_line(&text) {
-            return Err(format!(
-                "Ligne {n} du fichier : {} déplace l'origine pièce en cours de programme, le contrôle de course ne peut pas le suivre. Retire-la et fais le zéro depuis l'écran.",
-                gcode::g_word(g)
-            ));
-        }
-        if let Some(n) = gcode::relative_tool_change_line(&text) {
-            return Err(format!(
-                "Ligne {n} du fichier : changement d'outil (M6) dans un programme en relatif (G91), la reprise ne saurait pas où repartir. Régénère le fichier en absolu (G90) en FAO."
-            ));
-        }
+        let prog = Program::load(&text)?;
         if let Some(s) = shared.as_mut() {
             s.job_file = Some(path.clone());
         }
-        text
+        (text, prog)
     };
     a.job_id += 1;
     a.load_id += 1;
-    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
     let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     ui.set_loaded_name(name.clone().into());
     ui.set_job_loaded(!lines.is_empty());
@@ -467,7 +451,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     set_msg(ui, &format!("{name} chargé"), false);
     a.tp = toolpath::parse_from(&lines, a.wpos.unwrap_or_default());
     a.est = a.tp.remaining_times(&a.kin);
-    (a.job_summary, a.job_bounds) = job_summary(&a.tp, lines.len());
+    (a.job_summary, a.job_bounds) = job_summary(&a.tp, file_lines.last().map_or(0, |&n| n as usize));
     a.cut_zone = a.tp.cut_bounds();
     a.prog_wcs = gcode::wcs_used(&lines);
     a.prog_machine = gcode::machine_moves(&lines);
@@ -497,6 +481,7 @@ pub(super) fn load_file(ui: &AppWindow, a: &mut App, path: PathBuf) -> Result<()
     a.job_start = None;
     a.job_end = None;
     a.job = Some((name, lines));
+    a.file_lines = file_lines;
     Ok(())
 }
 

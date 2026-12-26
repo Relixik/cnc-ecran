@@ -33,13 +33,10 @@ pub(super) fn connected_msg(
     }
 }
 
-/// Rappel d'un usinage interrompu (`line` à partir de 0), au démarrage puis à la connexion.
+/// Rappel d'un usinage interrompu (`line` : ligne du fichier), au démarrage puis à la connexion.
 pub(super) fn interrupted_msg(file: &Path, line: usize) -> String {
     let name = file.file_name().unwrap_or_default().to_string_lossy();
-    format!(
-        "Usinage de {name} interrompu à la ligne {}. Recharge-le puis Reprendre à une ligne.",
-        line + 1
-    )
+    format!("Usinage de {name} interrompu à la ligne {line}. Recharge-le puis Reprendre à une ligne.")
 }
 
 /// Encadré « Dernier palpage » : texte, et 0 aucun, 1 réussi, 2 échec.
@@ -68,6 +65,7 @@ pub(super) fn probe_summary(probe: Option<&super::ProbeOutcome>) -> (String, i32
 pub(super) fn publish(ui: &AppWindow, a: &App, level: autolevel::Panel, badge: String) {
     let pct = |s: SharedString| parse_num(s.trim_end_matches('%')).map_or(100, |v| v as u32);
     let f3 = |v: [f32; 3]| v.map(|x| x as f64);
+    let (lines_done, lines_total) = super::events::file_progress(a);
     let snap = Snapshot {
         connected: a.connected,
         port: ui.get_port_name().into(),
@@ -114,8 +112,8 @@ pub(super) fn publish(ui: &AppWindow, a: &App, level: autolevel::Panel, badge: S
         tool_change_text: ui.get_tool_change_text().into(),
         job_warning: a.job_warning.clone(),
         progress: ui.get_progress(),
-        lines_done: a.sent_line,
-        lines_total: a.job.as_ref().map(|(_, l)| l.len()).unwrap_or(0),
+        lines_done,
+        lines_total,
         elapsed: ui.get_progress_elapsed().into(),
         left: ui.get_progress_left().into(),
         exec_line: a

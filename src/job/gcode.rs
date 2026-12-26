@@ -1,4 +1,4 @@
-//! G-code words and GRBL modal state, read from cleaned lines (`grbl::clean_gcode_line`).
+//! G-code words and GRBL modal state, read from cleaned lines (`grbl::clean_line`).
 
 /// Words of a cleaned line: (uppercase letter, value). A letter without a valid number is skipped.
 pub fn words(line: &str) -> Vec<(u8, f64)> {
@@ -213,18 +213,17 @@ pub fn non_modal_axes(w: &[(u8, f64)]) -> Option<i32> {
         .find(|n| matches!(n, 100 | 280 | 281 | 300 | 301 | 530 | 920..=923))
 }
 
-/// First line of a file (1-based) that moves the work origin (G10, G43.1, G92, G92.1), and its G code × 10: the
-/// travel check would miss the shift. G49 is left out: posts write it in their safety line, and it only cancels a
-/// tool offset (G43.1).
-pub fn origin_change_line(text: &str) -> Option<(usize, i32)> {
-    text.lines().enumerate().find_map(|(i, l)| {
-        let clean = crate::machine::grbl::clean_gcode_line(l)?;
-        words(&clean)
+/// First cleaned line that moves the work origin (G10, G43.1, G92, G92.1), and its G code × 10: the travel check
+/// would miss the shift. G49 is left out: posts write it in their safety line, and it only cancels a tool offset
+/// (G43.1).
+pub fn origin_change(lines: &[String]) -> Option<(usize, i32)> {
+    lines.iter().enumerate().find_map(|(i, l)| {
+        words(l)
             .iter()
             .filter(|&&(c, _)| c == b'G')
             .map(|&(_, v)| code(v))
             .find(|n| matches!(n, 100 | 431 | 920 | 921))
-            .map(|n| (i + 1, n))
+            .map(|n| (i, n))
     })
 }
 
@@ -391,25 +390,22 @@ pub fn xy_return_line(modal: &Modal, xy: [Option<f64>; 2]) -> Option<String> {
     Some(format!("{} G0{axes}", modal.mm_frame_line()))
 }
 
-/// First M6 of a file (1-based line) a resume cannot handle: the X/Y it happens at comes from relative moves, or the
-/// first move after it is relative and would start from the top of the travel.
-pub fn relative_tool_change_line(text: &str) -> Option<usize> {
+/// First M6 (cleaned line) a resume cannot handle: the X/Y it happens at comes from relative moves, or the first
+/// move after it is relative and would start from the top of the travel.
+pub fn relative_tool_change(lines: &[String]) -> Option<usize> {
     let mut t = Tracker::new([0.0; 3]);
     let mut relative_xy = [false; 2];
     let mut pending = None;
-    for (i, l) in text.lines().enumerate() {
-        let Some(clean) = crate::machine::grbl::clean_gcode_line(l) else {
-            continue;
-        };
-        let w = words(&clean);
+    for (i, l) in lines.iter().enumerate() {
+        let w = words(l);
         // GRBL changes the tool before it runs the line's move.
         if w.iter().any(|&(c, v)| c == b'M' && code(v) == 60) {
             if relative_xy.contains(&true) {
-                return Some(i + 1);
+                return Some(i);
             }
-            pending = Some(i + 1);
+            pending = Some(i);
         }
-        if t.step(&clean).is_none() {
+        if t.step(l).is_none() {
             continue;
         }
         if let Some(n) = pending.take()
@@ -530,37 +526,30 @@ mod tests {
     /// that reached the M6 through relative X/Y moves, or goes on in G91, cannot resume there.
     #[test]
     fn relative_programs_with_a_tool_change() {
-        assert_eq!(relative_tool_change_line("G21G90\nG0X5Y5\nT2M6\nG0X1"), None);
-        assert_eq!(relative_tool_change_line("G91\nG0X5\nG90\nT2M6\nG0X1Y1"), Some(4));
-        assert_eq!(
-            relative_tool_change_line("G91\nG0X5\nG90\nG0X1Y1\nT2M6"),
-            None,
-            "X/Y set again"
-        );
-        assert_eq!(relative_tool_change_line("G0X5Y5\nG91\nT2\nM6\nG0Z-1"), Some(4));
-        assert_eq!(relative_tool_change_line("G0X5Y5\nG91G0Z1\nM6\nG90\nG0Z-1"), None);
-        assert_eq!(
-            relative_tool_change_line("G0X5Y5\nG91\nG28Z0\nG90\nM6\nG0Z1"),
-            None,
-            "post's retract"
-        );
-        assert_eq!(
-            relative_tool_change_line("G0X5Y5\nG91 G0 X1 M6"),
-            Some(2),
-            "M6 runs before the move"
-        );
-        assert_eq!(relative_tool_change_line("G91\nG0X5"), None, "no tool change");
+        let rel = |t: &str| relative_tool_change(&lines(&t.split('\n').collect::<Vec<_>>()));
+        assert_eq!(rel("G21G90\nG0X5Y5\nT2M6\nG0X1"), None);
+        assert_eq!(rel("G91\nG0X5\nG90\nT2M6\nG0X1Y1"), Some(3));
+        assert_eq!(rel("G91\nG0X5\nG90\nG0X1Y1\nT2M6"), None, "X/Y set again");
+        assert_eq!(rel("G0X5Y5\nG91\nT2\nM6\nG0Z-1"), Some(3));
+        assert_eq!(rel("G0X5Y5\nG91G0Z1\nM6\nG90\nG0Z-1"), None);
+        assert_eq!(rel("G0X5Y5\nG91\nG28Z0\nG90\nM6\nG0Z1"), None, "post's retract");
+        assert_eq!(rel("G0X5Y5\nG91G0X1M6"), Some(1), "M6 runs before the move");
+        assert_eq!(rel("G91\nG0X5"), None, "no tool change");
     }
 
     /// A program that moves the work origin (G10, G92, G43.1) runs elsewhere than the travel check saw.
     #[test]
-    fn origin_changes_in_a_file() {
-        assert_eq!(origin_change_line("G21\n(G92 X0)\nG0 X1 ; G10\n"), None);
-        assert_eq!(origin_change_line("G21\n\ng92 x0 y0\nG0X1"), Some((3, 920)));
-        assert_eq!(origin_change_line("G10L20P1X0"), Some((1, 100)));
-        assert_eq!(origin_change_line("G0X0\nG43.1Z2"), Some((2, 431)));
-        assert_eq!(origin_change_line("G92.1"), Some((1, 921)));
-        assert_eq!(origin_change_line("G0 X1\nG49"), None, "safety line of many posts");
+    fn origin_changes_in_a_program() {
+        assert_eq!(origin_change(&lines(&["G21", "G0X1"])), None);
+        assert_eq!(origin_change(&lines(&["G21", "G92X0Y0", "G0X1"])), Some((1, 920)));
+        assert_eq!(origin_change(&lines(&["G10L20P1X0"])), Some((0, 100)));
+        assert_eq!(origin_change(&lines(&["G0X0", "G43.1Z2"])), Some((1, 431)));
+        assert_eq!(origin_change(&lines(&["G92.1"])), Some((0, 921)));
+        assert_eq!(
+            origin_change(&lines(&["G0X1", "G49"])),
+            None,
+            "safety line of many posts"
+        );
     }
 
     #[test]

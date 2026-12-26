@@ -9,6 +9,7 @@ use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel};
 use super::autolevel;
 use crate::actions::{Action, Origin};
 use crate::job::gcode;
+use crate::job::program::{file_line, index_at};
 use crate::machine::grbl::{self, Kind};
 use crate::machine::link::{self, Cmd, Ev, SIM_PORT};
 use crate::settings::fmt_num;
@@ -400,12 +401,12 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
         }
         Ev::ToolChange { tool, line } => {
             let t = tool.map(|t| format!("T{t}")).unwrap_or_else(|| "suivant".into());
-            // Un arrêt pendant le changement reprend au M6, pas à la dernière coupe vue.
-            let at = line.saturating_sub(1);
+            // Un arrêt pendant le changement reprend au M6, pas à la dernière coupe vue. `line` : ligne du fichier.
+            let at = index_at(&a.file_lines, line).unwrap_or(0);
             a.tool_change_line = Some(at);
             a.tool_change_z = Some(a.mpos[2]);
             if let Some(p) = a.job_path.clone() {
-                save_resume(&p, at, a.job_hash);
+                save_resume(&p, line, a.job_hash);
             }
             a.last_resume_save = (Instant::now(), at);
             ui.set_job_suspended(true);
@@ -460,14 +461,14 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
         Ev::JobAborted(why) => {
             a.job_running = false;
             ui.set_locked(false);
-            let line = resume_line(a);
+            let line = file_line(&a.file_lines, resume_line(a));
             a.tool_change_line = None;
             a.tool_change_z = None;
             ui.set_job_suspended(false);
             a.job_end = Some(Instant::now());
             ui.set_job_running(false);
             if a.job_test {
-                set_msg(ui, &format!("Test interrompu à la ligne {} : {why}", line + 1), true);
+                set_msg(ui, &format!("Test interrompu à la ligne {line} : {why}"), true);
                 return;
             }
             a.resume_hint = Some(line);
@@ -478,11 +479,11 @@ fn on_event_inner(ui: &AppWindow, a: &mut App, ev: Ev) {
             }
             set_msg(
                 ui,
-                &format!("Usinage interrompu : {why} (reprise possible à la ligne {})", line + 1),
+                &format!("Usinage interrompu : {why} (reprise possible à la ligne {line})"),
                 true,
             );
             let result = if a.stop_requested { "arrêté" } else { "interrompu" };
-            record_history(a, result, &why, Some(line + 1));
+            record_history(a, result, &why, Some(line));
         }
     }
 }
@@ -537,7 +538,7 @@ fn remember_lost_wcs(a: &mut App) {
     }
 }
 
-/// Ligne de reprise (index à partir de 0) si l'usinage s'arrête maintenant.
+/// Ligne de reprise (index des lignes nettoyées) si l'usinage s'arrête maintenant.
 pub(super) fn resume_line(a: &App) -> usize {
     a.tool_change_line.unwrap_or_else(|| {
         a.tp.segs
@@ -545,6 +546,14 @@ pub(super) fn resume_line(a: &App) -> usize {
             .map(|s| s.line as usize)
             .unwrap_or(a.job_first)
     })
+}
+
+/// Avancement en lignes du fichier : dernière ligne du programme envoyée, et dernière ligne du programme. Les
+/// commentaires de fin de fichier ne comptent pas : la fin du programme affiche « N / N ».
+pub(super) fn file_progress(a: &App) -> (usize, usize) {
+    let total = a.job.as_ref().map_or(0, |(_, l)| l.len());
+    let at = |n: usize| if n == 0 { 0 } else { file_line(&a.file_lines, n - 1) };
+    (at(a.sent_line.min(total)), at(total))
 }
 
 /// Temps passé à usiner : `elapsed` sans les pauses ni les changements d'outil, qui ne disent rien de la vitesse.
@@ -575,7 +584,7 @@ fn track_job(ui: &AppWindow, a: &mut App) {
         let line = resume_line(a);
         if a.last_resume_save.0.elapsed() > Duration::from_secs(2) && a.last_resume_save.1 != line {
             if let Some(p) = a.job_path.clone() {
-                save_resume(&p, line, a.job_hash);
+                save_resume(&p, file_line(&a.file_lines, line), a.job_hash);
             }
             a.last_resume_save = (Instant::now(), line);
         }
@@ -596,11 +605,12 @@ fn track_job(ui: &AppWindow, a: &mut App) {
             (Some(s), None) => s.elapsed(),
             _ => Duration::ZERO,
         };
+        let (shown, last) = file_progress(a);
         ui.set_progress_lines(
             format!(
                 "{} / {}",
-                group_thousands(&done.to_string()),
-                group_thousands(&total.to_string())
+                group_thousands(&shown.to_string()),
+                group_thousands(&last.to_string())
             )
             .into(),
         );

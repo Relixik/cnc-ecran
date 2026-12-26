@@ -306,3 +306,17 @@ folder; names are checked in `job/files.rs` for both front ends.
 Why: on a machine at 20 mm/s², four real jobs of 699, 700, 305 and 945 s were announced 613, 607, 286 and 521 s; the
 new model gives 693, 694, 303 and 937 s. A folder could not be created from the screen, and on the web Enter in the
 name dialog pressed « Annuler », the form's first submit button.
+
+## 2026-12-24 — Comments stripped strictly, file line numbers everywhere
+What: one cleaner, `grbl::clean_line` (mirrored by `web/gcode.js::clean`), strips `( … )` up to the first `)`
+and everything after a `;` outside parentheses; an unclosed `(` or a stray `)` refuses the file with its line
+number instead of guessing. `job::program::Program` reads a file once: cleaned lines plus the file line of each.
+Every check, the 79-character limit included, runs on the cleaned line. Inside the job (toolpath, resume, link)
+lines are indexed by cleaned line; everything the user reads or types (errors, progress, « Reprendre… », the
+saved resume point, the history) uses file lines. The resume point key became `ligne_fichier=` and history lines
+end with a `f` field: points and lines written by 0.1.2 counted cleaned lines and are no longer offered. The web
+action sends the line as `file_line`, so a page still running the 0.1.2 script is refused instead of resuming one
+line early. G43 is refused at load: GRBL 1.1 has no tool table and would stop the job at that line (error:20),
+maybe with the bit in the stock; files from a Fanuc or Mach3 post that loaded under 0.1.2 must be regenerated.
+Why: a parenthesis inside a comment turned the end of the comment into G-code and refused the file with a
+misleading message, and a resume typed from the line an editor shows started elsewhere once comments preceded it.

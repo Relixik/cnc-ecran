@@ -1,20 +1,23 @@
 "use strict";
-// G-code parsing in the browser: port of grbl::clean_gcode_line, toolpath::parse_from and
+// G-code parsing in the browser: port of grbl::clean_line, toolpath::parse_from and
 // Toolpath::remaining_times. The CB1 only sends the raw file; keep these in step with the Rust code,
 // because the line number the screen publishes (exec_line) indexes the cleaned lines.
 
 const GCODE = (() => {
-  /** Line without comments or spaces, upper case; null if empty. */
+  /** Line without comments or spaces, upper case; null if empty. A comment ends at the first ")"; an unclosed
+   *  "(" or a stray ")" throws: the screen refuses the whole file and shows no preview of it. */
   function clean(line) {
     let out = "";
     let paren = false;
     for (const c of line) {
-      if (c === "(") paren = true;
-      else if (c === ")") paren = false;
-      else if (c === ";" && !paren) break;
-      else if (paren || /\s/.test(c) || c === "/") continue;
+      if (paren) paren = c !== ")";
+      else if (c === "(") paren = true;
+      else if (c === ")") throw new Error("stray )");
+      else if (c === ";") break;
+      else if (/\s/.test(c) || c === "/") continue;
       else out += c >= "a" && c <= "z" ? c.toUpperCase() : c;
     }
+    if (paren) throw new Error("unclosed (");
     return out === "" || out === "%" ? null : out;
   }
 

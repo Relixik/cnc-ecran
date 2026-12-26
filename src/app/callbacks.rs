@@ -187,7 +187,7 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
                 6 => fmt_num(s.grid_step),
                 7 => fmt_num(s.grid_margin),
                 50..=56 => fmt_num(surf_values(s)[(target - 50) as usize]),
-                30 => (a.resume_hint.unwrap_or(0) + 1).to_string(),
+                30 => a.resume_hint.unwrap_or(1).to_string(),
                 40 => ui.get_custom_step().to_string(),
                 41 => ui.get_z_custom_step().to_string(),
                 RENAME => {
@@ -300,7 +300,7 @@ fn keypad(ui: &AppWindow, app: &AppRef) {
             let action = match target {
                 20 => Action::Mdi { line: text },
                 30 => Action::ResumeAt {
-                    line: text.parse::<usize>().unwrap_or(0).saturating_sub(1),
+                    line: text.parse::<usize>().unwrap_or(0),
                     load,
                 },
                 _ => {
@@ -569,7 +569,7 @@ fn file_pages(ui: &AppWindow, app: &AppRef) {
                 {
                     let mut a = app.borrow_mut();
                     if let Some(l) = record.resume_line(a.job_hash) {
-                        a.resume_hint = Some(l.saturating_sub(1));
+                        a.resume_hint = Some(l);
                     }
                 }
                 ui.set_page(2);

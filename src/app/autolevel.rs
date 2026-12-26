@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use crate::job::program;
 use crate::job::toolpath::{self, Toolpath};
 use crate::leveling::heightmap::{self, DEPTH, Grid, HOP, LEVEL_LIMIT, Map, SAFE, SPREAD_WARN, TOUCHES};
 use crate::leveling::level::{self, Leveled};
@@ -177,7 +178,7 @@ pub fn start_grid(a: &mut App) -> Result<Vec<String>, String> {
             wco: [a.wco.x, a.wco.y],
             time: 0,
         };
-        level::apply(lines, &flat, w.map(f64::from)).map_err(|e| format!("Autonivelage impossible, {e}"))?;
+        level::apply(lines, &flat, w.map(f64::from)).map_err(|e| refused(a, e))?;
     }
     let points: Vec<[f64; 2]> = g.order().into_iter().map(|(i, j)| g.point(i, j)).collect();
     let prog = program(a, &points, true)?;
@@ -304,6 +305,14 @@ pub fn finish(a: &mut App, end: Result<(), String>) -> (String, bool) {
     }
 }
 
+/// A refusal of `level::apply`, with the line numbered as in the file.
+fn refused(a: &App, (i, why): (usize, String)) -> String {
+    format!(
+        "Autonivelage impossible, ligne {} {why}",
+        program::file_line(&a.file_lines, i)
+    )
+}
+
 /// The loaded program corrected by the map, checked against the machine travel.
 /// The leveled program and its path (numbered by leveled line), once its travel is checked. The leveled program
 /// holds up to ten times more lines: it is walked once.
@@ -312,7 +321,7 @@ pub fn leveled(a: &App, lines: &[String]) -> Result<(Leveled, Toolpath), String>
         "Autonivelage : la carte a été faite avec une autre origine X/Y. Refais la grille ou désactive l'autonivelage",
     )?;
     let w = a.wpos.ok_or("Position de la fraise inconnue")?;
-    let lv = level::apply(lines, map, w.map(f64::from)).map_err(|e| format!("Autonivelage impossible, {e}"))?;
+    let lv = level::apply(lines, map, w.map(f64::from)).map_err(|e| refused(a, e))?;
     let tp = toolpath::parse_from(&lv.lines, w);
     let problem = limits_text(&travel(a), (!tp.is_empty()).then_some((tp.min, tp.max)));
     if !problem.is_empty() {

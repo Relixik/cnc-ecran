@@ -512,10 +512,26 @@ fn error_after_resume_names_the_program_line() {
     w.handle_cmd(Cmd::StartJob(JobLines {
         lines,
         source: vec![ADDED, ADDED, 10, 11],
+        file_lines: Vec::new(),
     }));
     let evs = run_job(&mut w, &rx, Duration::from_secs(5));
     let why = aborts(&evs);
     assert!(why.first().is_some_and(|m| m.contains("ligne 12 ")), "{why:?}");
+}
+
+/// Comments and blank lines are not sent, but the error names the line of the file the user opens.
+#[test]
+fn an_error_names_the_line_of_the_file() {
+    let (mut w, rx, _) = sim_worker(fast());
+    let lines = ["G21G90", "G0Z2", "G1X5"].map(String::from).to_vec();
+    w.handle_cmd(Cmd::StartJob(JobLines {
+        lines,
+        source: vec![0, 1, 2],
+        file_lines: vec![3, 7, 40],
+    }));
+    let evs = run_job(&mut w, &rx, Duration::from_secs(5));
+    let why = aborts(&evs);
+    assert!(why.first().is_some_and(|m| m.contains("ligne 40 ")), "{why:?}");
 }
 
 /// A board that stops answering while the USB port stays open: the link is declared lost.
@@ -621,6 +637,7 @@ fn autoleveled_pcb_cuts_at_constant_depth_on_a_warped_board() {
     w.handle_cmd(Cmd::StartJob(JobLines {
         lines: lv.lines,
         source: lv.source,
+        file_lines: Vec::new(),
     }));
     let evs = run_job(&mut w, &rx, Duration::from_secs(20));
     assert!(evs.iter().any(|e| matches!(e, Ev::JobDone)), "{:?}", aborts(&evs));

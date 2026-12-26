@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::job::gcode::{code, words};
-use crate::machine::grbl::{Kind, LINE_MAX, clean_gcode_line, forbidden_char};
+use crate::machine::grbl::{Kind, LINE_MAX, clean_line, forbidden_char};
 use crate::machine::link::writes_eeprom;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -127,8 +127,10 @@ pub enum Action {
     StartJob {
         load: u64,
     },
-    /// Line index, 0-based; `load` as for `StartJob`.
+    /// Line of the file, 1-based (comments and blank lines count); `load` as for `StartJob`. Sent as `file_line`:
+    /// a page loaded under 0.1.2 sent a 0-based cleaned index as `line`, refused rather than resumed one line early.
     ResumeAt {
+        #[serde(rename = "file_line")]
         line: usize,
         load: u64,
     },
@@ -181,11 +183,10 @@ fn macros_refusal(macros: &[MacroDef]) -> Option<String> {
             return Some(format!("{name} : {FORBIDDEN_CHAR}, ni ;"));
         }
         // Mesurée comme à la console : GRBL reçoit la ligne sans commentaire ni espace.
-        let clean: Vec<String> = m
-            .commands
-            .iter()
-            .map(|c| clean_gcode_line(c).unwrap_or_default())
-            .collect();
+        let clean: Vec<String> = match m.commands.iter().map(|c| clean_line(c)).collect::<Result<Vec<_>, _>>() {
+            Ok(c) => c.into_iter().flatten().collect(),
+            Err(e) => return Some(format!("{name} : {e}")),
+        };
         if clean.iter().any(|c| c.len() > LINE_MAX) {
             return Some(format!("{name} : commande de plus de {LINE_MAX} caractères utiles"));
         }
@@ -415,7 +416,7 @@ fn machine_unhomed(w: &[(u8, f64)], homed: [bool; 3]) -> bool {
 
 /// A manual line that starts a homing cycle (`$H`, `$HZ`…).
 pub fn starts_homing(line: &str) -> bool {
-    clean_gcode_line(line).is_some_and(|c| c.starts_with("$H"))
+    clean_line(line).ok().flatten().is_some_and(|c| c.starts_with("$H"))
 }
 
 /// Refusal of a machine-coordinate move before homing: with `$22=0`, homing cannot be done at all.
@@ -444,7 +445,10 @@ pub fn line_refusal(line: &str, g: &Gate) -> Option<String> {
     if forbidden_char(line) {
         return Some(FORBIDDEN_CHAR.into());
     }
-    let clean = clean_gcode_line(line).unwrap_or_default();
+    let clean = match clean_line(line) {
+        Ok(c) => c.unwrap_or_default(),
+        Err(e) => return Some(format!("Commande refusée : {e}")),
+    };
     if clean.len() > LINE_MAX {
         return Some(format!(
             "Commande trop longue pour GRBL ({LINE_MAX} caractères utiles au maximum)"
@@ -636,7 +640,7 @@ pub fn label(action: &Action) -> String {
         LoadFile { path } => format!("{} chargé", path.file_name().unwrap_or_default().to_string_lossy()),
         ReloadResume => "programme interrompu rechargé".into(),
         StartJob { .. } => "lancement de l'usinage".into(),
-        ResumeAt { line, .. } => format!("reprise à la ligne {}", line.saturating_add(1)),
+        ResumeAt { line, .. } => format!("reprise à la ligne {line}"),
         ResumeToolChange => "reprise après changement d'outil".into(),
         ProbeGrid { .. } => "palpage de la grille".into(),
         CheckFlatness { .. } => "contrôle de planéité".into(),

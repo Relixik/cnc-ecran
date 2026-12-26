@@ -173,53 +173,37 @@ pub fn parse_line(raw: &str) -> Line {
 /// Caractères utiles par ligne : `LINE_BUFFER_SIZE` de GRBL (80) moins la fin de ligne.
 pub const LINE_MAX: usize = 79;
 
-/// Première ligne trop longue pour GRBL une fois nettoyée : (numéro dans le fichier, longueur).
-pub fn too_long_line(text: &str) -> Option<(usize, usize)> {
-    text.lines().enumerate().find_map(|(i, l)| {
-        clean_gcode_line(l)
-            .filter(|c| c.len() > LINE_MAX)
-            .map(|c| (i + 1, c.len()))
-    })
-}
-
 /// GRBL exécute `!`, `~`, `?`, 0x18 et tout octet >= 0x80 comme commandes temps réel où qu'ils soient, et un saut de
 /// ligne décalerait le comptage de caractères de la liaison.
 pub fn forbidden_char(line: &str) -> bool {
     line.bytes().any(|b| !(0x20..0x7f).contains(&b) || b"!~?".contains(&b))
 }
 
-/// Première ligne (numérotation du fichier) dont la partie envoyée contient un octet que GRBL exécuterait en temps
-/// réel.
-pub fn forbidden_char_line(text: &str) -> Option<usize> {
-    text.lines()
-        .enumerate()
-        .find_map(|(i, l)| clean_gcode_line(l).filter(|c| forbidden_char(c)).map(|_| i + 1))
-}
+pub const UNCLOSED_COMMENT: &str = "parenthèse « ( » jamais fermée";
+pub const UNOPENED_COMMENT: &str = "« ) » sans « ( » avant elle";
 
-/// Première ligne (numérotation du fichier) portant une commande système GRBL (`$H`, `$X`, `$J=`…) : dans un usinage
-/// elle contournerait les garde-fous, et `$H` laisse GRBL muet au-delà du chien de garde de la liaison.
-pub fn system_command_line(text: &str) -> Option<usize> {
-    text.lines()
-        .enumerate()
-        .find_map(|(i, l)| clean_gcode_line(l).filter(|c| c.starts_with('$')).map(|_| i + 1))
-}
-
-/// Retire commentaires et espaces d'une ligne de G-code, et `/` que GRBL jette aussi (`protocol.c`). Renvoie None si
-/// la ligne est vide.
-pub fn clean_gcode_line(line: &str) -> Option<String> {
+/// Seul nettoyage d'une ligne de G-code, pour tout ce qui lit ou envoie du G-code : retire les commentaires `( … )`
+/// (fin à la première `)`, un `;` dedans en fait partie) et ce qui suit un `;` hors parenthèses, les espaces et `/`,
+/// que GRBL jette aussi (`protocol.c`), et met en majuscules. `Ok(None)` pour une ligne vide ou `%`. Une parenthèse
+/// jamais fermée ou une `)` isolée est refusée : GRBL jetterait la suite de la ligne ou garderait la `)`, on ne devine
+/// pas ce que voulait la FAO.
+pub fn clean_line(line: &str) -> Result<Option<String>, &'static str> {
     let mut out = String::with_capacity(line.len());
     let mut in_paren = false;
     for c in line.chars() {
         match c {
+            _ if in_paren => in_paren = c != ')',
             '(' => in_paren = true,
-            ')' => in_paren = false,
-            ';' if !in_paren => break,
-            _ if in_paren => {}
+            ')' => return Err(UNOPENED_COMMENT),
+            ';' => break,
             c if c.is_whitespace() || c == '/' => {}
             c => out.push(c.to_ascii_uppercase()),
         }
     }
-    if out.is_empty() || out == "%" { None } else { Some(out) }
+    if in_paren {
+        return Err(UNCLOSED_COMMENT);
+    }
+    Ok((!out.is_empty() && out != "%").then_some(out))
 }
 
 /// État simplifié pour l'interface.
@@ -424,15 +408,60 @@ mod tests {
         }
     }
 
+    fn clean(l: &str) -> Option<String> {
+        clean_line(l).unwrap()
+    }
+
     #[test]
     fn gcode_cleaning() {
-        assert_eq!(clean_gcode_line("G1 X10 Y2 ; commentaire").as_deref(), Some("G1X10Y2"));
-        assert_eq!(clean_gcode_line("(entete) g0 z5 (fin)").as_deref(), Some("G0Z5"));
-        assert_eq!(clean_gcode_line("   ; rien"), None);
-        assert_eq!(clean_gcode_line("%"), None);
+        assert_eq!(clean("G1 X10 Y2 ; commentaire").as_deref(), Some("G1X10Y2"));
+        assert_eq!(clean("(entete) g0 z5 (fin)").as_deref(), Some("G0Z5"));
+        assert_eq!(clean("   ; rien"), None);
+        assert_eq!(clean("%"), None);
+        assert_eq!(clean(""), None);
         // GRBL drops `/` (block delete is not supported): the travel check must see X100, as the board does.
-        assert_eq!(clean_gcode_line("G0X1/00").as_deref(), Some("G0X100"));
-        assert_eq!(clean_gcode_line("/"), None);
+        assert_eq!(clean("G0X1/00").as_deref(), Some("G0X100"));
+        assert_eq!(clean("/"), None);
+    }
+
+    /// The EasyShape5000 comment that the 80-character rule must not count.
+    #[test]
+    fn a_long_cam_comment_cleans_to_nothing() {
+        let l = r#"(easycam op n=1 type=profile tool=1 file="Trace 2" feed=1200 plunge=150 spindle=8000 depth=3 step=1 zmin=-3)"#;
+        assert_eq!(l.len(), 108);
+        assert_eq!(clean(l), None);
+        assert_eq!(clean(&format!("{l}\r")), None, "CRLF");
+    }
+
+    #[test]
+    fn comments_anywhere_in_a_line() {
+        assert_eq!(clean("G1 X10 (texte) Y5 F150").as_deref(), Some("G1X10Y5F150"));
+        assert_eq!(clean("(a ; b) G0 Z5").as_deref(), Some("G0Z5"));
+        assert_eq!(
+            clean("G0 (un) X1 (deux) Y2 ; trois (quatre)").as_deref(),
+            Some("G0X1Y2")
+        );
+        assert_eq!(
+            clean("G0 X1 ; fin ) ("),
+            Some("G0X1".into()),
+            "after ;, everything is comment"
+        );
+        assert_eq!(
+            clean("(n° pièce : épaisseur 3 mm, forêt Ø6) G0 Z5\r").as_deref(),
+            Some("G0Z5")
+        );
+        assert_eq!(clean("  G0 Z5  \r").as_deref(), Some("G0Z5"));
+        // The comment ends at the first `)`: an opening `(` inside it is text.
+        assert_eq!(clean("(outil (plat) G0 Z5").as_deref(), Some("G0Z5"));
+        assert_eq!(clean(&format!("G0 Z5 ({})", "x".repeat(200))).as_deref(), Some("G0Z5"));
+    }
+
+    #[test]
+    fn broken_comments_are_refused() {
+        assert_eq!(clean_line("G0 X1 (pas fermé"), Err(UNCLOSED_COMMENT));
+        assert_eq!(clean_line("(fraise 3mm (plate) longueur 38)"), Err(UNOPENED_COMMENT));
+        assert_eq!(clean_line("G0 X1 ) Y2"), Err(UNOPENED_COMMENT));
+        assert_eq!(clean_line("G0 X1 ; (pas fermé, mais après ;"), Ok(Some("G0X1".into())));
     }
 
     /// Every GRBL 1.1 error (1 to 38, 18 and 19 unused) and alarm (1 to 9) has a French explanation.
@@ -447,38 +476,5 @@ mod tests {
         assert!(error_text(24).contains("axes"), "{}", error_text(24));
         // GRBL also locks G-code out during a jog (protocol.c: STATE_ALARM | STATE_JOG).
         assert!(error_text(9).contains("déplacement manuel"), "{}", error_text(9));
-    }
-
-    #[test]
-    fn too_long_lines_are_found_with_their_file_line() {
-        let ok = format!("(long commentaire {})\nG1 X1 Y2 F100", "x".repeat(100));
-        assert_eq!(too_long_line(&ok), None);
-        let bad = format!("G21\n\nG1 X{} F100", "1".repeat(80));
-        assert_eq!(too_long_line(&bad), Some((3, 87)));
-    }
-
-    /// GRBL runs `!`, `~`, `?` and bytes >= 0x80 as real-time commands wherever they are: a damaged file would
-    /// pause, resume or toggle the coolant mid-job. Comments are stripped before sending, so they may hold them.
-    #[test]
-    fn realtime_bytes_in_a_file_are_found_with_their_line() {
-        assert_eq!(forbidden_char_line("G21\n(pièce n°2 ! ?)\nG0 X1 ; fin ~\n"), None);
-        assert_eq!(forbidden_char_line("G21\nG0 X1\nG1 X2! F100\n"), Some(3));
-        assert_eq!(forbidden_char_line("G1 Xé1"), Some(1));
-        assert_eq!(forbidden_char_line("G0 X1\tY2"), None, "tab is whitespace, removed");
-        for example in [
-            include_str!("../../gcodes/exemple_carre.nc"),
-            include_str!("../../gcodes/exemple_changement_outil.nc"),
-            include_str!("../../gcodes/exemple_poche.nc"),
-        ] {
-            assert_eq!(forbidden_char_line(example), None);
-        }
-    }
-
-    /// A `$` line streamed as part of a job bypasses the guards, and `$H` silences GRBL past the link watchdog.
-    #[test]
-    fn system_commands_in_a_file_are_found_with_their_line() {
-        assert_eq!(system_command_line("G21\n(voir $H)\nG0 X1 ; $X\n"), None);
-        assert_eq!(system_command_line("G21\n\n $H\nG0 X1\n"), Some(3));
-        assert_eq!(system_command_line("$J=G91X1F100"), Some(1));
     }
 }

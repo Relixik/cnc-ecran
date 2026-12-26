@@ -173,7 +173,7 @@ fn connection_keeps_the_web_server_error_visible() {
         connected_msg(None, false, None, "COM3"),
         ("Connecté à COM3".to_string(), false)
     );
-    let pending = (PathBuf::from("/g/boite.nc"), 41);
+    let pending = (PathBuf::from("/g/boite.nc"), 42);
     let (text, error) = connected_msg(Some(&pending), false, web, "COM3");
     assert!(
         text.starts_with("Usinage de boite.nc interrompu à la ligne 42") && error,
@@ -457,7 +457,7 @@ fn the_travel_is_checked_again_during_a_tool_change() {
 #[test]
 fn the_resume_line_is_offered_only_for_the_same_content() {
     let saved = super::job::parse_resume(&format!(
-        "fichier=/g/plaque.nc\nligne=5000\nempreinte={:016x}\n",
+        "fichier=/g/plaque.nc\nligne_fichier=5000\nempreinte={:016x}\n",
         text_hash("G0X1\nG1Z-1\n")
     ));
     let (path, line, hash) = saved.clone().unwrap();
@@ -467,13 +467,19 @@ fn the_resume_line_is_offered_only_for_the_same_content() {
     assert_eq!(offer("/g/plaque.nc", "G0X1\nG1Z-1\n"), ResumeOffer::Line(5000));
     assert_eq!(offer("/g/plaque.nc", "G0X2\nG1Z-1\n"), ResumeOffer::Changed);
     assert_eq!(offer("/g/autre.nc", "G0X1\nG1Z-1\n"), ResumeOffer::None);
-    // A point saved before the fingerprint existed keeps the old behaviour.
-    let old = super::job::parse_resume("fichier=/g/plaque.nc\nligne=7\n").unwrap();
-    assert_eq!(old.2, None);
+    // Without a fingerprint, the line is offered.
+    let bare = super::job::parse_resume("fichier=/g/plaque.nc\nligne_fichier=7\n").unwrap();
+    assert_eq!(bare.2, None);
     assert_eq!(
-        resume_offer(Some(&(old.0, old.1)), None, std::path::Path::new("/g/plaque.nc"), 1),
+        resume_offer(Some(&(bare.0, bare.1)), None, std::path::Path::new("/g/plaque.nc"), 1),
         ResumeOffer::Line(7)
     );
+    // `ligne=` (0.1.2 and older) counted the lines without comments: read as a file line, it would shift the resume.
+    let old = format!(
+        "fichier=/g/plaque.nc\nligne=7\nempreinte={:016x}\n",
+        text_hash("G0X1\n")
+    );
+    assert_eq!(super::job::parse_resume(&old), None);
 }
 
 /// The screen's list gives relative paths, the web and the history canonical ones: the same file must get its
@@ -517,14 +523,16 @@ fn resume_without_homing_refuses_a_program_that_clears_in_machine_z() {
     ]
     .map(String::from)
     .to_vec();
-    let e = resume_raise(&a, &prog, 1.0).unwrap_err();
-    assert!(e.contains("ligne 5"), "{e}");
-    assert_eq!(
-        resume_raise(&a, &prog[..4], 1.0).map(|r| r.line()).as_deref(),
-        Ok("G21 G90 G0 Z1")
-    );
+    a.prog_machine = crate::job::gcode::machine_moves(&prog);
+    // The G53 sits at line 9 of the file, under comments.
+    a.file_lines = vec![1, 2, 3, 4, 9, 10, 11];
+    let e = resume_raise(&a, 1.0).unwrap_err();
+    assert!(e.contains("ligne 9"), "{e}");
+    a.prog_machine = crate::job::gcode::machine_moves(&prog[..4]);
+    assert_eq!(resume_raise(&a, 1.0).map(|r| r.line()).as_deref(), Ok("G21 G90 G0 Z1"));
+    a.prog_machine = crate::job::gcode::machine_moves(&prog);
     a.homed = [true; 3];
-    assert!(resume_raise(&a, &prog, 1.0).is_ok(), "homed: G53 to the top");
+    assert!(resume_raise(&a, 1.0).is_ok(), "homed: G53 to the top");
 }
 
 /// Without Z homing, REPRENDRE after an M6 goes back over the clamps at least as high as the program had cleared in
@@ -548,7 +556,7 @@ fn tool_change_resume_without_homing_stays_as_high_as_the_m6() {
     a.tp = toolpath::parse_from(&["G0Z45".to_string()], [0.0; 3]);
     assert_eq!(tool_change_raise(&a).line(), "G21 G53 G0 Z25");
     a.homed = [true; 3];
-    let top = resume_raise(&a, &[], a.tp.max[2]).map(|r| r.line());
+    let top = resume_raise(&a, a.tp.max[2]).map(|r| r.line());
     assert_eq!(Ok(tool_change_raise(&a).line()), top, "homed: top of the travel");
 }
 
@@ -945,13 +953,17 @@ fn machine_moves_outside_the_travel_are_flagged() {
         target: [None, None, Some(z)],
     };
     let (lo, hi) = ([-400.0, -400.0, -78.0], [-1.0, -1.0, -1.0]);
-    assert_eq!(machine_text(&[mv(9, 530, -1.0)], lo, hi), "");
-    let t = machine_text(&[mv(41, 280, 0.0)], lo, hi);
+    assert_eq!(machine_text(&[mv(9, 530, -1.0)], &[], lo, hi), "");
+    let t = machine_text(&[mv(41, 280, 0.0)], &[], lo, hi);
     assert!(t.contains("ligne 42") && t.contains("G28"), "{t}");
-    let t = machine_text(&[mv(3, 530, 0.0)], lo, hi);
-    assert!(t.contains("ligne 4") && t.contains("Z0"), "{t}");
+    // Numbered as in the file: cleaned line 1 is file line 7.
+    let t = machine_text(&[mv(1, 530, 0.0)], &[3, 7], lo, hi);
+    assert!(t.contains("ligne 7") && t.contains("Z0"), "{t}");
     // Origin forced to 0: machine 0 is the pulled-off position, inside the travel.
-    assert_eq!(machine_text(&[mv(41, 280, 0.0)], [0.0; 3], [400.0, 400.0, 78.0]), "");
+    assert_eq!(
+        machine_text(&[mv(41, 280, 0.0)], &[], [0.0; 3], [400.0, 400.0, 78.0]),
+        ""
+    );
 }
 
 /// With `$22=0` GRBL sets machine 0 where the bit was at power-up: G53, G28 and G30 go to a point that means
@@ -1590,7 +1602,8 @@ fn a_leveled_resume_starts_at_the_chosen_line() {
     a.job = Some(("a.nc".into(), prog.iter().map(|s| s.to_string()).collect()));
     ui.set_job_loaded(true);
     let load = a.load_id;
-    let r = super::perform::perform(&ui, &mut a, Action::ResumeAt { load, line: 5 }, Origin::Screen);
+    // File line 6: no comments, so cleaned line 5.
+    let r = super::perform::perform(&ui, &mut a, Action::ResumeAt { load, line: 6 }, Origin::Screen);
     assert_eq!(r, Ok(()), "{}", travel_warning(&a, false));
     let Some(Cmd::StartJob(job)) = rx.try_iter().find(|c| matches!(c, Cmd::StartJob(_))) else {
         panic!("no job sent");
@@ -2072,4 +2085,103 @@ fn the_files_page_walks_folders() {
     super::file_list::refresh_files(&ui, &mut app.borrow_mut());
     assert_eq!(shown(&ui), ("".into(), vec!["y.nc".into()]));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Comments and blank lines are never sent, but every number the user reads or types is the file's: the resume at a
+/// comment starts at the next program line, and the progress and the stop name file lines.
+#[test]
+fn a_resume_after_comments_uses_the_lines_of_the_file() {
+    use crate::actions::Origin;
+    use crate::machine::link::{ADDED, Cmd, Ev};
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    // This machine's travel is positive from the homing corner: the work zero inside it.
+    a.wco = crate::machine::grbl::Pos {
+        x: 100.0,
+        y: 100.0,
+        z: -40.0,
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    a.tx = tx;
+    let dir = std::env::temp_dir().join(format!("cnc-file-lines-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("commentaires.nc");
+    let easyshape = r#"(easycam op n=1 type=profile tool=1 file="Trace 2" feed=1200 plunge=150 spindle=8000 depth=3 step=1 zmin=-3)"#;
+    std::fs::write(
+        &path,
+        format!("{easyshape}\r\nG21 G90\r\n(approche)\r\nG0 Z5\r\nG0 X10 Y10\r\nG1 Z-1 F150\r\n(passe 1)\r\n; fin de l'approche\r\nG1 X30\r\nG1 Y30\r\nG0 Z5\r\n"),
+    )
+    .unwrap();
+    super::job::load_file(&ui, &mut a, path).unwrap();
+    assert_eq!(a.file_lines, [2, 4, 5, 6, 9, 10, 11]);
+    // No resume file written into the directory every test App reads.
+    a.job_path = None;
+    let load = a.load_id;
+    let refused = |a: &mut App, line| super::perform::perform(&ui, a, Action::ResumeAt { load, line }, Origin::Screen);
+    // The first program line (file line 2) has nothing before it; past file line 11 there is nothing left to run.
+    for line in [0, 2, 12] {
+        assert_eq!(
+            refused(&mut a, line),
+            Err("Ligne à choisir entre 4 et 11".into()),
+            "{line}"
+        );
+    }
+    // File line 7 is a comment: the resume starts at « G1 X30 », file line 9, cleaned line 4.
+    let r = super::perform::perform(&ui, &mut a, Action::ResumeAt { load, line: 7 }, Origin::Screen);
+    assert_eq!(r, Ok(()), "{}", travel_warning(&a, false));
+    let Some(Cmd::StartJob(job)) = rx.try_iter().find(|c| matches!(c, Cmd::StartJob(_))) else {
+        panic!("no job sent");
+    };
+    let first = job.source.iter().position(|&s| s != ADDED).unwrap();
+    assert_eq!((job.source[first], job.lines[first].as_str()), (4, "G1X30"));
+    assert_eq!(job.file_lines, a.file_lines);
+    assert_eq!(a.job_first, 4);
+    assert_eq!(
+        a.start_notice.as_ref().map(|n| n.0.as_str()),
+        Some("Reprise à la ligne 9")
+    );
+    super::events::on_event(&ui, &mut a, Ev::JobStarted(job.lines.len()));
+    super::events::on_event(
+        &ui,
+        &mut a,
+        Ev::JobProgress {
+            acked: 8,
+            total: job.lines.len(),
+            line: 5,
+        },
+    );
+    assert_eq!(super::events::file_progress(&a), (9, 11));
+    super::events::on_event(&ui, &mut a, Ev::JobAborted("STOP".into()));
+    assert_eq!(a.resume_hint, Some(9));
+    assert!(
+        ui.get_message().contains("reprise possible à la ligne 9"),
+        "{}",
+        ui.get_message()
+    );
+}
+
+/// A stop during a tool change resumes at the M6, in file lines, even with comments before it: the link reports the
+/// M6 by its file line, and the App keeps both numberings apart.
+#[test]
+fn a_stop_during_a_tool_change_after_comments_resumes_at_the_m6() {
+    use crate::machine::link::Ev;
+    let ui = crate::testutil::window();
+    let mut a = homed_app("VZH", 3, [100.0, 100.0, -10.0]);
+    let dir = std::env::temp_dir().join(format!("cnc-m6-lines-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("m6.nc");
+    std::fs::write(
+        &path,
+        "(outil 1)\nG21 G90\n\n(passe)\nG0 Z5\nG1 Z-1 F150\n(changement)\nT2 M6\nG1 X10\n",
+    )
+    .unwrap();
+    super::job::load_file(&ui, &mut a, path).unwrap();
+    assert_eq!(a.file_lines, [2, 5, 6, 8, 9]);
+    a.job_path = None;
+    super::events::on_event(&ui, &mut a, Ev::JobStarted(5));
+    super::events::on_event(&ui, &mut a, Ev::ToolChange { tool: Some(2), line: 8 });
+    assert_eq!(a.tool_change_line, Some(3), "cleaned index of « T2M6 »");
+    super::events::on_event(&ui, &mut a, Ev::JobAborted("STOP".into()));
+    assert_eq!(a.resume_hint, Some(8));
+    let _ = std::fs::remove_dir_all(&dir);
 }

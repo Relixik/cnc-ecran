@@ -15,7 +15,7 @@ slint::include_modules!();
 use std::time::Instant;
 
 use job::toolpath::{self, Renderer, Scene, View};
-use machine::{grbl, link};
+use machine::link;
 
 fn main() -> Result<(), slint::PlatformError> {
     // `cnc-ecran --bench fichier.nc` : mesure le temps de lecture et de rendu du parcours.
@@ -44,7 +44,13 @@ fn bench(path: &str) {
         }
     };
     let t0 = Instant::now();
-    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
+    let lines = match crate::job::program::Program::clean(&text) {
+        Ok(p) => p.lines,
+        Err(e) => {
+            eprintln!("{path} : {e}");
+            return;
+        }
+    };
     let tp = toolpath::parse_from(&lines, [0.0; 3]);
     println!(
         "{} lignes, {} segments, lecture {:?}",

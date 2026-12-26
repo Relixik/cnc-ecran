@@ -195,7 +195,7 @@ mod tests {
         assert!(prog.iter().any(|l| l.contains("G94")), "{prog:?}");
         let lines: Vec<String> = prog
             .iter()
-            .filter_map(|l| crate::machine::grbl::clean_gcode_line(l))
+            .filter_map(|l| crate::machine::grbl::clean_line(l).unwrap())
             .collect();
         assert!(lines.iter().all(|l| l.len() <= crate::machine::grbl::LINE_MAX));
         let mut t = Tracker::new([0.0, 0.0, 0.0]);
@@ -220,7 +220,7 @@ mod tests {
             .program()
             .unwrap()
             .iter()
-            .filter_map(|l| crate::machine::grbl::clean_gcode_line(l))
+            .filter_map(|l| crate::machine::grbl::clean_line(l).unwrap())
             .collect();
         let program = f64::from(crate::job::toolpath::parse(&lines).estimate(0, &kin));
         let announced = job().seconds(&kin);

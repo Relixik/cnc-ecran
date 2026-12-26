@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::job::gcode::{self, Modal, code, raw_words, words};
+use crate::job::program::file_line;
 use crate::machine::grbl::{self, Line, Status};
 use crate::machine::sim::Sim;
 
@@ -117,6 +118,8 @@ pub enum Ev {
 pub struct JobLines {
     pub lines: Vec<String>,
     pub source: Vec<u32>,
+    /// Ligne du fichier (à partir de 1) de chaque ligne du programme, pour les messages ; vide : même numérotation.
+    pub file_lines: Vec<u32>,
 }
 
 pub const ADDED: u32 = u32::MAX;
@@ -124,7 +127,11 @@ pub const ADDED: u32 = u32::MAX;
 impl From<Vec<String>> for JobLines {
     fn from(lines: Vec<String>) -> Self {
         let source = (0..lines.len() as u32).collect();
-        JobLines { lines, source }
+        JobLines {
+            lines,
+            source,
+            file_lines: Vec::new(),
+        }
     }
 }
 
@@ -140,6 +147,7 @@ enum Origin {
 struct Job {
     lines: Vec<String>,
     source: Vec<u32>,
+    file_lines: Vec<u32>,
     next: usize,
     acked: usize,
     /// Toutes les lignes sont acquittées ; GRBL termine les mouvements de sa file.
@@ -151,9 +159,12 @@ struct Job {
 }
 
 impl Job {
-    /// Numéro (à partir de 1) dans le programme de la ligne `idx` envoyée ; `None` dans le préambule d'une reprise.
+    /// Ligne du fichier (à partir de 1) de la ligne `idx` envoyée ; `None` dans le préambule d'une reprise.
     fn program_line(&self, idx: usize) -> Option<usize> {
-        self.source.get(idx).filter(|&&s| s != ADDED).map(|&s| s as usize + 1)
+        self.source
+            .get(idx)
+            .filter(|&&s| s != ADDED)
+            .map(|&s| file_line(&self.file_lines, s as usize))
     }
 
     /// Lignes du programme acquittées : jusqu'à la dernière ligne acquittée qui en vient, sinon la première
@@ -473,12 +484,16 @@ impl Worker {
                 } else {
                     // Nettoyée comme GRBL le fait (espaces, commentaires, majuscules) : un long commentaire
                     // déborderait son tampon de réception quand il ne lit pas (Hold). Un commentaire seul n'envoie rien.
-                    let clean = grbl::clean_gcode_line(&line);
-                    let unlock = clean.as_deref().is_some_and(|l| l == "$X" || l.starts_with("$H"));
-                    self.user_q.extend(clean);
-                    if unlock && std::mem::take(&mut self.probe_modal) {
-                        // `$G` relu après : celui de l'alarme a montré le G91 que G90G80 efface.
-                        self.user_q.extend(["G90G80".into(), "$G".into()]);
+                    match grbl::clean_line(&line) {
+                        Err(e) => self.emit(Ev::LineRefused(format!("« {line} » non envoyée : {e}"))),
+                        Ok(clean) => {
+                            let unlock = clean.as_deref().is_some_and(|l| l == "$X" || l.starts_with("$H"));
+                            self.user_q.extend(clean);
+                            if unlock && std::mem::take(&mut self.probe_modal) {
+                                // `$G` relu après : celui de l'alarme a montré le G91 que G90G80 efface.
+                                self.user_q.extend(["G90G80".into(), "$G".into()]);
+                            }
+                        }
                     }
                 }
                 self.publish_homing(true);
@@ -517,7 +532,11 @@ impl Worker {
             Cmd::StartJob(_) if self.job.is_some() => {
                 self.emit(Ev::JobRefused("un usinage est déjà en cours".into()));
             }
-            Cmd::StartJob(JobLines { lines, source }) => {
+            Cmd::StartJob(JobLines {
+                lines,
+                source,
+                file_lines,
+            }) => {
                 if lines.is_empty() || source.len() != lines.len() {
                     self.emit(Ev::JobRefused("programme vide".into()));
                 } else {
@@ -525,6 +544,7 @@ impl Worker {
                     self.job = Some(Job {
                         lines,
                         source,
+                        file_lines,
                         next: 0,
                         acked: 0,
                         draining: false,
@@ -1024,7 +1044,9 @@ impl Worker {
                         j.suspended = !check;
                         // La ligne M6 (sans M6) sera envoyée à la reprise ; le T peut être sur une ligne d'avant.
                         let tool = Modal::after(&j.lines[..=j.next]).tool;
-                        let line = j.program_line(j.next).unwrap_or(j.program_done() + 1);
+                        let line = j
+                            .program_line(j.next)
+                            .unwrap_or(file_line(&j.file_lines, j.program_done()));
                         (!check).then_some((tool, line))
                     }
                     _ => None,

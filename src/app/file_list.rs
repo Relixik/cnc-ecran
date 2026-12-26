@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use slint::{ModelRc, VecModel};
 
+use crate::job::program::Program;
 use crate::job::toolpath::{self, Kinematics, Renderer, Scene, Toolpath, View};
 use crate::job::{files, history};
-use crate::machine::grbl;
 use crate::settings;
 use crate::{AppWindow, FileEntry};
 
@@ -119,7 +119,7 @@ pub(super) fn file_entry(a: &App, p: &Path, now: u64) -> FileEntry {
         .map(|d| format!("  ·  modifié {}", fmt_ago(now.saturating_sub(d.as_secs()))))
         .unwrap_or_default();
     let badge = match &a.pending_resume {
-        Some((r, line)) if same_file(r, p) => format!("interrompu L{}", line + 1),
+        Some((r, line)) if same_file(r, p) => format!("interrompu L{line}"),
         _ if a.job_path.as_deref().is_some_and(|j| same_file(j, p)) => "chargé".into(),
         _ => String::new(),
     };
@@ -145,11 +145,13 @@ pub(super) fn history_entry(r: &history::Record, now: u64) -> FileEntry {
     }
 }
 
-/// Nombre de lignes et parcours d'un fichier de la liste, lus une fois pour le détail et l'aperçu.
+/// Nombre de lignes (jusqu'à la dernière ligne du programme, comme l'avancement) et parcours d'un fichier de la
+/// liste, lus une fois pour le détail et l'aperçu.
 pub(super) fn read_program(p: &Path) -> Option<(usize, Toolpath)> {
     let text = files::read_for_load(p).ok()?;
-    let lines: Vec<String> = text.lines().filter_map(grbl::clean_gcode_line).collect();
-    Some((lines.len(), toolpath::parse_from(&lines, [0.0; 3])))
+    let prog = Program::clean(&text).ok()?;
+    let n = prog.file_lines.last().map_or(0, |&n| n as usize);
+    Some((n, toolpath::parse_from(&prog.lines, [0.0; 3])))
 }
 
 /// Petit aperçu 3D du parcours d'un fichier de la liste, cadré sur le programme.

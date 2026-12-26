@@ -572,17 +572,16 @@ mod tests {
     /// comment, the replacement character is refused later by the forbidden-character check.
     #[test]
     fn loading_accepts_a_non_utf8_comment() {
+        use crate::job::program::Program;
         let r = roots("latin1");
         let p = r.gcodes.join("latin1.nc");
         std::fs::write(&p, b"(\xc9bauche)\nG0 X1").unwrap();
         let text = read_for_load(&p).unwrap();
         assert!(text.ends_with(")\nG0 X1"), "{text}");
-        assert_eq!(crate::machine::grbl::forbidden_char_line(&text), None);
+        assert!(Program::load(&text).is_ok());
         std::fs::write(&p, b"G0 X1\xc9").unwrap();
-        assert_eq!(
-            crate::machine::grbl::forbidden_char_line(&read_for_load(&p).unwrap()),
-            Some(1)
-        );
+        let e = Program::load(&read_for_load(&p).unwrap()).unwrap_err();
+        assert!(e.starts_with("Ligne 1 du fichier : caractère"), "{e}");
     }
 
     #[test]

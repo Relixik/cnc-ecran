@@ -51,8 +51,9 @@ fn fmt(v: f64, decimals: usize) -> String {
     if s == "-0" { "0".into() } else { s.to_string() }
 }
 
-/// `lines`: cleaned program; `start`: current work position (mm), where the first move starts from.
-pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, String> {
+/// `lines`: cleaned program; `start`: current work position (mm), where the first move starts from. A refusal names
+/// the index of the refused line in `lines`, for the caller to turn into a file line.
+pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, (usize, String)> {
     let mut t = Tracker::new(start);
     // Where GRBL really is (mm, corrected); NaN after a tool change, when the user moved the tool by hand.
     let mut actual = start;
@@ -63,7 +64,7 @@ pub fn apply(lines: &[String], map: &Map, start: [f64; 3]) -> Result<Leveled, St
     };
     let corr = |p: [f64; 3]| if p[2] < LEVEL_LIMIT { map.at(p[0], p[1]) } else { 0.0 };
     for (idx, line) in lines.iter().enumerate() {
-        let err = |why: &str| format!("ligne {} « {line} » : {why}", idx + 1);
+        let err = |why: &str| (idx, format!("« {line} » : {why}"));
         let w = words(line);
         let mut codes = w.iter().filter(|&&(c, _)| c == b'G').map(|&(_, v)| code(v));
         if let Some(why) = codes.find_map(refusal) {
@@ -307,7 +308,7 @@ mod tests {
     fn arcs_and_frame_changes_are_refused_with_the_file_line() {
         let m = map(|_, _| 0.0);
         let e = apply(&lines(&["G0Z1", "G2X10Y0I5J0"]), &m, [0.0; 3]).err().unwrap();
-        assert!(e.starts_with("ligne 2 ") && e.contains("arc"), "{e}");
+        assert!(e.0 == 1 && e.1.contains("arc"), "{e:?}");
         for bad in ["G92X0", "G53G0Z-1", "G38.2Z-5F10", "G93", "G28", "G43.1Z2"] {
             assert!(apply(&lines(&[bad]), &m, [0.0; 3]).is_err(), "{bad}");
         }
@@ -323,7 +324,7 @@ mod tests {
         let e = apply(&lines(&["G91", "G1Z-0.1F50", "M6", "X10"]), &m, [0.0; 3])
             .err()
             .unwrap();
-        assert!(e.contains("G91"), "{e}");
+        assert!(e.1.contains("G91"), "{e:?}");
     }
 
     #[test]

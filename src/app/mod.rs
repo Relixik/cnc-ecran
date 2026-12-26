@@ -65,6 +65,8 @@ pub(super) struct App {
     /// Fichier ou dossier à renommer ou à déplacer, retenu à l'ouverture de la fenêtre : la liste peut changer dessous.
     files_target: Option<PathBuf>,
     job: Option<(String, Vec<String>)>,
+    /// Ligne du fichier (à partir de 1) de chaque ligne de `job` : ce que l'utilisateur lit et saisit.
+    file_lines: Vec<u32>,
     job_running: bool,
     job_start: Option<Instant>,
     job_end: Option<Instant>,
@@ -115,7 +117,7 @@ pub(super) struct App {
     cut_zone: Option<([f64; 2], [f64; 2])>,
     /// Repères (G54…G59) choisis par le programme chargé.
     prog_wcs: Vec<String>,
-    /// Déplacements en cotes machine (G53, G28, G30) du programme chargé.
+    /// Déplacements en cotes machine (G53, G28, G30) du programme chargé, `line` : index dans `job` (voir `file_lines`).
     prog_machine: Vec<gcode::MachineMove>,
     /// Le programme chargé bouge avant de choisir ses unités, son mode absolu/relatif (`gcode::open_modes`).
     prog_open_modes: (bool, bool),
@@ -130,9 +132,9 @@ pub(super) struct App {
     wcs: String,
     /// Repère actif avant un redémarrage de GRBL, quand ce n'était pas G54 ; vidé quand l'utilisateur choisit un repère.
     wcs_lost: String,
-    /// Ligne proposée pour une reprise (index à partir de 0).
+    /// Ligne du fichier proposée pour une reprise (à partir de 1).
     resume_hint: Option<usize>,
-    /// Reprise mémorisée au démarrage (fichier, ligne) après une coupure.
+    /// Reprise mémorisée au démarrage (fichier, ligne du fichier à partir de 1) après une coupure.
     pending_resume: Option<(PathBuf, usize)>,
     /// Empreinte du fichier de `pending_resume` ; `None` pour un point enregistré avant l'empreinte.
     resume_hash: Option<u64>,
@@ -249,6 +251,7 @@ impl App {
             files_auto: true,
             files_target: None,
             job: None,
+            file_lines: Vec::new(),
             job_running: false,
             job_start: None,
             job_end: None,

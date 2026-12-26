@@ -774,7 +774,7 @@ function fileBrowser(root) {
         const sel = !e.dir && viewState.preview === e.name ? " sel" : "";
         return `<div class="file${sel}" data-i="${i}" title="${e.dir ? "Ouvrir le dossier" : "Clic : aperçu du parcours"}">
           <div class="fmain"><span class="fname">${icon(e.dir ? "files" : "file")}<span class="n">${esc(e.name)}</span>${isBusy(e.name) ? `<span class="badge">chargé</span>` : ""}${
-            isResume(e.name) ? `<span class="badge warn">interrompu L${snap.resume_line + 1}</span>` : ""
+            isResume(e.name) ? `<span class="badge warn">interrompu L${snap.resume_line}</span>` : ""
           }</span>
           <span class="fmeta">${meta}</span></div>${main}${menu}</div>`;
       })
@@ -1434,11 +1434,11 @@ function setupControls() {
     const n = await ask({
       title: "Reprendre à une ligne",
       text: `Ligne n° : la fraise remonte, va au départ de cette ligne, redescend puis continue.\n${ROUTER_ON}`,
-      value: String((snap.resume_hint ?? 0) + 1),
+      value: String(snap.resume_hint ?? 1),
       ok: "Reprendre",
       enter: false,
     });
-    if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load });
+    if (n && +n >= 1) act({ action: "resume_at", file_line: Math.floor(+n), load });
     return null;
   }, can.resumeAt, "machine");
   resumeAt.innerHTML = `${icon("play")}<span class="lines"><span>Reprendre…</span><span class="sub">à une ligne</span></span>`;
@@ -1635,7 +1635,7 @@ const historyTab = (() => {
         if (!r.ok) return toast(j.error || `Erreur ${r.status}`);
         // Line checked by the server against the file's content: none if it was regenerated.
         const n = await ask({ title: "Fichier rechargé : reprendre à la ligne", text: ROUTER_ON, value: String(j.resume_line ?? ""), ok: "Reprendre", enter: false });
-        if (n && +n >= 1) act({ action: "resume_at", line: Math.floor(+n) - 1, load: j.load });
+        if (n && +n >= 1) act({ action: "resume_at", file_line: Math.floor(+n), load: j.load });
       };
     }
   }

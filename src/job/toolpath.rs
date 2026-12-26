@@ -234,7 +234,7 @@ fn dist_to_seg(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
-/// Lit des lignes déjà nettoyées (`grbl::clean_gcode_line`).
+/// Lit des lignes déjà nettoyées (`grbl::clean_line`).
 #[cfg(test)]
 pub fn parse(lines: &[String]) -> Toolpath {
     parse_from(lines, [0.0; 3])

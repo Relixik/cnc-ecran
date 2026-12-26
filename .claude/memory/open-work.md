@@ -17,7 +17,6 @@ Version 0.1.2. Known limits and open items; contributions welcome on any of them
 - Tested on one machine: Genmitsu 4040-PRO MAX, `Grbl 1.1f` for ARM32. Other GRBL 1.1 boards should work, untested.
 - A height map stays valid while the X/Y zero does not move: a new PCB clamped at the same place needs a new grid.
 - After a restart the autoleveling is off, and a resume at a line with a valid map does not warn.
-- Line numbers shown are those of the cleaned program (no comments, no blank lines).
 - An axis the program never set before an M6 is not returned to on resume.
 - Simulator: no planner sync on G10/G92/G54-G59.
 
